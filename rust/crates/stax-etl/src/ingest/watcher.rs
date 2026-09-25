@@ -193,7 +193,9 @@ pub fn run_cycle(
     let started = Instant::now();
 
     // Steps 1+2+3.
-    report.counts = ingest_changed_paths(conn, touched, ctx, clock, &mut report.notes);
+    let mut new_ids: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    report.counts =
+        ingest_changed_paths(conn, touched, ctx, clock, &mut new_ids, &mut report.notes);
 
     // Step 4: per-provider normalizer over anything the writer's hook missed.
     for (adapter, _) in touched {
@@ -205,7 +207,14 @@ pub fn run_cycle(
         if added == 0 {
             continue;
         }
-        match normalize_recent(conn, adapter.name(), normalize::get(adapter.name()), ctx) {
+        let ids = new_ids.get(adapter.name()).map_or(&[][..], Vec::as_slice);
+        match normalize_recent(
+            conn,
+            adapter.name(),
+            normalize::get(adapter.name()),
+            ctx,
+            ids,
+        ) {
             Ok(count) => report.events_normalised += count,
             Err(err) => report.notes.push(format!(
                 "etl.watcher: normalize failed for {}: {err}",
@@ -246,11 +255,17 @@ const fn embed_new_messages() -> u64 {
 }
 
 /// `_ingest_changed_paths` — the per-file writer, for the watcher's paths only.
+///
+/// Files are written with [`writer::ingest_file_without_marts`]: the cycle
+/// refreshes the marts once at step 5, so a per-file refresh would repeat every
+/// mart once per changed file for no additional rows. `new_ids` collects each
+/// provider's inserted message rowids for step 4.
 fn ingest_changed_paths(
     conn: &Connection,
     touched: &[(&dyn SourceAdapter, Vec<PathBuf>)],
     ctx: &NormalizeContext,
     clock: &dyn Clock,
+    new_ids: &mut BTreeMap<String, Vec<i64>>,
     notes: &mut Vec<String>,
 ) -> Vec<(String, i64)> {
     let mut counts: Vec<(String, i64)> = Vec::new();
@@ -291,9 +306,15 @@ fn ingest_changed_paths(
             };
             // The writer's own count, not a `COUNT(*)` of every message before
             // and after: on a large store that alone took minutes per cycle.
-            let added = match writer::ingest_file(conn, *adapter, &session, since, ctx, clock) {
+            let added = match writer::ingest_file_without_marts(
+                conn, *adapter, &session, since, ctx, clock,
+            ) {
                 Ok(file_report) => {
                     notes.extend(file_report.notes);
+                    new_ids
+                        .entry(adapter.name().to_string())
+                        .or_default()
+                        .extend(file_report.new_message_ids);
                     i64::try_from(file_report.messages_added).unwrap_or(i64::MAX)
                 }
                 Err(err) => {
@@ -362,9 +383,21 @@ fn watermark_for(conn: &Connection, session: &SessionRef) -> Result<i64> {
 ///    with no `ts[4] == '-'` check — so `"20260425T00"` yields `"20260425T0"`
 ///    where the writer's yields `""`. See [`watcher_day_of`].
 ///
-/// It also selects *every* message of the provider that has no event, not just
-/// the recent ones, and it counts an `INSERT OR IGNORE` no-op as an insert. Both
-/// are current behaviour.
+/// It counts an `INSERT OR IGNORE` no-op as an insert, which is current
+/// behaviour.
+///
+/// # Scoped to the cycle's own messages
+///
+/// Python selected *every* message of the provider that had no event. Most
+/// messages never get one — user turns and tool results carry no usage — so
+/// that set only grows, and the whole of it was loaded, `raw_json` included,
+/// on every cycle that added a message. Measured on the maintainer's store
+/// (2026-09-25): 178,379 claude rows holding 2,242,646,963 bytes of `raw_json`
+/// per cycle, which is the resident's ~2.4 GB RSS spikes. The writer already
+/// normalizes each file's new rows inside its transaction, so this pass is a
+/// retry for the ones it missed, and it now reads only `message_ids` — the rows
+/// this cycle inserted — `CHUNK` at a time. Older stragglers are
+/// `stax etl backfill`'s job, as the writer's own failure note says.
 ///
 /// A `None` normalizer is not an early return: Python looks the normalizer up,
 /// gets `None` without raising, and only discovers it inside the per-row `try`,
@@ -376,6 +409,7 @@ fn normalize_recent(
     provider: &str,
     normalizer: Option<&'static dyn Normalizer>,
     ctx: &NormalizeContext,
+    message_ids: &[i64],
 ) -> Result<u64> {
     // Probe the schema — Python bails when `usage_events` is absent.
     let has_events: Option<i64> = conn
@@ -392,7 +426,20 @@ fn normalize_recent(
         return Ok(0);
     };
 
-    let mut stmt = conn.prepare(
+    let mut inserted = 0;
+    for chunk in message_ids.chunks(STRAGGLER_CHUNK) {
+        inserted += normalize_chunk(conn, provider, normalizer, ctx, chunk)?;
+    }
+    Ok(inserted)
+}
+
+/// Rowids per straggler read, so one read holds a bounded amount of `raw_json`.
+const STRAGGLER_CHUNK: usize = 256;
+
+/// The straggler read for `n` bound rowids, after the provider.
+fn straggler_sql(n: usize) -> String {
+    let placeholders = vec!["?"; n].join(",");
+    format!(
         "SELECT m.id, m.session_fk, m.seq, m.timestamp, m.role, m.model,
                 m.input_tokens, m.output_tokens, m.cache_create_tokens,
                 m.cache_read_tokens, m.content_text, m.tools_json,
@@ -404,8 +451,23 @@ fn normalize_recent(
            JOIN projects p ON p.id = s.project_id
       LEFT JOIN usage_events e ON e.source_message_fk = m.id
           WHERE p.provider = ?
-            AND e.id IS NULL",
-    )?;
+            AND e.id IS NULL
+            AND m.id IN ({placeholders})"
+    )
+}
+
+/// [`normalize_recent`] over one chunk of rowids.
+///
+/// `messages` leads the join and the rowids are bound, so every partition arm
+/// seeks its primary key; nothing is materialized.
+fn normalize_chunk(
+    conn: &Connection,
+    provider: &str,
+    normalizer: &'static dyn Normalizer,
+    ctx: &NormalizeContext,
+    ids: &[i64],
+) -> Result<u64> {
+    let mut stmt = conn.prepare_cached(&straggler_sql(ids.len()))?;
     // Note the column ORDER differs from the writer's join (cache_create before
     // cache_read); the names are what `MsgRow` keys on, so the order is only a
     // wire detail — but it is the reference's order and is kept.
@@ -431,8 +493,10 @@ fn normalize_recent(
         "project_id",
         "provider",
     ];
+    let params = std::iter::once(rusqlite::types::Value::from(provider.to_string()))
+        .chain(ids.iter().map(|&id| rusqlite::types::Value::from(id)));
     let rows: Vec<MsgRow> = stmt
-        .query_map([provider], |row| {
+        .query_map(rusqlite::params_from_iter(params), |row| {
             let mut out = MsgRow::new();
             for (index, name) in COLUMNS.iter().enumerate() {
                 out.insert(*name, normalize::pass::sqlite_to_py(row.get_ref(index)?));
@@ -1035,6 +1099,105 @@ mod tests {
         assert_eq!(second.messages_added(), 0);
         assert_eq!(testdb::count(&conn, "messages"), 1);
         assert_eq!(testdb::count(&conn, "usage_events"), 1);
+    }
+
+    #[test]
+    fn the_straggler_pass_reads_only_the_cycles_own_messages() {
+        let conn = testdb::store();
+        let clock = FixedClock::new(1_700_000_100.0, "2026-07-31T00:00:00+00:00");
+        let first = testdb::session_ref("claude", "-a-proj", "s1", 1_700_000_000.0, 240);
+        let first_path = vec![first.file_path.clone()];
+        let a =
+            testdb::FakeAdapter::new_with_ref("claude", first, vec![testdb::billable_record(0)]);
+        run_cycle(
+            &conn,
+            &[(&a as &dyn SourceAdapter, first_path)],
+            &testdb::ctx(),
+            &clock,
+        )
+        .unwrap();
+        let old_id: i64 = conn
+            .query_row("SELECT source_message_fk FROM usage_events", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        // An old straggler: a message whose event is missing.
+        conn.execute("DELETE FROM usage_events", []).unwrap();
+
+        let second = testdb::session_ref("claude", "-a-proj", "s2", 1_700_000_000.0, 240);
+        let second_path = vec![second.file_path.clone()];
+        let b =
+            testdb::FakeAdapter::new_with_ref("claude", second, vec![testdb::billable_record(0)]);
+        let report = run_cycle(
+            &conn,
+            &[(&b as &dyn SourceAdapter, second_path)],
+            &testdb::ctx(),
+            &clock,
+        )
+        .unwrap();
+        assert_eq!(report.messages_added(), 1);
+        // The pre-fix pass swept every event-less claude message and would
+        // have re-created the old one's event here; it is backfill's now.
+        assert_eq!(testdb::count(&conn, "usage_events"), 1);
+        let has_event = |id: i64| -> bool {
+            conn.query_row(
+                "SELECT COUNT(*) FROM usage_events WHERE source_message_fk = ?",
+                [id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+                > 0
+        };
+        assert!(!has_event(old_id));
+
+        // Handed its id, the pass recovers it — the retry still works.
+        let claude = normalize::get("claude");
+        assert_eq!(
+            normalize_recent(&conn, "claude", claude, &testdb::ctx(), &[]).unwrap(),
+            0
+        );
+        assert_eq!(
+            normalize_recent(&conn, "claude", claude, &testdb::ctx(), &[old_id]).unwrap(),
+            1
+        );
+        assert!(has_event(old_id));
+    }
+
+    #[test]
+    fn the_straggler_read_seeks_every_partition() {
+        use crate::marts::lookup::tests::{plan, touches_the_whole_view};
+        let conn = testdb::store();
+        writer::ensure_partition(&conn, "messages_202608").unwrap();
+        writer::ensure_partition(&conn, "messages_202609").unwrap();
+        let p = plan(&conn, &straggler_sql(3));
+        assert!(!touches_the_whole_view(&p), "{p:#?}");
+    }
+
+    #[test]
+    fn a_cycle_over_two_files_ends_with_the_marts_current() {
+        let conn = testdb::store();
+        let clock = FixedClock::new(1_700_000_100.0, "2026-07-31T00:00:00+00:00");
+        let s1 = testdb::session_ref("claude", "-a-proj", "s1", 1_700_000_000.0, 240);
+        let s2 = testdb::session_ref("claude", "-b-proj", "s2", 1_700_000_000.0, 240);
+        let (p1, p2) = (vec![s1.file_path.clone()], vec![s2.file_path.clone()]);
+        let a = testdb::FakeAdapter::new_with_ref("claude", s1, vec![testdb::billable_record(0)]);
+        let b = testdb::FakeAdapter::new_with_ref("claude", s2, vec![testdb::billable_record(0)]);
+        let touched: Vec<(&dyn SourceAdapter, Vec<PathBuf>)> = vec![(&a, p1), (&b, p2)];
+        let report = run_cycle(&conn, &touched, &testdb::ctx(), &clock).unwrap();
+        assert_eq!(report.messages_added(), 2);
+        assert_eq!(testdb::count(&conn, "usage_events"), 2);
+        // The files were written without per-file refreshes; the one refresh at
+        // the end of the cycle still carries every mart to the newest event.
+        let behind: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mart_watermark \
+                 WHERE last_event_id < (SELECT MAX(id) FROM usage_events)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((report.marts.len(), behind), (8, 0));
+        assert_eq!(testdb::count(&conn, "daily_mart"), 2);
     }
 
     #[test]
