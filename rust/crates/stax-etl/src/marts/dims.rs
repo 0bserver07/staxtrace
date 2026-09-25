@@ -107,19 +107,19 @@ pub struct DimRow {
 /// tick that touched it, which is what the resident's "2–3 GB" was. Nothing
 /// but the lean records accumulates now, and the numbers are the same row for
 /// row: the ignored `bench_…` harness run with `ALL` is the oracle.
+///
+/// # Disk
+///
+/// The payload stays out of the sort. Python's statement sorted the rows with
+/// `raw_json` in them, and SQLite's sorter spills to temp files past its small
+/// in-memory budget: measured on the maintainer's store, one refresh of the
+/// 83,819-message project wrote 448,274,432 bytes to disk and threw them away,
+/// on every tick that touched it. [`DIMS_ORDER_SQL`] sorts the same rows
+/// without the payload, and the payloads are then read [`ROW_CHUNK`] at a time
+/// by id and handed to the fold in the sorted order, so the fold sees the same
+/// sequence.
 pub fn refresh_message_dims(conn: &Connection, project_ids: &[i64]) -> Result<()> {
-    // The query shape is §6b territory and is ported literally, `ORDER BY
-    // m.timestamp` included — the interaction grouping downstream is a stable
-    // sort over exactly this sequence.
-    let mut scan = conn.prepare(
-        "SELECT m.raw_json AS raw_json, s.session_id AS session_id, \
-         \x20      m.timestamp AS timestamp, p.provider AS provider \
-         FROM messages m \
-         JOIN sessions s ON s.id = m.session_fk \
-         JOIN projects p ON p.id = s.project_id \
-         WHERE s.project_id = ? \
-         ORDER BY m.timestamp",
-    )?;
+    let mut order = conn.prepare(DIMS_ORDER_SQL)?;
     let mut update = conn.prepare(
         "UPDATE project_mart SET \
          total_user_messages = ?, \
@@ -138,14 +138,22 @@ pub fn refresh_message_dims(conn: &Connection, project_ids: &[i64]) -> Result<()
     )?;
 
     for pid in project_ids {
-        let rows = scan.query_map([pid], |r| {
-            Ok(DimRow {
-                raw_json: r.get::<_, Option<String>>("raw_json")?,
-                session_id: r.get::<_, Option<String>>("session_id")?,
-                timestamp: r.get::<_, Option<String>>("timestamp")?,
-                provider: r.get::<_, Option<String>>("provider")?,
-            })
-        })?;
+        let keyed: Vec<(i64, DimRow)> = order
+            .query_map([pid], |r| {
+                Ok((
+                    r.get::<_, i64>("id")?,
+                    DimRow {
+                        raw_json: None,
+                        session_id: r.get::<_, Option<String>>("session_id")?,
+                        timestamp: r.get::<_, Option<String>>("timestamp")?,
+                        provider: r.get::<_, Option<String>>("provider")?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let rows = keyed
+            .chunks(ROW_CHUNK)
+            .flat_map(|chunk| with_payloads(conn, chunk));
         let (dims, rate) = fold_dims(rows)?;
         update.execute(rusqlite::params![
             dims.user,
@@ -164,6 +172,59 @@ pub fn refresh_message_dims(conn: &Connection, project_ids: &[i64]) -> Result<()
         ])?;
     }
     Ok(())
+}
+
+/// Python's statement with `m.raw_json` swapped for `m.id`: the rows' order and
+/// every column the fold needs except the payload.
+///
+/// Nothing else may change, because the order of equal timestamps is the plan's:
+/// each partition arm walks the project's sessions through the index that covers
+/// the selected `sessions` columns, then each session's messages by `seq`, sorts
+/// its rows, and the arms are merged. Measured on SQLite 3.53: drop
+/// `s.session_id` from the select and the planner walks sessions by rowid
+/// instead (ties reorder); sort on a `sessions` column and the view can no
+/// longer be flattened into the merge, so every partition is scanned in full.
+/// The ignored `the_id_sort_keeps_the_shipped_order_on_a_real_store` harness
+/// compares the two orders project by project.
+const DIMS_ORDER_SQL: &str = "SELECT m.id AS id, s.session_id AS session_id, \
+     \x20      m.timestamp AS timestamp, p.provider AS provider \
+     FROM messages m \
+     JOIN sessions s ON s.id = m.session_fk \
+     JOIN projects p ON p.id = s.project_id \
+     WHERE s.project_id = ? \
+     ORDER BY m.timestamp";
+
+/// Rows per by-id read: one chunk of `raw_json` in memory at a time.
+const ROW_CHUNK: usize = 256;
+
+/// `keyed` with each row's `raw_json` filled in, read by id, order kept.
+///
+/// A bound `id IN (…)` is pushed into every partition arm as a primary-key
+/// seek. A row that vanished between the two reads is skipped, as a single
+/// statement run a moment later would not have returned it.
+fn with_payloads(conn: &Connection, keyed: &[(i64, DimRow)]) -> Vec<rusqlite::Result<DimRow>> {
+    let read = || -> rusqlite::Result<Vec<rusqlite::Result<DimRow>>> {
+        let placeholders = vec!["?"; keyed.len()].join(",");
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT id, raw_json FROM messages WHERE id IN ({placeholders})"
+        ))?;
+        let mut raw: std::collections::HashMap<i64, Option<String>> = stmt
+            .query_map(rusqlite::params_from_iter(keyed.iter().map(|k| k.0)), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(keyed
+            .iter()
+            .filter_map(|(id, row)| {
+                let raw_json = raw.remove(id)?;
+                Some(Ok(DimRow {
+                    raw_json,
+                    ..row.clone()
+                }))
+            })
+            .collect())
+    };
+    read().unwrap_or_else(|err| vec![Err(err)])
 }
 
 /// Both counters over one shared parse of the project's rows, from a slice —
@@ -355,6 +416,49 @@ fn interaction_numerators(dataset: &EnrichedDataset) -> InteractionDims {
 
 #[cfg(test)]
 mod tests {
+
+    /// Not a test: the order oracle for [`DIMS_ORDER_SQL`]. For every project
+    /// in the COPY at `STAX_DIMS_BENCH_STORE`, the id sequence of the statement
+    /// Python shipped (raw rows sorted by `m.timestamp`) must equal the id
+    /// sort's, under the SQLite this crate bundles — the fold is order-sensitive,
+    /// so equal counts alone would not prove the rewrite.
+    #[test]
+    #[ignore]
+    fn the_id_sort_keeps_the_shipped_order_on_a_real_store() {
+        let Ok(store) = std::env::var("STAX_DIMS_BENCH_STORE") else {
+            return;
+        };
+        let conn = Connection::open(&store).expect("open the copied store");
+        let shipped_sql = "SELECT m.id, m.raw_json AS raw_json, s.session_id AS session_id, \
+                           m.timestamp AS timestamp, p.provider AS provider \
+                           FROM messages m \
+                           JOIN sessions s ON s.id = m.session_fk \
+                           JOIN projects p ON p.id = s.project_id \
+                           WHERE s.project_id = ? \
+                           ORDER BY m.timestamp";
+        let ids = |sql: &str, pid: i64| -> Vec<i64> {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([pid], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let projects = ids("SELECT id FROM projects WHERE id > ? ORDER BY id", 0);
+        let (mut rows, mut differing) = (0, Vec::new());
+        for pid in &projects {
+            let shipped = ids(shipped_sql, *pid);
+            rows += shipped.len();
+            if shipped != ids(DIMS_ORDER_SQL, *pid) {
+                differing.push(*pid);
+            }
+        }
+        eprintln!(
+            "order oracle: projects={} rows={rows} differing={differing:?}",
+            projects.len()
+        );
+        assert!(differing.is_empty());
+    }
 
     /// Not a test: a measurement harness for the per-tick peak. Run the
     /// release test binary under `/usr/bin/time -l` (macOS) or
