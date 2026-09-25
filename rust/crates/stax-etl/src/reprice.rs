@@ -19,7 +19,7 @@ use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter,
 };
 
-use crate::marts::command::SessionPrompts;
+use crate::marts::command::{NO_PROMPT, find_command_for};
 use crate::marts::tool::parse_tool_names;
 use crate::marts::watermark::get_watermark;
 use crate::normalize::base::{CostArgs, CostSource};
@@ -108,10 +108,9 @@ pub fn reprice_unknown(
         last_id = last.id;
 
         // Every read happens before the write lock is taken.
-        let mut prompts = SessionPrompts::default();
         let mut priced = Vec::with_capacity(chunk.len());
         for event in chunk {
-            if let Some(row) = price(conn, ctx, &mut prompts, event)? {
+            if let Some(row) = price(conn, ctx, event)? {
                 priced.push(row);
             }
         }
@@ -177,12 +176,7 @@ fn fetch_chunk(
 
 /// Price one event the way its own normalizer would today, or `None` when no
 /// normalizer is registered for its provider.
-fn price(
-    conn: &Connection,
-    ctx: &NormalizeContext,
-    prompts: &mut SessionPrompts,
-    event: Unpriced,
-) -> Result<Option<Priced>> {
+fn price(conn: &Connection, ctx: &NormalizeContext, event: Unpriced) -> Result<Option<Priced>> {
     let Some(normalizer) = normalize::get(&event.provider) else {
         return Ok(None);
     };
@@ -207,15 +201,16 @@ fn price(
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })
         .optional()?;
-    let (session_fk, seq, tools_json) = match message {
-        Some((session_fk, seq, tools_json)) => (Some(session_fk), Some(seq), tools_json),
-        None => (None, None, None),
+    let (tools_json, command) = match message {
+        Some((session_fk, seq, tools_json)) => {
+            (tools_json, find_command_for(conn, session_fk, seq)?)
+        }
+        None => (None, NO_PROMPT.to_owned()),
     };
     let tools = parse_tool_names(tools_json.as_deref())
         .into_iter()
         .map(|(name, _)| name)
         .collect();
-    let command = prompts.command_of(conn, session_fk, seq)?;
     Ok(Some(Priced {
         event,
         cost_usd,

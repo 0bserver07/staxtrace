@@ -35,7 +35,7 @@ use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::Value;
 
-use super::{MartBuilder, max_event_id};
+use super::{MartBuilder, lookup, max_event_id};
 
 /// Per-`(day, project, provider, tool_name)` cost + token rollup.
 pub struct ToolMartBuilder;
@@ -54,7 +54,9 @@ struct Bucket {
 
 type Key = (String, i64, String, String);
 
+#[derive(Debug, PartialEq)]
 struct WindowRow {
+    message_id: Option<i64>,
     day: String,
     project_id: i64,
     provider: String,
@@ -182,14 +184,19 @@ fn trunc_i64(v: f64) -> i64 {
     v as i64
 }
 
-/// `tool._fetch_window` — joined event + message rows in `(since, max]`.
+/// `tool._fetch_window` — event rows in `(since, max]` with their message's
+/// `tools_json`.
 ///
-/// `LEFT JOIN` defends against an event whose source message was deleted; such
-/// a row has no `tools_json` and contributes nothing.
+/// Python `LEFT JOIN`ed the `messages` view, which SQLite answers by copying
+/// the whole view to a temp b-tree (see [`super::lookup`]); the events are read
+/// on their own, in the same `ORDER BY e.id`, and `tools_json` is fetched by id.
+/// An event whose source message was deleted keeps `None`, as the join's `NULL`
+/// did, and contributes nothing.
 fn fetch_window(conn: &Connection, since_event_id: i64, max_id: i64) -> Result<Vec<WindowRow>> {
     let mut stmt = conn.prepare(
         r"
         SELECT e.id                  AS event_id,
+               e.source_message_fk   AS message_id,
                e.day                 AS day,
                e.project_id          AS project_id,
                e.provider            AS provider,
@@ -198,17 +205,16 @@ fn fetch_window(conn: &Connection, since_event_id: i64, max_id: i64) -> Result<V
                e.input_tokens        AS input_tokens,
                e.output_tokens       AS output_tokens,
                e.cache_read_tokens   AS cache_read_tokens,
-               e.cache_create_tokens AS cache_create_tokens,
-               m.tools_json          AS tools_json
+               e.cache_create_tokens AS cache_create_tokens
           FROM usage_events e
-          LEFT JOIN messages m ON m.id = e.source_message_fk
          WHERE e.id > ? AND e.id <= ?
          ORDER BY e.id
         ",
     )?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map(rusqlite::params![since_event_id, max_id], |r| {
             Ok(WindowRow {
+                message_id: r.get::<_, Option<i64>>("message_id")?,
                 day: r.get::<_, Option<String>>("day")?.unwrap_or_default(),
                 project_id: r.get::<_, Option<i64>>("project_id")?.unwrap_or_default(),
                 provider: r.get::<_, Option<String>>("provider")?.unwrap_or_default(),
@@ -218,11 +224,26 @@ fn fetch_window(conn: &Connection, since_event_id: i64, max_id: i64) -> Result<V
                 output_tokens: r.get::<_, Option<i64>>("output_tokens")?.unwrap_or(0),
                 cache_read_tokens: r.get::<_, Option<i64>>("cache_read_tokens")?.unwrap_or(0),
                 cache_create_tokens: r.get::<_, Option<i64>>("cache_create_tokens")?.unwrap_or(0),
-                tools_json: r.get::<_, Option<String>>("tools_json")?,
+                tools_json: None,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    let mut tools = tools_json_by_id(conn, rows.iter().filter_map(|r| r.message_id))?;
+    for row in &mut rows {
+        // `uniq_events_msg`: one event per message, so the entry can move.
+        row.tools_json = row.message_id.and_then(|id| tools.remove(&id)).flatten();
+    }
     Ok(rows)
+}
+
+/// `tools_json` for each message id that has a row.
+fn tools_json_by_id(
+    conn: &Connection,
+    ids: impl IntoIterator<Item = i64>,
+) -> Result<HashMap<i64, Option<String>>> {
+    lookup::messages_by_id(conn, "tools_json", ids, |r| {
+        r.get::<_, Option<String>>("tools_json")
+    })
 }
 
 /// `tool._parse_tool_names` — `{tool_name: occurrence_count}`, first-seen order.
@@ -274,11 +295,12 @@ fn recompute_session_counts(conn: &Connection, keys: &[Key]) -> Result<()> {
         }
     }
 
+    // Events only; their `tools_json` comes by id. Joining the view here
+    // copied every message to a temp b-tree once per touched group.
     let mut scan = conn.prepare(
         r"
-        SELECT e.session_id, m.tools_json
+        SELECT e.session_id, e.source_message_fk
           FROM usage_events e
-          LEFT JOIN messages m ON m.id = e.source_message_fk
          WHERE e.day = ? AND e.project_id = ? AND e.provider = ?
         ",
     )?;
@@ -293,15 +315,19 @@ fn recompute_session_counts(conn: &Connection, keys: &[Key]) -> Result<()> {
 
     for g in &group_order {
         let wanted = &group_tools[g];
-        let rows: Vec<(String, Option<String>)> = scan
+        let events: Vec<(String, Option<i64>)> = scan
             .query_map(rusqlite::params![g.0, g.1, g.2], |r| {
                 Ok((
                     // `str(row["session_id"] or "")`
                     r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<i64>>(1)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        let mut tools = tools_json_by_id(conn, events.iter().filter_map(|e| e.1))?;
+        let rows = events
+            .into_iter()
+            .map(|(sid, id)| (sid, id.and_then(|id| tools.remove(&id)).flatten()));
 
         let mut per_tool_order: Vec<String> = Vec::new();
         let mut per_tool_sessions: HashMap<String, HashSet<String>> = HashMap::new();
@@ -333,8 +359,97 @@ fn recompute_session_counts(conn: &Connection, keys: &[Key]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::lookup::tests::{part_message, partitioned, plan, touches_the_whole_view};
     use super::super::testdb;
     use super::*;
+
+    #[test]
+    fn the_window_reads_the_joined_rows_without_the_join() {
+        let c = partitioned();
+        testdb::project(&c, 1, "p", "claude");
+        testdb::session(&c, 1, 1, "s1");
+        part_message(
+            &c,
+            "messages_202608",
+            10,
+            1,
+            1,
+            "2026-08-31T23:00:00Z",
+            "assistant",
+            "",
+            r#"["Read","Edit"]"#,
+            "{}",
+        );
+        part_message(
+            &c,
+            "messages_202609",
+            11,
+            1,
+            2,
+            "2026-09-01T01:00:00Z",
+            "assistant",
+            "",
+            r#"["Bash"]"#,
+            "{}",
+        );
+        part_message(
+            &c,
+            "messages_unknown",
+            12,
+            1,
+            3,
+            "",
+            "assistant",
+            "",
+            "[]",
+            "{}",
+        );
+        for (id, msg) in [
+            (1, Some(10)),
+            (2, None),
+            (3, Some(11)),
+            (4, Some(999)),
+            (5, Some(12)),
+        ] {
+            testdb::event(
+                &c,
+                id,
+                msg,
+                1,
+                "s1",
+                "claude",
+                "m",
+                "2026-09-01",
+                (3, 2, 1, 0),
+                0.25,
+            );
+        }
+        let legacy: Vec<(i64, Option<String>)> = c
+            .prepare(
+                "SELECT e.id, m.tools_json FROM usage_events e \
+                 LEFT JOIN messages m ON m.id = e.source_message_fk \
+                 WHERE e.id > ? AND e.id <= ? ORDER BY e.id",
+            )
+            .unwrap()
+            .query_map([0, 5], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let rows = fetch_window(&c, 0, 5).unwrap();
+        let got: Vec<Option<String>> = rows.iter().map(|r| r.tools_json.clone()).collect();
+        let want: Vec<Option<String>> = legacy.into_iter().map(|(_, t)| t).collect();
+        assert_eq!(got, want);
+        assert_eq!(rows.iter().map(|r| r.cost_usd).sum::<f64>(), 1.25);
+
+        // The group recompute reads the same way: one session per tool.
+        ToolMartBuilder.refresh(&c, 0).unwrap();
+        let sessions: i64 = c
+            .query_row("SELECT MAX(session_count) FROM tool_mart", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sessions, 1);
+        let by_id = plan(&c, "SELECT id, tools_json FROM messages WHERE id IN (?, ?)");
+        assert!(!touches_the_whole_view(&by_id), "{by_id:#?}");
+    }
 
     fn seed(c: &Connection) {
         testdb::project(c, 1, "p", "claude");

@@ -23,13 +23,12 @@
 //! rows on a full rebuild and does not get them back. That is Python's
 //! behaviour, and the port reproduces it.
 
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
-use super::{MartBuilder, max_event_id};
+use super::{MartBuilder, lookup, max_event_id};
 use crate::stats::classifier::{INTERRUPT_API, INTERRUPT_PREFIX, determine_kind};
 use crate::stats::enricher::{has_result_block_of, text_from};
 use crate::stats::pytext::py_lstrip;
@@ -38,7 +37,7 @@ use crate::stats::pytext::py_lstrip;
 pub const FREEFORM: &str = "freeform";
 
 /// Synthetic bucket for assistant events with no preceding user message.
-const NO_PROMPT: &str = "__no_prompt__";
+pub(crate) const NO_PROMPT: &str = "__no_prompt__";
 
 /// Per-`(day, project_id, command_name)` cost + token rollup.
 pub struct CommandMartBuilder;
@@ -53,7 +52,9 @@ struct Bucket {
 
 type Key = (String, i64, String);
 
+#[derive(Debug, PartialEq)]
 struct WindowRow {
+    message_id: Option<i64>,
     day: String,
     project_id: Option<i64>,
     cost_usd: f64,
@@ -85,12 +86,22 @@ impl MartBuilder for CommandMartBuilder {
             .collect();
         affected_projects.sort_unstable();
 
-        let mut prompts = SessionPrompts::default();
+        let mut prompt_cache: HashMap<(i64, i64), String> = HashMap::new();
         let mut order: Vec<Key> = Vec::new();
         let mut buckets: HashMap<Key, Bucket> = HashMap::new();
 
         for r in &rows {
-            let command_name = prompts.command_of(conn, r.session_fk, r.event_seq)?;
+            let command_name = match (r.session_fk, r.event_seq) {
+                (Some(fk), Some(seq)) => match prompt_cache.get(&(fk, seq)) {
+                    Some(c) => c.clone(),
+                    None => {
+                        let c = find_command_for(conn, fk, seq)?;
+                        prompt_cache.insert((fk, seq), c.clone());
+                        c
+                    }
+                },
+                _ => NO_PROMPT.to_string(),
+            };
 
             // Python indexes `int(r["project_id"])` unconditionally here — a
             // NULL project_id would raise. The column is NOT NULL.
@@ -139,7 +150,7 @@ impl MartBuilder for CommandMartBuilder {
             }
             drop(stmt);
 
-            recompute_session_counts(conn, &order, &mut prompts)?;
+            recompute_session_counts(conn, &order)?;
         }
 
         if !affected_projects.is_empty() && command_day_table_exists(conn)? {
@@ -160,90 +171,96 @@ impl MartBuilder for CommandMartBuilder {
     }
 }
 
-/// `command._fetch_window`.
+/// `command._fetch_window` — event rows in `(since, max]` with their message's
+/// `(session_fk, seq)`.
+///
+/// Python `LEFT JOIN`ed the `messages` view, which SQLite answers by copying
+/// the whole view to a temp b-tree (see [`super::lookup`]). The events are read
+/// on their own, in the same `ORDER BY e.id`, and the position is fetched by id;
+/// an event whose message is gone keeps `None` and lands in `__no_prompt__`, as
+/// the join's `NULL` did.
 fn fetch_window(conn: &Connection, since_event_id: i64, max_id: i64) -> Result<Vec<WindowRow>> {
     let mut stmt = conn.prepare(
         r"
-        SELECT e.id            AS event_id,
-               e.day           AS day,
-               e.project_id    AS project_id,
-               e.session_id    AS session_id,
-               e.cost_usd      AS cost_usd,
-               e.input_tokens  AS input_tokens,
-               e.output_tokens AS output_tokens,
-               m.session_fk    AS session_fk,
-               m.seq           AS event_seq
+        SELECT e.id                AS event_id,
+               e.source_message_fk AS message_id,
+               e.day               AS day,
+               e.project_id        AS project_id,
+               e.session_id        AS session_id,
+               e.cost_usd          AS cost_usd,
+               e.input_tokens      AS input_tokens,
+               e.output_tokens     AS output_tokens
           FROM usage_events e
-          LEFT JOIN messages m ON m.id = e.source_message_fk
          WHERE e.id > ? AND e.id <= ?
          ORDER BY e.id
         ",
     )?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map(rusqlite::params![since_event_id, max_id], |r| {
             Ok(WindowRow {
+                message_id: r.get::<_, Option<i64>>("message_id")?,
                 day: r.get::<_, Option<String>>("day")?.unwrap_or_default(),
                 project_id: r.get::<_, Option<i64>>("project_id")?,
                 cost_usd: r.get::<_, Option<f64>>("cost_usd")?.unwrap_or(0.0),
                 input_tokens: r.get::<_, Option<i64>>("input_tokens")?.unwrap_or(0),
                 output_tokens: r.get::<_, Option<i64>>("output_tokens")?.unwrap_or(0),
-                session_fk: r.get::<_, Option<i64>>("session_fk")?,
-                event_seq: r.get::<_, Option<i64>>("event_seq")?,
+                session_fk: None,
+                event_seq: None,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    let positions = positions_by_id(conn, rows.iter().filter_map(|r| r.message_id))?;
+    for row in &mut rows {
+        if let Some(&(fk, seq)) = row.message_id.and_then(|id| positions.get(&id)) {
+            row.session_fk = Some(fk);
+            row.event_seq = Some(seq);
+        }
+    }
     Ok(rows)
 }
 
-/// `command._find_command_for` — the command of the most recent user prompt
-/// before an event, with each session's prompts read once.
+/// `(session_fk, seq)` for each message id that has a row.
+fn positions_by_id(
+    conn: &Connection,
+    ids: impl IntoIterator<Item = i64>,
+) -> Result<HashMap<i64, (i64, i64)>> {
+    lookup::messages_by_id(conn, "session_fk, seq", ids, |r| {
+        Ok((r.get::<_, i64>("session_fk")?, r.get::<_, i64>("seq")?))
+    })
+}
+
+/// The most recent user turn before `seq` in a session.
+const PROMPT_SQL: &str = r"
+    SELECT seq, content_text
+      FROM messages
+     WHERE session_fk = ?
+       AND role = 'user'
+       AND seq < ?
+     ORDER BY seq DESC
+     LIMIT 1
+    ";
+
+/// `command._find_command_for` — walk back to the most recent user prompt.
 ///
-/// Python asks per event: `role = 'user' AND seq < ? ORDER BY seq DESC LIMIT 1`.
-/// `messages` is a UNION ALL view, so SQLite cannot stop at the first row: it
-/// reads and sorts every earlier message of the session, for every event. On a
-/// real store that was 4 to 38 ms an event.
-#[derive(Default)]
-pub(crate) struct SessionPrompts {
-    /// `(seq, command)` by session, ascending.
-    by_session: HashMap<i64, Vec<(i64, String)>>,
-}
-
-impl SessionPrompts {
-    /// `__no_prompt__` when no user message precedes the event, or when the
-    /// event's message is gone.
-    pub(crate) fn command_of(
-        &mut self,
-        conn: &Connection,
-        session_fk: Option<i64>,
-        event_seq: Option<i64>,
-    ) -> Result<String> {
-        let (Some(session_fk), Some(event_seq)) = (session_fk, event_seq) else {
-            return Ok(NO_PROMPT.to_string());
-        };
-        let prompts = match self.by_session.entry(session_fk) {
-            Entry::Occupied(known) => known.into_mut(),
-            Entry::Vacant(slot) => slot.insert(session_prompts(conn, session_fk)?),
-        };
-        let before = prompts.partition_point(|(seq, _)| *seq < event_seq);
-        Ok(match before.checked_sub(1) {
-            Some(last) => prompts[last].1.clone(),
-            None => NO_PROMPT.to_string(),
+/// "No preceding user message" is `__no_prompt__`; a SQL error is an error.
+pub(crate) fn find_command_for(
+    conn: &Connection,
+    session_fk: i64,
+    event_seq: i64,
+) -> Result<String> {
+    // `seq` is selected only so SQLite can flatten the view into a compound
+    // `ORDER BY` and merge the arms; without it every earlier user turn of the
+    // session is read and sorted to find the last one (see `super::lookup`).
+    let text: Option<Option<String>> = conn
+        .prepare_cached(PROMPT_SQL)?
+        .query_row(rusqlite::params![session_fk, event_seq], |r| {
+            r.get::<_, Option<String>>(1)
         })
+        .optional()?;
+    match text {
+        None => Ok(NO_PROMPT.to_string()),
+        Some(t) => Ok(parse_command_name(t.as_deref().unwrap_or(""))),
     }
-}
-
-fn session_prompts(conn: &Connection, session_fk: i64) -> Result<Vec<(i64, String)>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT seq, content_text FROM messages \
-          WHERE session_fk = ? AND role = 'user' ORDER BY seq",
-    )?;
-    let prompts = stmt
-        .query_map([session_fk], |r| {
-            let text: Option<String> = r.get(1)?;
-            Ok((r.get(0)?, parse_command_name(text.as_deref().unwrap_or(""))))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(prompts)
 }
 
 /// `command.parse_command_name` — the slash-command name, or [`FREEFORM`].
@@ -300,11 +317,7 @@ pub fn parse_command_name(content_text: &str) -> String {
 }
 
 /// `command._recompute_session_counts` — one scan per `(day, project_id)` group.
-fn recompute_session_counts(
-    conn: &Connection,
-    keys: &[Key],
-    prompts: &mut SessionPrompts,
-) -> Result<()> {
+fn recompute_session_counts(conn: &Connection, keys: &[Key]) -> Result<()> {
     let mut group_order: Vec<(String, i64)> = Vec::new();
     let mut seen: HashSet<(String, i64)> = HashSet::new();
     for k in keys {
@@ -314,13 +327,13 @@ fn recompute_session_counts(
         }
     }
 
+    // Events only; their positions come by id. Joining the view here copied
+    // every message to a temp b-tree once per touched group.
     let mut scan = conn.prepare(
         r"
-        SELECT e.session_id    AS session_id,
-               m.session_fk    AS session_fk,
-               m.seq           AS event_seq
+        SELECT e.session_id        AS session_id,
+               e.source_message_fk AS message_id
           FROM usage_events e
-          LEFT JOIN messages m ON m.id = e.source_message_fk
          WHERE e.day = ? AND e.project_id = ?
         ",
     )?;
@@ -333,21 +346,36 @@ fn recompute_session_counts(
     )?;
 
     for (day, project_id) in &group_order {
-        let rows: Vec<(String, Option<i64>, Option<i64>)> = scan
+        let events: Vec<(String, Option<i64>)> = scan
             .query_map(rusqlite::params![day, project_id], |r| {
                 Ok((
                     r.get::<_, Option<String>>("session_id")?
                         .unwrap_or_default(),
-                    r.get::<_, Option<i64>>("session_fk")?,
-                    r.get::<_, Option<i64>>("event_seq")?,
+                    r.get::<_, Option<i64>>("message_id")?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        let positions = positions_by_id(conn, events.iter().filter_map(|e| e.1))?;
+        let rows = events.into_iter().map(|(session_id, id)| {
+            let pos = id.and_then(|id| positions.get(&id).copied());
+            (session_id, pos.map(|p| p.0), pos.map(|p| p.1))
+        });
 
         let mut per_command_order: Vec<String> = Vec::new();
         let mut per_command_sessions: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut local_cache: HashMap<(i64, i64), String> = HashMap::new();
         for (session_id, session_fk, seq) in rows {
-            let cmd = prompts.command_of(conn, session_fk, seq)?;
+            let cmd = match (session_fk, seq) {
+                (Some(fk), Some(s)) => match local_cache.get(&(fk, s)) {
+                    Some(c) => c.clone(),
+                    None => {
+                        let c = find_command_for(conn, fk, s)?;
+                        local_cache.insert((fk, s), c.clone());
+                        c
+                    }
+                },
+                _ => NO_PROMPT.to_string(),
+            };
             if let Some(set) = per_command_sessions.get_mut(&cmd) {
                 set.insert(session_id);
             } else {
@@ -393,18 +421,15 @@ fn refresh_command_day_mart(conn: &Connection, project_ids: &[i64]) -> Result<()
     )?;
 
     for pid in project_ids {
-        let rows: Vec<(Option<String>, Option<String>)> = scan
-            .query_map([pid], |r| {
-                Ok((
-                    r.get::<_, Option<String>>("raw_json")?,
-                    r.get::<_, Option<String>>("day")?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
+        // Folded as the rows stream: collecting them first held every
+        // `raw_json` of the project in memory at once, per touched project,
+        // per refresh.
         let mut day_order: Vec<String> = Vec::new();
         let mut per_day: HashMap<String, i64> = HashMap::new();
-        for (raw_json, day) in rows {
+        let mut rows = scan.query([pid])?;
+        while let Some(r) = rows.next()? {
+            let raw_json = r.get::<_, Option<String>>("raw_json")?;
+            let day = r.get::<_, Option<String>>("day")?;
             // `if not day: continue` — NULL and empty string both skip.
             let Some(day) = day.filter(|d| !d.is_empty()) else {
                 continue;
@@ -418,6 +443,7 @@ fn refresh_command_day_mart(conn: &Connection, project_ids: &[i64]) -> Result<()
                 }
             }
         }
+        drop(rows);
 
         del.execute([pid])?;
         for day in &day_order {
@@ -453,8 +479,108 @@ pub fn is_user_command(raw_json: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::lookup::tests::{part_message, partitioned, plan, touches_the_whole_view};
     use super::super::testdb;
     use super::*;
+
+    #[test]
+    fn the_window_and_the_prompt_walk_cross_partitions_without_the_join() {
+        let c = partitioned();
+        testdb::project(&c, 1, "p", "claude");
+        testdb::session(&c, 1, 1, "s1");
+        // A `/review` prompt in August answered in September.
+        let prompt = r#"{"type":"user","message":{"role":"user","content":"/review the diff"}}"#;
+        part_message(
+            &c,
+            "messages_202608",
+            10,
+            1,
+            1,
+            "2026-08-31T23:59:00Z",
+            "user",
+            "/review the diff",
+            "[]",
+            prompt,
+        );
+        part_message(
+            &c,
+            "messages_202609",
+            11,
+            1,
+            2,
+            "2026-09-01T00:00:10Z",
+            "assistant",
+            "",
+            "[]",
+            "{}",
+        );
+        part_message(
+            &c,
+            "messages_202609",
+            12,
+            1,
+            3,
+            "2026-09-01T00:05:00Z",
+            "user",
+            "thanks",
+            "[]",
+            "{}",
+        );
+        part_message(
+            &c,
+            "messages_unknown",
+            13,
+            1,
+            4,
+            "",
+            "assistant",
+            "",
+            "[]",
+            "{}",
+        );
+        for (id, msg) in [(1, Some(11)), (2, None), (3, Some(999)), (4, Some(13))] {
+            testdb::event(
+                &c,
+                id,
+                msg,
+                1,
+                "s1",
+                "claude",
+                "m",
+                "2026-09-01",
+                (5, 1, 0, 0),
+                0.5,
+            );
+        }
+        let legacy: Vec<(Option<i64>, Option<i64>)> = c
+            .prepare(
+                "SELECT m.session_fk, m.seq FROM usage_events e \
+                 LEFT JOIN messages m ON m.id = e.source_message_fk \
+                 WHERE e.id > ? AND e.id <= ? ORDER BY e.id",
+            )
+            .unwrap()
+            .query_map([0, 4], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let got: Vec<(Option<i64>, Option<i64>)> = fetch_window(&c, 0, 4)
+            .unwrap()
+            .iter()
+            .map(|r| (r.session_fk, r.event_seq))
+            .collect();
+        assert_eq!(got, legacy);
+
+        assert_eq!(find_command_for(&c, 1, 2).unwrap(), "/review");
+        assert_eq!(find_command_for(&c, 1, 1).unwrap(), NO_PROMPT);
+        assert_eq!(
+            find_command_for(&c, 1, 4).unwrap(),
+            FREEFORM,
+            "the later `thanks`"
+        );
+        let p = plan(&c, PROMPT_SQL);
+        assert!(!touches_the_whole_view(&p), "{p:#?}");
+        assert!(p.iter().any(|l| l.starts_with("MERGE")), "{p:#?}");
+    }
 
     /// Every right-hand side here is CPython's answer, produced by running the
     /// case through `etl.marts.command.parse_command_name` itself. The command
