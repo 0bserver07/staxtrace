@@ -33,6 +33,7 @@ pub mod command;
 pub mod daily;
 pub mod dims;
 pub mod json;
+pub(crate) mod lookup;
 pub mod message_tool;
 pub mod model_day;
 pub mod project;
