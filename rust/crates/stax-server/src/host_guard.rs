@@ -1,31 +1,41 @@
-//! Host-header allow-list — the anti-DNS-rebinding guard.
+//! Request guard: anti-DNS-rebinding (Host) + anti-CSRF (Sec-Fetch-Site).
 //!
-//! Without this, any web page the user has open can rebind its own DNS name to
-//! `127.0.0.1` and then reach this server with a same-origin `fetch`: the
-//! browser treats the rebound page as same-origin, and the API has no auth. The
-//! CORS layer does not help — a same-origin GET carries no `Origin` header and
-//! [`crate::cors`] passes it straight through. This layer rejects any request
-//! whose `Host` header names a host we are not actually served as, which is the
-//! standard defence (the browser always sends the attacker's own domain in
-//! `Host` during a rebinding attack).
+//! The dashboard API has no authentication, so any request that reaches a
+//! handler is treated as authorized. Two browser-driven attacks exploit that,
+//! and this one outermost layer closes both:
 //!
-//! Allow-list: loopback (`127.0.0.1`, `localhost`, `::1`) plus anything in
-//! `$STAX_ALLOWED_HOSTS` (comma-separated `host` or `host:port`), which is how a
-//! deliberate non-loopback bind (`--host 0.0.0.0` for LAN/tailnet access) opts
-//! the real address back in. A request with no `Host` header is allowed: there
-//! is no rebinding vector without a host name, and non-browser clients (which
-//! always send `Host` anyway) are not the threat here.
+//! **1. DNS rebinding (read the whole store).** A page at
+//! `http://attacker.example:PORT`, once its DNS flips to `127.0.0.1`, makes
+//! same-origin `fetch()` calls the browser sends with `Host: attacker.example`.
+//! Nothing inspected `Host`, and [`crate::cors`] passes a same-origin GET (no
+//! `Origin`) straight through. We reject any `Host` that is not loopback
+//! (`127.0.0.1`, `localhost`, `::1`) or listed in `$STAX_ALLOWED_HOSTS`
+//! (comma-separated `host`/`host:port`, for a deliberate `--host 0.0.0.0`
+//! LAN/tailnet bind). A missing `Host` is allowed — no rebinding vector without
+//! a host name, and non-browser clients that always send `Host` are not the
+//! threat.
 //!
-//! This guard is mounted only on the main [`crate::app`], never on
-//! [`crate::webhook_receiver_app`], because webhooks legitimately arrive with an
-//! external `Host`.
+//! **2. CSRF (drive the write routes).** A plain cross-site `fetch(..., {mode:
+//! 'no-cors'})` with a `text/plain` body is a "simple request" (no preflight),
+//! so [`crate::cors`] never blocks it and the handler runs — triggering
+//! `DELETE FROM usage_events` (backfill), currency/alias corruption, reindex
+//! storms, etc. We refuse any state-changing method (not GET/HEAD/OPTIONS/TRACE)
+//! whose `Sec-Fetch-Site` is `cross-site` or `same-site`. That header is set by
+//! the browser and cannot be forged from JS; absent means a non-browser client
+//! (not a CSRF vector) or a browser too old to send it, so absent is allowed.
+//! A per-install auth token would close the residual old-browser gap; this is
+//! the no-token, no-UI-change defence.
+//!
+//! Mounted only on the main [`crate::app`], never on
+//! [`crate::webhook_receiver_app`] — webhooks legitimately arrive with an
+//! external `Host` and no `Sec-Fetch-Site`.
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
 
@@ -77,23 +87,52 @@ fn is_allowed(value: &str) -> bool {
     LOOPBACK.contains(&host.as_str()) || extra_hosts().contains(&host) || extra_hosts().contains(&full)
 }
 
-/// Reject any request whose `Host` header is neither loopback nor explicitly
-/// allowed. Runs as the outermost layer, before CORS, path and method handling.
-pub async fn guard(req: Request, next: Next) -> Response {
-    match req.headers().get(header::HOST) {
-        // No Host header: no rebinding vector. Let it through.
-        None => next.run(req).await,
-        Some(value) => match value.to_str() {
-            Ok(text) if is_allowed(text) => next.run(req).await,
-            _ => reject(),
-        },
-    }
+/// A method that can change server state (anything but GET/HEAD/OPTIONS/TRACE).
+fn is_state_changing(method: &Method) -> bool {
+    !matches!(
+        *method,
+        Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
+    )
 }
 
-fn reject() -> Response {
-    let body = "This server only answers requests addressed to localhost. If you \
-                bound it to another host on purpose, list that host in \
-                $STAX_ALLOWED_HOSTS.\n";
+/// A cross-site browser context, per the unforgeable `Sec-Fetch-Site` header.
+fn is_cross_site(value: &str) -> bool {
+    let site = value.trim().to_ascii_lowercase();
+    site == "cross-site" || site == "same-site"
+}
+
+/// Reject a rebound `Host` (any method) or a cross-site state-changing request.
+/// Runs as the outermost layer, before CORS, path and method handling.
+pub async fn guard(req: Request, next: Next) -> Response {
+    // 1. Anti-DNS-rebinding. A missing Host has no rebinding vector.
+    if let Some(value) = req.headers().get(header::HOST) {
+        if !value.to_str().map(is_allowed).unwrap_or(false) {
+            return reject(
+                "This server only answers requests addressed to localhost. If you \
+                 bound it to another host on purpose, list that host in \
+                 $STAX_ALLOWED_HOSTS.\n",
+            );
+        }
+    }
+    // 2. Anti-CSRF. Sec-Fetch-Site is browser-set and JS cannot forge it; absent
+    //    means a non-browser client, which is not a CSRF vector.
+    if is_state_changing(req.method()) {
+        if let Some(true) = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .map(is_cross_site)
+        {
+            return reject(
+                "Cross-site state-changing requests are refused. Use the dashboard \
+                 on this origin.\n",
+            );
+        }
+    }
+    next.run(req).await
+}
+
+fn reject(body: &'static str) -> Response {
     let mut res = Response::new(Body::from(body));
     *res.status_mut() = StatusCode::FORBIDDEN;
     res.headers_mut().insert(
@@ -141,5 +180,26 @@ mod tests {
         assert_eq!(host_part("[::1]:8081"), "::1");
         assert_eq!(host_part("localhost"), "localhost");
         assert_eq!(host_part("Box.Tail.TS.net:8095"), "box.tail.ts.net");
+    }
+
+    #[test]
+    fn state_changing_methods() {
+        assert!(is_state_changing(&Method::POST));
+        assert!(is_state_changing(&Method::PUT));
+        assert!(is_state_changing(&Method::DELETE));
+        assert!(is_state_changing(&Method::PATCH));
+        assert!(!is_state_changing(&Method::GET));
+        assert!(!is_state_changing(&Method::HEAD));
+        assert!(!is_state_changing(&Method::OPTIONS));
+    }
+
+    #[test]
+    fn cross_site_classification() {
+        assert!(is_cross_site("cross-site"));
+        assert!(is_cross_site("same-site"));
+        assert!(is_cross_site("CROSS-SITE"));
+        // same-origin and user-initiated navigation are legitimate.
+        assert!(!is_cross_site("same-origin"));
+        assert!(!is_cross_site("none"));
     }
 }
