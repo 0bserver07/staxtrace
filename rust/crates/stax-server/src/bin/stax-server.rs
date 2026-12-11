@@ -110,6 +110,8 @@ async fn main() -> Result<()> {
     );
 
     let app_dir = cli.data_dir.unwrap_or_else(stax_core::settings::app_dir);
+    // M8 of the 2026-11-13 review: keep the data dir private to its owner.
+    stax_core::settings::tighten_app_dir(&app_dir);
     let store_path = app_dir.join("store.db");
     let package_dir = cli.package_dir.unwrap_or_else(default_package_dir);
     let static_dir = cli.static_dir.or_else(|| {

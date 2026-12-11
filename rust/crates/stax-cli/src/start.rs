@@ -319,6 +319,8 @@ fn py_resolve(path: &Path) -> PathBuf {
 /// `mkdir(exist_ok=True)` is **not** recursive in the reference, so a home whose
 /// own parent is missing fails here rather than being created; reproduced.
 fn ensure_state_dir(state_dir: &Path) -> Result<String> {
+    // M8 of the 2026-11-13 review: the data dir holds every transcript.
+    stax_core::settings::tighten_app_dir(state_dir);
     let marker = state_dir.join("config.json");
     if marker.exists() {
         return Ok(String::new());
@@ -331,6 +333,7 @@ fn ensure_state_dir(state_dir: &Path) -> Result<String> {
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(err) => return Err(err.into()),
     }
+    stax_core::settings::tighten_app_dir(state_dir);
     std::fs::write(&marker, marker_json())?;
     Ok(out)
 }
