@@ -79,6 +79,19 @@ you run a verb that needs one. The calls that exist, and what they send:
 There is **no pricing or FX network call** in the current build (pricing is
 resolved from a compiled-in snapshot; both have offline behavior).
 
+## Verifying a release
+
+Release archives are built in a job that holds no write token, then signed
+with GitHub build provenance by a separate job that runs no repository code.
+To check that an archive was built by this repository's release workflow:
+
+```bash
+gh attestation verify staxtrace-<tag>-<target>.tar.gz --repo 0bserver07/staxtrace
+```
+
+The `.sha256` file next to each archive is made by that same publish job.
+Releases before this change (v1.0.0 and earlier) carry no attestation.
+
 ## Supported Versions
 
 Only the latest release receives security updates.
