@@ -389,8 +389,16 @@ fn print_init_banner(
         "  Save the key below in your password manager NOW. To read this data on\n  \
          another device, copy the SAME key there — devices must share one key.\n"
     );
-    println!("  Key (store securely — shown once):");
-    println!("    {}", identity.secret);
+    // L13 of the 2026-11-13 review: when an agent (or a log) captures this
+    // output, a printed key is copied into a transcript, then the store, its
+    // backups and the model provider. Only a terminal gets the key itself.
+    if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        println!("  Key (store securely — shown once):");
+        println!("    {}", identity.secret);
+    } else {
+        println!("  Key: not printed, because this output is not a terminal. It is in the");
+        println!("  key file below; copy it into your password manager from there.");
+    }
     println!();
     println!("  Fingerprint: {}", identity.fingerprint);
     println!("  Device:      {device_uuid}");
