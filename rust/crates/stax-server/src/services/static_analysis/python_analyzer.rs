@@ -97,7 +97,7 @@ fn availability_summary(radon: bool, ruff: bool, mypy: bool) -> (bool, String) {
     if radon {
         have_any = true;
     } else {
-        parts.push("radon not installed (pip install 'stackunderflow[analysis]')");
+        parts.push("radon not installed (pip install radon)");
     }
     if ruff {
         have_any = true;
@@ -107,7 +107,7 @@ fn availability_summary(radon: bool, ruff: bool, mypy: bool) -> (bool, String) {
     if mypy {
         have_any = true;
     } else {
-        parts.push("mypy not installed (pip install 'stackunderflow[analysis]')");
+        parts.push("mypy not installed (pip install mypy)");
     }
     (have_any, parts.join("; "))
 }
@@ -718,9 +718,9 @@ mod tests {
         assert!(!have_any);
         assert_eq!(
             reason,
-            "radon not installed (pip install 'stackunderflow[analysis]'); \
+            "radon not installed (pip install radon); \
              ruff not on PATH (pip install ruff); \
-             mypy not installed (pip install 'stackunderflow[analysis]')"
+             mypy not installed (pip install mypy)"
         );
 
         // One tool is enough (reference: "at least one metric can run").
@@ -728,8 +728,8 @@ mod tests {
         assert!(have_any);
         assert_eq!(
             reason,
-            "radon not installed (pip install 'stackunderflow[analysis]'); \
-             mypy not installed (pip install 'stackunderflow[analysis]')"
+            "radon not installed (pip install radon); \
+             mypy not installed (pip install mypy)"
         );
 
         let (have_any, reason) = availability_summary(true, true, true);

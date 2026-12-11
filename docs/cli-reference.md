@@ -169,8 +169,8 @@ race). Both print the same two-line banner as a normal start.
 
 > **Restart after upgrades.** `stax start` is a long-lived
 > process that loads the application code into memory once at boot.
-> New releases (`pip install -U stackunderflow`) and any locally
-> installed code changes only take effect after the server restarts —
+> New releases (`brew upgrade staxtrace`, or a newer release archive) and
+> any locally built changes only take effect after the server restarts —
 > stop with Ctrl+C and re-run `stax start`. Routes added in a
 > new version will return `404` until then.
 
@@ -2038,9 +2038,9 @@ Usage: stax discovery demote-uncited [OPTIONS]
 
 Per-session static analysis (complexity / lint / type-completeness deltas
 over the files a session touched, reconstructed via playback) plus
-LLM-graded session quality. Optional dependencies: `pip install
-'stackunderflow[analysis]'` adds `radon` + `mypy` for Python; `tsc` /
-`eslint` / `go` / `gocyclo` must be on `PATH` for TypeScript and Go. A
+LLM-graded session quality. Optional tools: `radon` and `ruff` (`pip install
+radon ruff`) plus `python3` for Python; `tsc` / `eslint` / `go` / `gocyclo`
+must be on `PATH` for TypeScript and Go. A
 missing tool produces a warning for that language and skips cleanly.
 
 ### `stax analyze session`

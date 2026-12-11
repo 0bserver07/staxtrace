@@ -80,9 +80,13 @@ pub struct SyncJsonArgs {
     pub as_json: bool,
 }
 
-/// `_SYNC_INSTALL_HINT`.
-const SYNC_INSTALL_HINT: &str = "  This command needs optional dependencies that aren't installed.\n\
-                                 \x20 Install them with:  pip install 'stackunderflow[sync]'";
+/// `_SYNC_INSTALL_HINT`, rewritten for the binary.
+///
+/// The Python reference said `pip install 'stackunderflow[sync]'`. That never
+/// helped a Rust build (the missing piece is an S3 client this binary does not
+/// carry), and this project publishes nothing on PyPI.
+const SYNC_INSTALL_HINT: &str = "  This build syncs only to ssh:// destinations (it has no S3 client).\n\
+                                 \x20 Point sync at ssh://host/path instead: see `stax sync init --help`.";
 
 /// `_sync_missing_deps(need_bucket=…, bucket_url=…)`.
 ///
@@ -406,8 +410,12 @@ mod tests {
     fn the_install_hint_is_two_lines_with_the_references_indentation() {
         assert_eq!(
             SYNC_INSTALL_HINT,
-            "  This command needs optional dependencies that aren't installed.\n  \
-             Install them with:  pip install 'stackunderflow[sync]'"
+            "  This build syncs only to ssh:// destinations (it has no S3 client).\n  \
+             Point sync at ssh://host/path instead: see `stax sync init --help`."
+        );
+        assert!(
+            !SYNC_INSTALL_HINT.contains("pip install"),
+            "never point users at a PyPI name we do not hold"
         );
     }
 
