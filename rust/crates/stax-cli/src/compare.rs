@@ -238,7 +238,7 @@ mod tests {
         let parsed = Wrap::try_parse_from([
             "x",
             "--project",
-            "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
+            "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
         ])
         .expect("a leading-hyphen slug is a value");
         assert_eq!(parsed.args.project.len(), 1);

@@ -26,7 +26,7 @@ set -uo pipefail
 cd "$(dirname "$0")"
 RUST_DIR="$PWD"
 REPO="$(git rev-parse --show-toplevel)"
-PY_ROOT="${STAX_PARITY_PY_ROOT:-/media/tmos-bumblebe/dev_dev/year26/jul26/StackUnderflow}"
+PY_ROOT="${STAX_PARITY_PY_ROOT:-/media/user-datadisk/dev_dev/year26/jul26/StackUnderflow}"
 PY="${STAX_PARITY_PY:-$PY_ROOT/.venv/bin/python}"
 BUDGET_MS=400
 

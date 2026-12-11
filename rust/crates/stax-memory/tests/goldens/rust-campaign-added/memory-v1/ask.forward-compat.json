@@ -3,15 +3,15 @@
   "command": "ask",
   "query": {
     "question": "does the envelope survive a newer producer",
-    "project": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
+    "project": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
     "since": null,
     "limit": 1
   },
   "results": [
     {
       "session_id": "f0000000-0000-4000-8000-000000000001",
-      "project_slug": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
-      "project_path": "/Users/yadkonrad/dev/dev/year26/jan26/StackUnderflow",
+      "project_slug": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
+      "project_path": "/Users/developer/dev/dev/year26/jan26/StackUnderflow",
       "provider": "claude",
       "first_ts": "2026-06-14T09:12:03.114Z",
       "last_ts": "2026-06-14T11:48:52.507Z",

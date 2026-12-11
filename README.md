@@ -176,14 +176,14 @@ staxtrace — last 7 days
 ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━┓
 ┃ Project                                     ┃     Cost ┃ Messages ┃ Sessions ┃
 ┡━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━┩
-│ -Users-yadkonrad-dev-dev-year26-jan26-Stac… │ $1081.59 │    3,514 │       20 │
-│ -Users-yadkonrad-dev-dev-year26-jan26-new-… │  $635.22 │      998 │        2 │
-│ -Users-yadkonrad-dev-dev-year26-jan26-bour… │  $289.22 │      905 │        2 │
-│ -Users-yadkonrad-dev-dev-year26-feb26-chim… │  $239.58 │    1,254 │       11 │
-│ -Users-yadkonrad-dev-dev-year26-feb26-clau… │  $203.06 │      593 │        4 │
-│ -Users-yadkonrad-dev-dev-year26-may26-Stud… │  $157.24 │      176 │        2 │
+│ -Users-developer-dev-dev-year26-jan26-Stac… │ $1000.00 │    3,514 │       20 │
+│ -Users-developer-dev-dev-year26-jan26-new-… │  $600.00 │      998 │        2 │
+│ -Users-developer-dev-dev-year26-jan26-bour… │  $250.00 │      905 │        2 │
+│ -Users-developer-dev-dev-year26-feb26-chim… │  $200.00 │    1,254 │       11 │
+│ -Users-developer-dev-dev-year26-feb26-clau… │  $150.00 │      593 │        4 │
+│ -Users-developer-dev-dev-year26-may26-Stud… │  $100.00 │      176 │        2 │
 └─────────────────────────────────────────────┴──────────┴──────────┴──────────┘
-Total: $2894.57  8,315 messages  59 sessions
+Total: $2300.00  8,315 messages  59 sessions
 ```
 
 ### 3. Waste audit & cost optimization (`stax optimize`)
@@ -193,7 +193,7 @@ $ stax optimize
 Waste report — last 30 days
 
 Q&A loops:
-  -Users-yadkonrad-dev-dev-year26-feb26-claude-sessions: 6 looped pair(s)
+  -Users-developer-dev-dev-year26-feb26-claude-sessions: 6 looped pair(s)
     - "if u were to review our entire conversations, whats is the oscillation like?"
 
 Structural patterns:
@@ -213,7 +213,7 @@ $ stax memory decisions "cache"
 Past decisions matching 'cache' (14 session(s))
 
   [claude] 18d87ee4-b01…  2026-05-20T03:21:26  msgs=445  $115.0498
-      -Users-yadkonrad-dev-dev-year26-jan26-staxtrace  /Users/yadkonrad/dev/dev/year26/jan26/staxtrace
+      -Users-developer-dev-dev-year26-jan26-staxtrace  /Users/developer/dev/dev/year26/jan26/staxtrace
       … remove a leaked email and force-pushed. Please garbage-collect the dangling/unreachable commits so cached SHAs stop resolving.
 
   [claude] 5be67015-9a4…  2026-05-20T01:56:58  msgs=198  $22.2723

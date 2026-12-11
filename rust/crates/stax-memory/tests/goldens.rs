@@ -697,7 +697,7 @@ fn environment_dependent_values_ride_through_as_opaque_strings() {
     // An absolute macOS path from the maintainer's store, on a Linux runner.
     assert_eq!(
         env.query["path"].as_str(),
-        Some("/Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py")
+        Some("/Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py")
     );
     // A timestamp with a trailing Z, never re-parsed into a chrono type.
     assert_eq!(

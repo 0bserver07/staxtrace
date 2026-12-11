@@ -37,7 +37,7 @@
 # satisfied.
 
 # ── project selection (stripped on merge; here so the file stands alone) ─────
-P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 
 # ── the four periods ─────────────────────────────────────────────────────────
 # `month` is the default and is stable within a calendar month; `today` is
@@ -93,13 +93,13 @@ CMP-bad-last-wins   | GET | /api/compare?period=today&period=nonsense | -
 # `model_day_mart` carries no `project_id`. These rows are the only ones in the
 # file that exercise the pricing seam (DIV-056), which is why the miss case is
 # here too: it proves the fallback returns `[]` rather than falling back again.
-!CMP-proj-1         | GET | /api/compare?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
-!CMP-proj-all       | GET | /api/compare?period=all&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
-!CMP-proj-today     | GET | /api/compare?period=today&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
-!CMP-proj-multi     | GET | /api/compare?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&project=-home-u-nope | -
+!CMP-proj-1         | GET | /api/compare?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
+!CMP-proj-all       | GET | /api/compare?period=all&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
+!CMP-proj-today     | GET | /api/compare?period=today&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
+!CMP-proj-multi     | GET | /api/compare?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&project=-home-u-nope | -
 !CMP-proj-miss      | GET | /api/compare?project=-no-such-project-anywhere | -
-!CMP-proj-prov      | GET | /api/compare?period=all&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&provider=claude | -
-!CMP-proj-prov-empty | GET | /api/compare?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&provider= | -
+!CMP-proj-prov      | GET | /api/compare?period=all&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&provider=claude | -
+!CMP-proj-prov-empty | GET | /api/compare?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&provider= | -
 
 # ── method + unknown-parameter shapes ────────────────────────────────────────
 # Deterministic: no body from the handler at all.

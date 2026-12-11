@@ -1,8 +1,8 @@
 # Agent remotes — query other machines' session history in place
 
 **Status:** Design proposal — agreed direction, not yet scheduled.
-**Origin:** 2026-07-30. During the tmos-hq migration, one agent (on the Mac)
-observed another agent's live session (on tmos-hq) by hand: ssh → query the
+**Origin:** 2026-07-30. During the user-hq migration, one agent (on the Mac)
+observed another agent's live session (on user-hq) by hand: ssh → query the
 remote store → watch messages land within seconds of being written. This spec
 productizes that.
 **Related:** `docs/cross-agent-knowledge-rfc.md` (the knowledge-layer vision;
@@ -10,8 +10,8 @@ names this exact cold-start gap), `docs/specs/sync-hub.md` (the *aggregation*
 answer — a hub that merges stores), issue #100 (encrypted aggregate sync).
 This is the third point in that design space: **federation**. Don't merge
 stores; call them where they live. A copy is stale the moment it lands — a
-call never is (observed concretely: the tmos copy of the store overtook the
-Mac original within a day, because only tmos had a running watcher).
+call never is (observed concretely: the user copy of the store overtook the
+Mac original within a day, because only user had a running watcher).
 
 ---
 
@@ -20,7 +20,7 @@ Mac original within a day, because only tmos had a running watcher).
 A session address is `host + data-dir + project`:
 
 ```
-tmos-hq : /media/tmos-bumblebe/dev_dev/year26/jul26/stackunderflow-data : <project-slug>
+user-hq : /media/user-datadisk/dev_dev/year26/jul26/stackunderflow-data : <project-slug>
 └ area code               └ exchange (the dataset)                        └ number
 ```
 
@@ -41,7 +41,7 @@ Both halves of the transport already exist as of the July work:
 - A live shared SQLite across machines is corruption bait and violates
   local-first. Never.
 - No new daemon: the remote end only needs sshd + `stax` on PATH, both already
-  true on tmos-hq.
+  true on user-hq.
 - Agent-facing surface is the existing skills mechanism: the SKILL.md that
   documents `stax memory …` grows a "remotes" section. Any agent that can shell
   out — Claude Code, Codex, Cursor — gets it for free, which keeps the
@@ -50,13 +50,13 @@ Both halves of the transport already exist as of the July work:
 ## Phase 1 — the address book and `--at` (small)
 
 ```
-stax remote add tmos-hq ssh://user@host.example-tailnet.ts.net:22/media/.../stackunderflow-data
+stax remote add user-hq ssh://user@host.example-tailnet.ts.net:22/media/.../stackunderflow-data
 stax remote ls | rm
 
-stax memory sessions  --at tmos-hq [--project <slug>]
-stax memory decisions --at tmos-hq "topic"
-stax memory ask       --at tmos-hq "question"
-stax resume           --at tmos-hq [PATH]
+stax memory sessions  --at user-hq [--project <slug>]
+stax memory decisions --at user-hq "topic"
+stax memory ask       --at user-hq "question"
+stax resume           --at user-hq [PATH]
 ```
 
 Implementation: `remotes` map in config.json →
@@ -74,19 +74,19 @@ version skew between machines must degrade, not break.
 ## Phase 2 — observe (small-medium)
 
 ```
-stax observe tmos-hq                     # most recent active session there
-stax observe tmos-hq <session-id>        # tail one session
+stax observe user-hq                     # most recent active session there
+stax observe user-hq <session-id>        # tail one session
 ```
 
 Poll the remote store for new `messages` rows (`content_text`, `role`, `seq` —
 note the column is `content_text`, not `content`), render like a log tail.
 Freshness bound = the remote watcher's ingest lag, measured at ~seconds on
-tmos-hq. `--json` emits an envelope per batch for programmatic use.
+user-hq. `--json` emits an envelope per batch for programmatic use.
 
 ## Phase 3 — the inbox (medium; the actual telephone)
 
 ```
-stax msg send tmos-hq "P0 mart fix landed, branch feat/…, your move"
+stax msg send user-hq "P0 mart fix landed, branch feat/…, your move"
 stax msg inbox [--json]     # own messages; read marks seen
 ```
 
@@ -128,6 +128,6 @@ context. Phases 1–3 are wiring, not architecture.
 ## First real use (acceptance test)
 
 Two live agents, one on each machine, complete a task using only the tool:
-tmos's agent finishes a work item, `stax msg send mac …`; the Mac agent's next
+user's agent finishes a work item, `stax msg send mac …`; the Mac agent's next
 session surfaces it via hook, reads the branch with
-`stax memory sessions --at tmos-hq`, and replies. No human relay.
+`stax memory sessions --at user-hq`, and replies. No human relay.

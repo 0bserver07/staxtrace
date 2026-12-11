@@ -339,7 +339,7 @@ return **3 rows**. Measured:
 | request | Python | Rust |
 |---|---|---|
 | `…/04a86c63…/quality` (3 messages) | 1507 / 1503 ms | 3927 / 8006 ms |
-| `…/37c6275a…/quality` (190 messages) | 2293 / 3000 ms | 6081 / 5175 ms |
+| `…/00000000…/quality` (190 messages) | 2293 / 3000 ms | 6081 / 5175 ms |
 | `…/no-such-session-anywhere/quality` (404) | 6.0 / 5.5 ms | 4.3 / 4.8 ms |
 | `sqlite3` CLI, the join alone | 6.35 s wall | — |
 

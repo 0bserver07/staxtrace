@@ -66,7 +66,7 @@
 # ordinary process memory. Verified against `reports/forks.py` and
 # `routes/forks.py` rather than the docstrings. Every row below is safe.
 
-P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 
 # ── validation first: these 400 before the scope is built and never cache ────
 # `_PERIOD_ALIASES.get(period)` misses, and the message joins the alias table
@@ -97,7 +97,7 @@ F-forks-all         | GET | /api/forks?period=all             | -
 # is still the same key — a present-but-empty param that must not widen scope.
 F-forks-empty-log   | GET | /api/forks?period=all&log_path=   | -
 # The same project named explicitly: same slug, same ids, same key.
-F-forks-log-path    | GET | /api/forks?period=all&log_path=/x/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+F-forks-log-path    | GET | /api/forks?period=all&log_path=/x/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 
 # ── the day-aligned periods, one cold computation each ───────────────────────
 F-forks-today       | GET | /api/forks?period=today           | -

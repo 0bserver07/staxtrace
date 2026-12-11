@@ -154,7 +154,7 @@ impl MemoryOptions {
 pub struct MemoryArgs {
     /// Run this query on a registered remote's dataset instead of the local
     /// store (agent-remotes Phase 1; see `stax remote ls`). Global so it can
-    /// sit after the subverb, as in `stax memory sessions --at tmos-hq`.
+    /// sit after the subverb, as in `stax memory sessions --at user-hq`.
     #[arg(long = "at", value_name = "REMOTE", global = true)]
     pub at: Option<String>,
 

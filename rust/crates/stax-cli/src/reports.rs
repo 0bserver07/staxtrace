@@ -353,7 +353,7 @@ mod tests {
         let real = Wrap::try_parse_from([
             "x",
             "--project",
-            "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
+            "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
         ])
         .expect("a real slug parses");
         assert_eq!(real.args.include.len(), 1);

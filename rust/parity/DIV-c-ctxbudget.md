@@ -79,7 +79,7 @@ decides whether the caller gets a project budget or the global one, and *which
 directory* the project budget is computed over.
 
 Measured on `rust/.parity-state/fresh/store.db`:
-`-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow` has **four** rows
+`-Users-developer-dev-dev-year26-jan26-StackUnderflow` has **four** rows
 (`claude` id 109, `codex` 160, `antigravity` 206, `grok` 288). v030 added
 `idx_projects_slug ON projects(slug)`, a slug-only index, so the planner walks
 it and yields ascending `rowid` — the `claude` row, arbitrarily, because it was

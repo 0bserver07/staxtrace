@@ -220,11 +220,11 @@ only `verdict` and `note` can tell them apart.
 `path = log_path_str or deps.current_log_path`, and `scope`/`list_worktrees`
 both branch on that value's truthiness. The shared case file selects a project
 early (`P-by-dir-known`), which sets `deps.current_log_path` to
-`/home/tmos/.claude/projects/-media-…-StackUnderflow` — a directory that is not
+`/home/user/.claude/projects/-media-…-StackUnderflow` — a directory that is not
 a git repo. Measured: with the project selected, `GET /api/worktrees` answers
 
 ```json
-{"scope":"/home/tmos/.claude/projects/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow","worktrees":[],"summary":{"total":0,"safe_to_prune":0,"has_unique_work":0,"active":0,"attributed_cost_usd":0.0},"scanned_at":"…","currency":{…}}
+{"scope":"/home/user/.claude/projects/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow","worktrees":[],"summary":{"total":0,"safe_to_prune":0,"has_unique_work":0,"active":0,"attributed_cost_usd":0.0},"scanned_at":"…","currency":{…}}
 ```
 
 which is the same prefix the pre-existing `!W-worktrees` row recorded. Since no
