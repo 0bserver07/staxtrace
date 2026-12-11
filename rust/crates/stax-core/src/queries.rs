@@ -3366,16 +3366,28 @@ pub fn file_risk_summary(
 /// `cli._detect_cwd_project_slug` — which project does `cwd` belong to?
 ///
 /// This is the cwd-scoping the `memory` verbs apply when `--project` is absent.
-/// It is a **ledgered behavior**: on a store whose slugs came from a different
-/// machine nothing matches, the scope stays `None`, and the query silently runs
-/// unscoped. Ported as-is.
+/// `None` means no recorded project contains `cwd`; the verbs then answer with
+/// nothing and say so (they used to search every project — M5 of the
+/// 2026-11-13 review).
+///
+/// A slug-only project (no stored path) matches when its slug IS the slug of
+/// `cwd` or of one of its ancestor directories — whole path components. The
+/// reference tested a string prefix (`slug + "-"`), so `/x/app-v2` (slug
+/// `-x-app-v2`) matched the project at `/x/app` (slug `-x-app`). The
+/// filesystem root never counts as an ancestor.
 ///
 /// # Errors
 /// Never — a failing query yields `None`, as the Python `except` does.
 pub fn detect_cwd_project_slug(conn: &Connection, cwd: &str) -> Option<String> {
-    let cwd_slug: String = cwd
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+    let mangle = |path: &str| -> String {
+        path.chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+            .collect()
+    };
+    let ancestor_slugs: Vec<String> = std::path::Path::new(cwd)
+        .ancestors()
+        .filter(|dir| dir.parent().is_some())
+        .map(|dir| mangle(&dir.to_string_lossy()))
         .collect();
     let mut stmt = conn
         .prepare("SELECT DISTINCT slug, path FROM projects")
@@ -3406,7 +3418,7 @@ pub fn detect_cwd_project_slug(conn: &Connection, cwd: &str) -> Option<String> {
                 )
             }
             None => (
-                cwd_slug == slug || cwd_slug.starts_with(&format!("{slug}-")),
+                ancestor_slugs.contains(&slug),
                 i64::try_from(slug.chars().count()).unwrap_or(i64::MAX),
             ),
         };
@@ -5473,8 +5485,31 @@ mod tests {
             detect_cwd_project_slug(&conn, "/home/dev/beta"),
             Some("-home-dev-beta".to_string())
         );
-        // The ledgered behavior: a cwd no slug covers scopes to nothing, and the
-        // caller then queries every project.
+        // A cwd no project covers scopes to nothing; the memory verbs then
+        // answer with nothing rather than querying every project (M5).
+        assert_eq!(detect_cwd_project_slug(&conn, "/opt/elsewhere"), None);
+    }
+
+    /// M5 of the 2026-11-13 review: a sibling whose name merely starts with a
+    /// project's name is a different directory, not a subdirectory.
+    #[test]
+    fn a_sibling_directory_is_not_inside_a_project() {
+        let (_scratch, conn) = seeded();
+        assert_eq!(detect_cwd_project_slug(&conn, "/home/dev/alpha-v2"), None);
+        assert_eq!(
+            detect_cwd_project_slug(&conn, "/home/dev/alpha-v2/src"),
+            None
+        );
+        assert_eq!(
+            detect_cwd_project_slug(&conn, "/home/dev/alpha"),
+            Some("-home-dev-alpha".to_string())
+        );
+        // A project recorded at the filesystem root never adopts every cwd.
+        conn.execute(
+            "UPDATE projects SET slug = '-' WHERE slug = '-home-dev-beta'",
+            [],
+        )
+        .expect("relabel");
         assert_eq!(detect_cwd_project_slug(&conn, "/opt/elsewhere"), None);
     }
 

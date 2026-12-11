@@ -88,8 +88,9 @@ pub struct MemoryOptions {
     /// Shortcut for --format json.
     #[arg(long = "json", overrides_with = "as_json")]
     pub as_json: bool,
-    /// Project slug to scope to. Default: the current directory's project,
-    /// when StackUnderflow recognises it.
+    /// Project slug to scope to. Default: the current directory's project; from
+    /// a directory no recorded project contains, nothing is searched. Pass ''
+    /// to search every project.
     ///
     /// `allow_hyphen_values` because every slug starts with `-`
     /// (`-Users-you-dev-proj`): without it clap reads the value as a flag and
@@ -511,7 +512,17 @@ fn run_decisions(
     // (`queries::project_filter`), which is what makes the two agree.
     let slug = match &options.project {
         Some(slug) => Some(slug.clone()),
-        None => queries::detect_cwd_project_slug(conn, &paths::path_to_string(&env.cwd)),
+        None => match queries::detect_cwd_project_slug(conn, &paths::path_to_string(&env.cwd)) {
+            Some(slug) => Some(slug),
+            None => {
+                return Ok(unrecorded_scope(
+                    "decisions",
+                    echo,
+                    budget.tokens,
+                    json_mode,
+                ));
+            }
+        },
     };
     let result = match queries::search_past_decisions_indexed(
         conn,
@@ -700,7 +711,10 @@ fn run_worked(
     }
     let slug = match &options.project {
         Some(slug) => Some(slug.clone()),
-        None => queries::detect_cwd_project_slug(conn, &paths::path_to_string(&env.cwd)),
+        None => match queries::detect_cwd_project_slug(conn, &paths::path_to_string(&env.cwd)) {
+            Some(slug) => Some(slug),
+            None => return Ok(unrecorded_scope("worked", echo, budget.tokens, json_mode)),
+        },
     };
     let matches = match queries::find_sessions_where_action_worked_indexed(
         conn,
@@ -987,6 +1001,43 @@ pub(crate) fn envelope_line(
 }
 
 /// `cli._memory_fail` — the error envelope, or Click's parameter error.
+/// What a cwd-scoped `memory` verb says when no recorded project contains the
+/// cwd (M5 of the 2026-11-13 review). They used to search EVERY project, and
+/// the text output never said so.
+pub(crate) const UNRECORDED_SCOPE: &str = "no recorded project contains this directory, so \
+     nothing was searched; pass --project SLUG to search one project, or --project '' to \
+     search every project";
+
+/// The empty answer for [`UNRECORDED_SCOPE`]: a valid envelope with no results
+/// and a `scope_note` extra in JSON mode, the sentence alone in text mode.
+pub(crate) fn unrecorded_scope(
+    command: &str,
+    query: Map<String, Value>,
+    budget: i64,
+    json_mode: bool,
+) -> Output {
+    if json_mode {
+        let mut extra = Map::new();
+        extra.insert(
+            "scope_note".to_owned(),
+            Value::String(UNRECORDED_SCOPE.to_owned()),
+        );
+        return Output::ok(envelope_line(
+            command,
+            query,
+            Vec::new(),
+            budget,
+            false,
+            extra,
+        ));
+    }
+    let mut text = UNRECORDED_SCOPE.to_owned();
+    if let Some(first) = text.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    Output::ok(format!("{text}.\n"))
+}
+
 pub(crate) fn memory_fail(
     command: &str,
     query: &Map<String, Value>,
@@ -1247,6 +1298,53 @@ mod tests {
             limit: PyInt::from(20),
             context_budget: None,
         }
+    }
+
+    fn unrecorded_env() -> MemoryEnv {
+        MemoryEnv {
+            cwd: std::path::PathBuf::from("/opt/not-a-project"),
+            home: Some(std::path::PathBuf::from("/home/dev")),
+            budget_default: 2000,
+            weights: stax_core::queries::rank::DEFAULT_RANK_WEIGHTS,
+            now_epoch: 1_785_456_000.0,
+            index: None,
+        }
+    }
+
+    fn one_project_store() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().expect("store");
+        conn.execute_batch(
+            "CREATE TABLE projects (id INTEGER PRIMARY KEY, provider TEXT, slug TEXT, path TEXT);
+             INSERT INTO projects VALUES (1, 'claude', '-home-dev-alpha', NULL);",
+        )
+        .expect("seed");
+        conn
+    }
+
+    /// M5 of the 2026-11-13 review: from a directory no recorded project
+    /// contains, `decisions` and `worked` answer with nothing and say why —
+    /// before any query runs (this store has no sessions table to query).
+    #[test]
+    fn an_unrecorded_directory_searches_nothing_and_says_so() {
+        let conn = one_project_store();
+        let env = unrecorded_env();
+        let text = run_decisions(&conn, "cache", &options(false), &env).expect("runs");
+        assert_eq!(text.code, 0);
+        assert!(
+            text.stdout
+                .starts_with("No recorded project contains this directory")
+        );
+        assert!(text.stdout.contains("--project ''"));
+
+        let json = run_worked(&conn, "cache", &options(true), &env).expect("runs");
+        assert_eq!(json.code, 0);
+        assert!(
+            json.stdout.contains("\"result_count\": 0"),
+            "{}",
+            json.stdout
+        );
+        assert!(json.stdout.contains("\"scope_note\""), "{}", json.stdout);
+        assert!(json.stdout.contains("\"project\": null"), "{}", json.stdout);
     }
 
     fn row(session_id: &str, cost: f64) -> SessionMatch {
