@@ -355,11 +355,22 @@ fn list_tables(conn: &rusqlite::Connection) -> Option<Vec<String>> {
     }
 }
 
+/// A table name from the FOREIGN database, quoted as an SQL identifier (L19 of
+/// the 2026-11-13 review): the name comes out of Continue's own database, and
+/// was pasted into SQL bare.
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// The most session rows read from one Continue database (L19): a crafted
+/// database could otherwise make the read as long as it likes.
+const MAX_SESSION_ROWS: u32 = 200_000;
+
 /// `[d[0] for d in conn.execute(f"SELECT * FROM {table} LIMIT 0").description]`
 /// (`_column_names`).
 fn column_names(conn: &rusqlite::Connection, table: &str) -> Option<Vec<String>> {
     let stmt = conn
-        .prepare(&format!("SELECT * FROM {table} LIMIT 0"))
+        .prepare(&format!("SELECT * FROM {} LIMIT 0", quote_ident(table)))
         .ok()?;
     Some(
         stmt.column_names()
@@ -377,7 +388,10 @@ fn session_rows(
 ) -> Option<Vec<(i64, Map<String, Value>)>> {
     let columns = column_names(conn, sessions_table)?;
     let mut stmt = conn
-        .prepare(&format!("SELECT rowid, * FROM {sessions_table}"))
+        .prepare(&format!(
+            "SELECT rowid, * FROM {} LIMIT {MAX_SESSION_ROWS}",
+            quote_ident(sessions_table)
+        ))
         .ok()?;
     let mut rows = stmt.query([]).ok()?;
     let mut out = Vec::new();
@@ -605,6 +619,21 @@ fn coerce_timestamp(value: Option<&Value>, clock: Clock) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// L19 of the 2026-11-13 review: a hostile table name stays one
+    /// identifier.
+    #[test]
+    fn a_foreign_table_name_is_quoted_as_one_identifier() {
+        assert_eq!(super::quote_ident("sessions"), "\"sessions\"");
+        assert_eq!(super::quote_ident("a\" ; DROP"), "\"a\"\" ; DROP\"");
+        let conn = rusqlite::Connection::open_in_memory().expect("db");
+        conn.execute_batch("CREATE TABLE \"we\"\"ird\" (id INTEGER, title TEXT);")
+            .expect("schema");
+        assert_eq!(
+            super::column_names(&conn, "we\"ird"),
+            Some(vec!["id".to_owned(), "title".to_owned()])
+        );
+    }
+
     use super::*;
     use serde_json::json;
 

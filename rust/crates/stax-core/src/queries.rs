@@ -449,7 +449,7 @@ pub mod pyjson {
     pub fn loads(text: &str) -> Option<Value> {
         let bytes: Vec<char> = text.chars().collect();
         let mut cursor = 0usize;
-        let value = parse_value(&bytes, &mut cursor)?;
+        let value = parse_value(&bytes, &mut cursor, 0)?;
         skip_whitespace(&bytes, &mut cursor);
         (cursor == bytes.len()).then_some(value)
     }
@@ -460,11 +460,18 @@ pub mod pyjson {
         }
     }
 
-    fn parse_value(chars: &[char], cursor: &mut usize) -> Option<Value> {
+    /// How deep arrays and objects may nest before [`loads`] gives up (L2 of
+    /// the 2026-11-13 review). The parser recurses, so a crafted file of a
+    /// million `[` overflowed the watcher thread's stack and aborted every
+    /// `stax start`/`ingest` until it was removed. CPython's decoder stops near
+    /// 1,000 with `RecursionError`; real data never comes close.
+    const MAX_DEPTH: usize = 512;
+
+    fn parse_value(chars: &[char], cursor: &mut usize, depth: usize) -> Option<Value> {
         skip_whitespace(chars, cursor);
         match chars.get(*cursor)? {
-            '{' => parse_object(chars, cursor),
-            '[' => parse_array(chars, cursor),
+            '{' => parse_object(chars, cursor, depth + 1),
+            '[' => parse_array(chars, cursor, depth + 1),
             '"' => parse_string(chars, cursor).map(Value::Str),
             't' => parse_literal(chars, cursor, "true", Value::Bool(true)),
             'f' => parse_literal(chars, cursor, "false", Value::Bool(false)),
@@ -488,7 +495,10 @@ pub mod pyjson {
         Some(value)
     }
 
-    fn parse_object(chars: &[char], cursor: &mut usize) -> Option<Value> {
+    fn parse_object(chars: &[char], cursor: &mut usize, depth: usize) -> Option<Value> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
         *cursor += 1; // '{'
         let mut entries: Vec<(String, Value)> = Vec::new();
         skip_whitespace(chars, cursor);
@@ -504,7 +514,7 @@ pub mod pyjson {
                 return None;
             }
             *cursor += 1;
-            let value = parse_value(chars, cursor)?;
+            let value = parse_value(chars, cursor, depth)?;
             // Python keeps the LAST value for a duplicate key, at the original
             // key's position.
             match entries.iter_mut().find(|(name, _)| *name == key) {
@@ -523,7 +533,10 @@ pub mod pyjson {
         }
     }
 
-    fn parse_array(chars: &[char], cursor: &mut usize) -> Option<Value> {
+    fn parse_array(chars: &[char], cursor: &mut usize, depth: usize) -> Option<Value> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
         *cursor += 1; // '['
         let mut items: Vec<Value> = Vec::new();
         skip_whitespace(chars, cursor);
@@ -532,7 +545,7 @@ pub mod pyjson {
             return Some(Value::Array(items));
         }
         loop {
-            items.push(parse_value(chars, cursor)?);
+            items.push(parse_value(chars, cursor, depth)?);
             skip_whitespace(chars, cursor);
             match chars.get(*cursor) {
                 Some(',') => *cursor += 1,
@@ -5567,6 +5580,16 @@ mod tests {
         let risk = file_risk_summary(&conn, "/home/dev/alpha/main.py", Some("30d"), 5)
             .expect("query runs");
         assert_eq!(risk.since.as_deref(), Some("30d"));
+    }
+
+    /// L2 of the 2026-11-13 review: nesting past the cap is a decode failure,
+    /// not a stack overflow; ordinary nesting still parses.
+    #[test]
+    fn absurd_nesting_is_rejected_without_overflowing_the_stack() {
+        assert!(pyjson::loads(&"[".repeat(1_000_000)).is_none());
+        assert!(pyjson::loads(&"{\"a\":".repeat(100_000)).is_none());
+        let deep_but_fine = format!("{}1{}", "[".repeat(100), "]".repeat(100));
+        assert!(pyjson::loads(&deep_but_fine).is_some());
     }
 
     #[test]

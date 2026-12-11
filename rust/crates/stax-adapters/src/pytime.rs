@@ -284,20 +284,24 @@ fn parse_isoformat(text: &str) -> Option<Stamp> {
     let bytes = text.as_bytes();
     // Extended `YYYY-MM-DD` first, then basic `YYYYMMDD`; anything else is one
     // of the forms this port deliberately rejects.
+    // `str::get`, never `&text[a..b]`: a byte range that ends inside a
+    // multi-byte character panicked, and one non-ASCII timestamp in a
+    // Copilot/Continue/OpenCode file killed the watcher thread (L3 of the
+    // 2026-11-13 review). `get` answers `None` there, i.e. "not ISO".
     let (year, month, day, mut rest) = if bytes.len() >= 10 && bytes[4] == b'-' && bytes[7] == b'-'
     {
         (
-            digits(&text[0..4])?,
-            digits(&text[5..7])?,
-            digits(&text[8..10])?,
-            &text[10..],
+            digits(text.get(0..4)?)?,
+            digits(text.get(5..7)?)?,
+            digits(text.get(8..10)?)?,
+            text.get(10..)?,
         )
-    } else if bytes.len() >= 8 && text[..8].bytes().all(|byte| byte.is_ascii_digit()) {
+    } else if bytes.len() >= 8 && bytes[..8].iter().all(u8::is_ascii_digit) {
         (
-            digits(&text[0..4])?,
-            digits(&text[4..6])?,
-            digits(&text[6..8])?,
-            &text[8..],
+            digits(text.get(0..4)?)?,
+            digits(text.get(4..6)?)?,
+            digits(text.get(6..8)?)?,
+            text.get(8..)?,
         )
     } else {
         return None;
@@ -445,6 +449,21 @@ fn days_in_month(year: i64, month: u32) -> u32 {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// L3 of the 2026-11-13 review: a multi-byte character across a field
+    /// boundary is "not ISO", never a panic.
+    #[test]
+    fn a_non_ascii_timestamp_is_rejected_not_a_panic() {
+        for text in [
+            "2026-01-0\u{e9}T00:00:00",
+            "2026010\u{e9}",
+            "20260101\u{e9}",
+            "2026-01-01\u{e9}",
+        ] {
+            let _ = parse_isoformat(text); // must return, not panic
+        }
+        assert!(parse_isoformat("2026-01-0\u{e9}T00:00:00").is_none());
+    }
 
     #[test]
     fn from_timestamp_matches_cpython_on_the_shapes_adapters_produce() {

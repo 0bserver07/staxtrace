@@ -843,6 +843,12 @@ fn builder_tail(after: &str) -> Option<&str> {
 /// `read_text()` does not catch `UnicodeDecodeError`, and the exception escapes
 /// this function. See the module header.
 pub fn discover_tasks(claude_root: &Path, team_id: &str) -> Result<Vec<TaskRecord>> {
+    // L20 of the 2026-11-13 review: `team_id` is a team name taken from a
+    // transcript, and was joined into a path as-is — `../../.ssh` read another
+    // directory's JSON into the store. Only a plain name is a team directory.
+    if !is_plain_name(team_id) {
+        return Ok(Vec::new());
+    }
     let tasks_dir = claude_root.join("tasks").join(team_id);
     if !tasks_dir.is_dir() {
         return Ok(Vec::new());
@@ -1426,8 +1432,35 @@ fn materialize_inner(
     Ok(report)
 }
 
+/// `[A-Za-z0-9._-]+`, and not `.` or `..`: a name that stays one path component.
+fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
 #[cfg(test)]
 mod tests {
+    /// L20 of the 2026-11-13 review.
+    #[test]
+    fn a_team_name_that_is_a_path_finds_no_tasks() {
+        for name in ["team-a", "Team_1.v2"] {
+            assert!(super::is_plain_name(name), "{name}");
+        }
+        for name in ["", ".", "..", "../x", "a/b", "/etc", "a\\b", "x\0"] {
+            assert!(!super::is_plain_name(name), "{name:?}");
+        }
+        let root = std::env::temp_dir();
+        assert!(
+            super::discover_tasks(&root, "../..")
+                .expect("runs")
+                .is_empty()
+        );
+    }
+
     use super::*;
 
     // ── BUILDER_RE ───────────────────────────────────────────────────────────

@@ -232,7 +232,14 @@ fn exceeds_depth(bytes: &[u8], limit: usize) -> bool {
 #[must_use]
 pub fn stat_or_skip(path: &Path) -> Option<u64> {
     // LOG: python warns "Cannot stat %s".
-    let size = std::fs::metadata(path).ok()?.len();
+    let meta = std::fs::metadata(path).ok()?;
+    // L4 of the 2026-11-13 review: a FIFO or a device (a symlink to
+    // `/dev/zero`) reports size 0 and passed the cap, then blocked or never
+    // ended. Only a regular file is a session file.
+    if !meta.is_file() {
+        return None;
+    }
+    let size = meta.len();
     if size > MAX_SESSION_FILE_BYTES {
         // LOG: python warns "Skipping %s: size %d exceeds cap %d".
         return None;
