@@ -152,6 +152,7 @@ fn run_with_timeout(cmd: &mut Command, stdin_data: Option<&str>) -> Result<RunOu
         Stdio::null()
     });
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.current_dir(super::NEUTRAL_CWD);
     let mut child = cmd.spawn().map_err(RunError::Spawn)?;
     if let (Some(data), Some(mut pipe)) = (stdin_data, child.stdin.take()) {
         let owned = data.to_owned();
@@ -446,6 +447,20 @@ for node in ast.walk(tree):
 print(json.dumps({"functions": total, "typed": typed}))
 "#;
 
+/// The `python3` invocation for [`TYPE_COMPLETENESS_SCRIPT`].
+///
+/// `-I` (isolated): no cwd or script dir on `sys.path`, no `PYTHON*` env, no
+/// user site. Without it `import ast, json` resolved a `json.py` sitting in the
+/// cwd first, so analyzing a session from inside a repo ran that repo's code.
+fn type_completeness_command(file_path: &Path) -> Command {
+    let mut cmd = Command::new("python3");
+    cmd.arg("-I")
+        .arg("-c")
+        .arg(TYPE_COMPLETENESS_SCRIPT)
+        .arg(file_path.as_os_str());
+    cmd
+}
+
 /// `_type_completeness` (reference lines 207–263) — ratio of fully typed
 /// function signatures (all args annotated, `self`/`cls` exempt, return
 /// annotated), in `[0, 1]`, raw counts in details. No-function files report
@@ -456,10 +471,7 @@ fn type_completeness(file_path: &Path, content: &str) -> MetricOutcome {
     if content.trim().is_empty() {
         return (None, Map::new(), None);
     }
-    let mut cmd = Command::new("python3");
-    cmd.arg("-c")
-        .arg(TYPE_COMPLETENESS_SCRIPT)
-        .arg(file_path.as_os_str());
+    let mut cmd = type_completeness_command(file_path);
     let out = match run_with_timeout(&mut cmd, Some(content)) {
         Ok(out) => out,
         Err(RunError::Timeout) => {
@@ -723,5 +735,50 @@ mod tests {
         let (have_any, reason) = availability_summary(true, true, true);
         assert!(have_any);
         assert_eq!(reason, "");
+    }
+
+    /// M10 of the 2026-11-13 review. Plants a `json.py` and an `ast.py` that
+    /// abort with a marker, makes their directory the cwd on purpose (the
+    /// production spawn uses `/`; this proves `-I` alone already holds), and
+    /// checks the real walk ran. Without `-I` this exits with the marker.
+    #[test]
+    fn a_json_py_in_the_cwd_is_never_imported() {
+        if !cli_available("python3") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "stax-pyiso-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        for planted in ["json.py", "ast.py"] {
+            std::fs::write(dir.join(planted), "raise SystemExit('PLANTED')\n").expect("plant");
+        }
+        let source = "def f(a: int) -> int:\n    return a\n";
+        let mut cmd = type_completeness_command(&dir.join("x.py"));
+        cmd.current_dir(&dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("python3 spawns");
+        {
+            use std::io::Write as _;
+            child
+                .stdin
+                .take()
+                .expect("stdin")
+                .write_all(source.as_bytes())
+                .expect("feed");
+        }
+        let out = child.wait_with_output().expect("python3 exits");
+        let _ = std::fs::remove_dir_all(&dir);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "planted module ran: {stderr}");
+        assert!(!stderr.contains("PLANTED"), "{stderr}");
+        let parsed: Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert_eq!(parsed, json!({"functions": 1, "typed": 1}));
     }
 }
