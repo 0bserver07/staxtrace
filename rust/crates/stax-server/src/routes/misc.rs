@@ -346,9 +346,24 @@ async fn ollama_proxy_route(PathParam(path): PathParam<String>, request: Request
 /// therefore gets the same 502 as a dead Ollama, which is why the `to_bytes`
 /// failure below is not a separate 400.
 async fn forward_to_ollama(path: String, request: Request) -> Response {
+    // Security: the decoded path goes into a raw request line, so a CR LF in it
+    // would split the request (see `ollama_proxy::is_safe_path`).
+    if !ollama_proxy::is_safe_path(&path) {
+        return invalid_path();
+    }
+    let declared = request
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok());
+    if declared.is_some_and(|len| len > ollama_proxy::MAX_BODY_BYTES) {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
     let method = request.method().clone();
     let headers = ollama_proxy::forwarded_headers(request.headers());
-    let body = match axum::body::to_bytes(request.into_body(), usize::MAX).await {
+    // An undeclared (chunked) entity past the cap fails the read and gets the
+    // same 502 as a client that disconnects mid-upload.
+    let body = match axum::body::to_bytes(request.into_body(), ollama_proxy::MAX_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(_) => return ollama_unavailable(),
     };
@@ -628,6 +643,41 @@ mod tests {
                 "{method} {uri}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M2 of the 2026-11-13 review: a percent-encoded CR LF in the wildcard is
+    /// decoded by axum before the handler sees it. It must be a 400 here, never
+    /// a forwarded (split) request — and never the 502 that would mean we tried.
+    #[tokio::test]
+    async fn a_request_splitting_path_is_a_400_not_a_forward() {
+        let (router, dir) = app("ollama-crlf");
+        for uri in [
+            "/ollama-api/pull%20HTTP/1.1%0D%0AX-Injected:%201%0D%0A%0D%0A",
+            "/ollama-api/tags%0A",
+            "/ollama-api/tags%20x",
+        ] {
+            let (status, body) = send(&router, verb("POST", uri)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(body, r#"{"error":"Invalid path"}"#, "{uri}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_declared_body_over_the_cap_is_a_413_without_reading_it() {
+        let (router, dir) = app("ollama-cap");
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/ollama-api/chat")
+            .header(
+                "content-length",
+                (ollama_proxy::MAX_BODY_BYTES + 1).to_string(),
+            )
+            .body(Body::empty())
+            .expect("request");
+        let (status, _) = send(&router, request).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
