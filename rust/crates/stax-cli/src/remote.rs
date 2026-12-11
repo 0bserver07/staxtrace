@@ -336,8 +336,11 @@ pub fn run_at(name: &str, original_args: &[String]) -> Result<ExitCode> {
         let output = command
             .output()
             .with_context(|| format!("spawning {program}"))?;
-        std::io::Write::write_all(&mut std::io::stderr(), &output.stderr).ok();
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        // L16: the other machine's bytes go to this terminal only once made
+        // safe (valid JSON never carries a raw control character anyway).
+        let stderr = crate::click::terminal_safe(&String::from_utf8_lossy(&output.stderr));
+        std::io::Write::write_all(&mut std::io::stderr(), stderr.as_bytes()).ok();
+        let stdout = crate::click::terminal_safe(&String::from_utf8_lossy(&output.stdout));
         if !stdout.is_empty() && !envelope_schema_is_ours(&stdout) {
             eprintln!(
                 "stax: warning: remote answered with an unrecognised envelope schema — \

@@ -170,3 +170,31 @@ mod tests {
         assert_eq!(output.code, 2);
     }
 }
+
+/// Text from another machine, a peer agent or a transcript, made safe to
+/// print to a terminal (L16 of the 2026-11-13 review): every control character
+/// except newline and tab — ESC above all, which starts the sequences that
+/// rewrite the screen, set the window title or, in some terminals, answer
+/// back — becomes `?`, as do DEL and the C1 range.
+#[must_use]
+pub fn terminal_safe(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '\n' | '\t' => ch,
+            ch if ch.is_control() => '?',
+            ch => ch,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod terminal_safe_tests {
+    #[test]
+    fn escape_sequences_and_carriage_returns_cannot_reach_the_terminal() {
+        assert_eq!(
+            super::terminal_safe("ok\u{1b}]0;pwned\u{7}\r\u{9b}2Jline\n\tnext"),
+            "ok?]0;pwned???2Jline\n\tnext"
+        );
+        assert_eq!(super::terminal_safe("plain é — text"), "plain é — text");
+    }
+}
