@@ -289,6 +289,7 @@ impl Git for SystemGit {
 /// endpoint exists for.
 fn run_git(cwd: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let mut child = Command::new("git")
+        .args(crate::worktrees::SAFE_GIT_CONFIG)
         .arg("-C")
         .arg(cwd)
         .args(args)

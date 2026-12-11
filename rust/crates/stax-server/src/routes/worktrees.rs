@@ -81,11 +81,17 @@ async fn get_worktrees(State(state): State<AppState>, RawQuery(raw): RawQuery) -
     // `log_path_str or deps.current_log_path`. Both legs are truthiness, so an
     // EMPTY `?log_path=` falls through to the current project.
     let from_query = query.get("log_path").unwrap_or_default();
+    let current = state
+        .current_project()
+        .log_path
+        .filter(|value| !value.is_empty());
+    // Security (L6 of the 2026-11-13 review): the scan runs `git` in this
+    // directory, and a GET is reachable cross-site by a bare `<img src>`. A
+    // `?log_path=` other than the current project's must therefore be a root
+    // the store itself would scan; anything else is refused before any git.
+    let must_be_known = !from_query.is_empty() && current.as_deref() != Some(from_query);
     let path: Option<String> = if from_query.is_empty() {
-        state
-            .current_project()
-            .log_path
-            .filter(|value| !value.is_empty())
+        current
     } else {
         Some(from_query.to_owned())
     };
@@ -109,6 +115,14 @@ async fn get_worktrees(State(state): State<AppState>, RawQuery(raw): RawQuery) -
         let conn = worker
             .connect()
             .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+        if must_be_known
+            && !worktrees::is_store_root(&conn, scan_path.as_deref().unwrap_or_default())
+        {
+            return Err(HttpError::new(
+                StatusCode::BAD_REQUEST,
+                "log_path is not a project this server knows",
+            ));
+        }
         // DIV-375: ONE assembler. `cli.py` imports this route's own
         // `assemble_worktrees_payload` so the two surfaces "can never disagree"
         // (its words); the port keeps that by having both call
@@ -283,9 +297,14 @@ mod tests {
     async fn an_explicit_log_path_becomes_the_scope_verbatim() {
         let scratch = Scratch::new("scoped");
         let state = seeded_state(&scratch);
-        // `/nonexistent/nope` is not a directory, so the scan short-circuits at
-        // the `is_dir` stat and no `git` runs — measured against the reference,
-        // which answers exactly this.
+        // The dashboard sends the current project's own log path back. (An
+        // unknown one is refused — see the next test.) `/nonexistent/nope` is
+        // not a directory, so the scan short-circuits at the `is_dir` stat and
+        // no `git` runs — measured against the reference.
+        state.set_current_project(CurrentProject {
+            project_path: Some("/p".to_owned()),
+            log_path: Some("/nonexistent/nope".to_owned()),
+        });
         let (status, body) = call(
             &state,
             Method::GET,
@@ -294,6 +313,25 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.starts_with(r#"{"scope":"/nonexistent/nope","worktrees":[],"#));
+    }
+
+    /// L6 of the 2026-11-13 review: `<img src="http://127.0.0.1:PORT/api/worktrees
+    /// ?log_path=/any/dir">` made the server run `git status` in a directory a
+    /// web page chose. A path that is neither the current project's nor a root
+    /// the store would scan is now a 400, decided before any git.
+    #[tokio::test]
+    async fn a_log_path_the_server_does_not_know_is_refused() {
+        let scratch = Scratch::new("unknown-root");
+        let state = seeded_state(&scratch);
+        for target in [
+            "/api/worktrees?log_path=/",
+            "/api/worktrees?log_path=/tmp",
+            "/api/worktrees?log_path=/nonexistent/x",
+        ] {
+            let (status, body) = call(&state, Method::GET, target).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{target}");
+            assert!(body.contains("not a project this server knows"), "{body}");
+        }
     }
 
     #[tokio::test]
@@ -309,20 +347,27 @@ mod tests {
         });
         let (_, body) = call(&state, Method::GET, "/api/worktrees?log_path=").await;
         assert!(body.starts_with(r#"{"scope":"/nonexistent/current","#));
-        // And an explicit value still beats the current project.
-        let (_, body) = call(
+        // An explicit value other than the current project's no longer wins:
+        // it must be a root the store knows (L6), and this one is not.
+        let (status, _) = call(
             &state,
             Method::GET,
             "/api/worktrees?log_path=/nonexistent/x",
         )
         .await;
-        assert!(body.starts_with(r#"{"scope":"/nonexistent/x","#));
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
     async fn a_repeated_log_path_resolves_to_the_last_occurrence() {
         let scratch = Scratch::new("repeat");
         let state = seeded_state(&scratch);
+        // `b` is the current project and `a` is unknown, so a first-value
+        // reading would be a 400 and only the last-value reading answers 200.
+        state.set_current_project(CurrentProject {
+            project_path: Some("/p".to_owned()),
+            log_path: Some("/nonexistent/b".to_owned()),
+        });
         // starlette takes the LAST value of a repeated scalar — not the first,
         // and not a 422. Measured against the reference (`scope` came back `b`).
         let (_, body) = call(

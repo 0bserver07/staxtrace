@@ -288,6 +288,20 @@ impl GitOutput {
     }
 }
 
+/// Config overrides for every `git` this crate spawns. The verbs are read-only,
+/// but a repository's own `.git/config` can still make them run programs: the
+/// fsmonitor hook on `status`/`log`, hooks, and GPG through
+/// `log.showSignature`. Disabled up front, before any repo config is consulted
+/// (L6/L7 of the 2026-11-13 review).
+pub(crate) const SAFE_GIT_CONFIG: [&str; 6] = [
+    "-c",
+    "core.fsmonitor=",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "log.showSignature=false",
+];
+
 /// `subprocess.run([...], capture_output=True, timeout=…)`, with the timeout.
 ///
 /// `None` is every branch the reference's `except Exception` catches: the binary
@@ -299,6 +313,7 @@ impl GitOutput {
 /// `communicate()` does not.
 fn run_git(args: &[&str], timeout: Duration) -> Option<GitOutput> {
     let mut child = Command::new("git")
+        .args(SAFE_GIT_CONFIG)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
