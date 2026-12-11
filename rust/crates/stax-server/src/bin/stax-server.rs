@@ -119,7 +119,14 @@ async fn main() -> Result<()> {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
     });
-    let config = Config::load(&app_dir);
+    let mut config = Config::load(&app_dir);
+    // L11 of the 2026-11-13 review: the CORS allow-list is built from
+    // `config.port`, which defaults to 8081 while a standalone server binds
+    // 8096, so the origin of whatever ran on 8081 was trusted here. Use the
+    // port actually requested (0 asks the OS for one; leave the config alone).
+    if cli.port != 0 {
+        config.port = cli.port;
+    }
 
     if let Some(request) = &cli.analyze {
         let (payload, code) =

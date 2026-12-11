@@ -132,22 +132,33 @@ const ACCESS_CONTROL_REQUEST_HEADERS: HeaderName =
 /// have fallen into and which no same-origin row could have caught.
 #[derive(Debug, Clone)]
 pub struct CorsPolicy {
-    origins: [String; 4],
+    origins: Vec<String>,
 }
 
 impl CorsPolicy {
-    /// Build the four origins from the resolved settings.
+    /// Build the origins from the resolved settings: the dashboard's own, plus
+    /// the Vite dev server's in a debug build only.
     #[must_use]
     pub fn from_config(config: &Config) -> Self {
+        Self::with_dev_origins(config, cfg!(debug_assertions))
+    }
+
+    /// L11 of the 2026-11-13 review: a release build trusted `:5175` too, so
+    /// whatever else listens there (any other dev server) got CORS read access
+    /// to every transcript. The Vite dev server proxies `/api` server-side, so
+    /// the browser never needs that origin; only a debug build keeps it.
+    #[must_use]
+    pub fn with_dev_origins(config: &Config, dev: bool) -> Self {
         let port = config.port;
-        Self {
-            origins: [
-                format!("http://localhost:{port}"),
-                format!("http://127.0.0.1:{port}"),
-                format!("http://localhost:{VITE_PORT}"),
-                format!("http://127.0.0.1:{VITE_PORT}"),
-            ],
+        let mut origins = vec![
+            format!("http://localhost:{port}"),
+            format!("http://127.0.0.1:{port}"),
+        ];
+        if dev {
+            origins.push(format!("http://localhost:{VITE_PORT}"));
+            origins.push(format!("http://127.0.0.1:{VITE_PORT}"));
         }
+        Self { origins }
     }
 
     /// `is_allowed_origin` — plain membership, because `allow_all_origins` is
@@ -325,6 +336,20 @@ mod tests {
                 "http://127.0.0.1:5175",
             ]
         );
+    }
+
+    /// L11 of the 2026-11-13 review: a release build trusts the dashboard's
+    /// own origins only.
+    #[test]
+    fn a_release_build_does_not_trust_the_vite_dev_origin() {
+        let policy = CorsPolicy::with_dev_origins(&Config::default(), false);
+        assert_eq!(
+            policy.origins,
+            ["http://localhost:8081", "http://127.0.0.1:8081"]
+        );
+        assert!(!policy.is_allowed(&HeaderValue::from_static("http://localhost:5175")));
+        assert!(!policy.is_allowed(&HeaderValue::from_static("http://127.0.0.1:5175")));
+        assert!(policy.is_allowed(&HeaderValue::from_static("http://127.0.0.1:8081")));
     }
 
     #[test]
