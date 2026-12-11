@@ -160,6 +160,24 @@ async fn main() -> Result<()> {
         stax_server::app(state)
     };
 
+    // M3 of the 2026-11-13 review: the dashboard has no login, so a bind
+    // beyond loopback needs the explicit opt-in the Host guard needs anyway.
+    // The webhook receiver serves no store data and legitimately faces out.
+    let allowed_hosts = std::env::var("STAX_ALLOWED_HOSTS").unwrap_or_default();
+    if !cli.webhooks_only
+        && !cli.host.is_loopback()
+        && !allowed_hosts
+            .split(',')
+            .any(|entry| !entry.trim().is_empty())
+    {
+        anyhow::bail!(
+            "refusing to bind {}: the dashboard has no login, so anyone who can reach \
+             that address could read every transcript. Bind 127.0.0.1, or expose it on \
+             purpose by setting STAX_ALLOWED_HOSTS to the host names clients will use.",
+            cli.host
+        );
+    }
+
     let addr = SocketAddr::new(cli.host, cli.port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await

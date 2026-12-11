@@ -152,6 +152,9 @@ pub fn run_start_with(args: &StartArgs, command_path: &str, prefix: String) -> R
     let port = resolve_port(args.port, &config, &env);
     let host = resolve_host(args.host.as_deref(), &config, &env);
 
+    if !is_loopback(&host) && !allowed_hosts_configured(&env) {
+        anyhow::bail!("{}", exposed_bind_refusal(&host));
+    }
     let mut err = String::new();
     if !is_loopback(&host) {
         err.push_str(&exposure_warning(&host));
@@ -421,6 +424,28 @@ pub fn resolve_host(
 #[must_use]
 pub fn is_loopback(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// `true` when `$STAX_ALLOWED_HOSTS` names at least one host.
+///
+/// A non-loopback bind is only usable from a browser when the Host guard is
+/// told the names clients will use, and the dashboard has no login, so that
+/// variable doubles as the explicit opt-in for exposing it (M3 of the
+/// 2026-11-13 review).
+#[must_use]
+pub fn allowed_hosts_configured(env: &dyn settings::Env) -> bool {
+    env.get("STAX_ALLOWED_HOSTS")
+        .is_some_and(|value| value.split(',').any(|entry| !entry.trim().is_empty()))
+}
+
+/// Why a non-loopback bind without `$STAX_ALLOWED_HOSTS` is refused.
+#[must_use]
+pub fn exposed_bind_refusal(host: &str) -> String {
+    format!(
+        "refusing to bind {host}: the dashboard has no login, so anyone who can reach \
+         that address could read every transcript. Bind 127.0.0.1, or expose it on \
+         purpose by setting STAX_ALLOWED_HOSTS to the host names clients will use."
+    )
 }
 
 /// The one-line `click.secho(..., fg="yellow", err=True)` block.
@@ -717,17 +742,25 @@ mod tests {
 
     #[test]
     fn the_environment_beats_the_default_for_both() {
-        // The variables are `PORT` and `HOST`, **unprefixed** — `_Opt(8081,
-        // "PORT")` in `settings.py:135`. That is a live footgun on any host that
-        // already exports `$PORT` (every PaaS, most CI images): the dashboard
-        // silently moves. Ported bug-for-bug, and asserted here so nobody
-        // "corrects" it to `STACKUNDERFLOW_PORT` and breaks drop-in parity.
+        // The port variable is `PORT`, **unprefixed** — `_Opt(8081, "PORT")` in
+        // `settings.py:135`, ported as-is: a host that exports `$PORT` (every
+        // PaaS, most CI images) silently moves the dashboard, a nuisance only.
+        // The host variable is `STAX_HOST`: the reference's bare `HOST` was a
+        // security footgun (an inherited `HOST=0.0.0.0` exposed the store), so
+        // it was renamed on purpose (M3 of the 2026-11-13 review).
         let env = MapEnv(vec![
             ("PORT".to_owned(), "9001".to_owned()),
-            ("HOST".to_owned(), "0.0.0.0".to_owned()),
+            ("STAX_HOST".to_owned(), "0.0.0.0".to_owned()),
         ]);
         assert_eq!(resolve_port(None, &empty_config(), &env), 9001);
         assert_eq!(resolve_host(None, &empty_config(), &env), "0.0.0.0");
+
+        let bare = MapEnv(vec![("HOST".to_owned(), "0.0.0.0".to_owned())]);
+        assert_eq!(
+            resolve_host(None, &empty_config(), &bare),
+            "127.0.0.1",
+            "an inherited bare HOST must never change the bind address"
+        );
 
         let prefixed = MapEnv(vec![("STACKUNDERFLOW_PORT".to_owned(), "9001".to_owned())]);
         assert_eq!(
@@ -745,6 +778,23 @@ mod tests {
         assert!(!is_loopback("0.0.0.0"));
         assert!(!is_loopback("127.0.0.2"));
         assert!(!is_loopback(""));
+    }
+
+    #[test]
+    fn exposing_the_dashboard_needs_allowed_hosts() {
+        assert!(!allowed_hosts_configured(&MapEnv(vec![])));
+        for blank in ["", " ", ",", " , "] {
+            let env = MapEnv(vec![("STAX_ALLOWED_HOSTS".to_owned(), blank.to_owned())]);
+            assert!(!allowed_hosts_configured(&env), "{blank:?}");
+        }
+        let env = MapEnv(vec![(
+            "STAX_ALLOWED_HOSTS".to_owned(),
+            "box.tail.ts.net".to_owned(),
+        )]);
+        assert!(allowed_hosts_configured(&env));
+        let refusal = exposed_bind_refusal("0.0.0.0");
+        assert!(refusal.starts_with("refusing to bind 0.0.0.0"));
+        assert!(refusal.contains("STAX_ALLOWED_HOSTS"));
     }
 
     #[test]

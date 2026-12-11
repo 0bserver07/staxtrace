@@ -2370,7 +2370,7 @@ Environment variables take precedence over the config file.
 | Config key | Env var | Example |
 |---|---|---|
 | `port` | `PORT` | `PORT=9000 stax start` |
-| `host` | `HOST` | `HOST=0.0.0.0 stax start` |
+| `host` | `STAX_HOST` | `STAX_HOST=0.0.0.0 STAX_ALLOWED_HOSTS=box.local stax start` |
 | `auto_browser` | `AUTO_BROWSER` | `AUTO_BROWSER=false stax start` |
 | `max_date_range_days` | `MAX_DATE_RANGE_DAYS` | `MAX_DATE_RANGE_DAYS=90 stax start` |
 | `messages_initial_load` | `MESSAGES_INITIAL_LOAD` | `MESSAGES_INITIAL_LOAD=1000 stax start` |

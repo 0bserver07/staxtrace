@@ -30,11 +30,12 @@ Things worth knowing:
   directory unreadable by other accounts.
 
 - **The server binds to localhost by default** (`127.0.0.1`). `stax start`
-  defaults to port 8081; a standalone `stax-server` to 8096. Note that an
-  unprefixed `HOST` or `PORT` environment variable, or a `host`/`port` in
-  `config.json`, overrides the bind — so an inherited `HOST=0.0.0.0` exposes the
-  server to your LAN/tailnet. The API has **no authentication**: anything that
-  can reach it is treated as authorized.
+  defaults to port 8081; a standalone `stax-server` to 8096. `--host`,
+  `$STAX_HOST` or a `host` in `config.json` changes the bind address (the bare
+  `HOST` variable that other tools export is ignored). The API has **no
+  authentication**: anything that can reach it is treated as authorized. So a
+  bind beyond loopback is refused unless `$STAX_ALLOWED_HOSTS` names the hosts
+  clients will use — the explicit opt-in to expose it to your LAN/tailnet.
 
 - **Anti-rebinding / anti-CSRF guard.** The server refuses requests whose `Host`
   header is not loopback, and refuses cross-site state-changing requests
