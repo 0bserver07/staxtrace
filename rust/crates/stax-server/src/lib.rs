@@ -44,6 +44,7 @@ pub mod method_semantics;
 pub mod path_semantics;
 pub mod qs;
 pub mod routes;
+pub mod security_headers;
 pub mod services;
 pub mod spa;
 pub mod state;
@@ -140,8 +141,11 @@ pub fn app(state: AppState) -> Router {
     // reach any handler or read the store. Not applied to `webhook_receiver_app`
     // (webhooks arrive with an external Host). See [`crate::host_guard`].
     let guarded = axum::middleware::from_fn(host_guard::guard).layer(cors);
+    // Around even that: hardening headers on every response, the guard's 403s
+    // included. See [`crate::security_headers`].
+    let hardened = axum::middleware::from_fn(security_headers::add).layer(guarded);
 
-    Router::new().fallback_service(guarded)
+    Router::new().fallback_service(hardened)
 }
 
 /// The app fallback: FastAPI's `404` body, plus the marker layer 2 reads.
