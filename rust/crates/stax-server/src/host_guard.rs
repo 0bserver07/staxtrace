@@ -67,10 +67,10 @@ fn extra_hosts() -> &'static BTreeSet<String> {
 /// trailing `:<digits>` is treated as the port and dropped.
 fn host_part(value: &str) -> String {
     let value = value.trim();
-    if let Some(rest) = value.strip_prefix('[') {
-        if let Some(end) = rest.find(']') {
-            return rest[..end].to_ascii_lowercase();
-        }
+    if let Some(rest) = value.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        return rest[..end].to_ascii_lowercase();
     }
     match value.rsplit_once(':') {
         Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
@@ -84,7 +84,9 @@ fn host_part(value: &str) -> String {
 fn is_allowed(value: &str) -> bool {
     let full = value.trim().to_ascii_lowercase();
     let host = host_part(value);
-    LOOPBACK.contains(&host.as_str()) || extra_hosts().contains(&host) || extra_hosts().contains(&full)
+    LOOPBACK.contains(&host.as_str())
+        || extra_hosts().contains(&host)
+        || extra_hosts().contains(&full)
 }
 
 /// A method that can change server state (anything but GET/HEAD/OPTIONS/TRACE).
@@ -105,29 +107,28 @@ fn is_cross_site(value: &str) -> bool {
 /// Runs as the outermost layer, before CORS, path and method handling.
 pub async fn guard(req: Request, next: Next) -> Response {
     // 1. Anti-DNS-rebinding. A missing Host has no rebinding vector.
-    if let Some(value) = req.headers().get(header::HOST) {
-        if !value.to_str().map(is_allowed).unwrap_or(false) {
-            return reject(
-                "This server only answers requests addressed to localhost. If you \
-                 bound it to another host on purpose, list that host in \
-                 $STAX_ALLOWED_HOSTS.\n",
-            );
-        }
+    if let Some(value) = req.headers().get(header::HOST)
+        && !value.to_str().map(is_allowed).unwrap_or(false)
+    {
+        return reject(
+            "This server only answers requests addressed to localhost. If you \
+             bound it to another host on purpose, list that host in \
+             $STAX_ALLOWED_HOSTS.\n",
+        );
     }
     // 2. Anti-CSRF. Sec-Fetch-Site is browser-set and JS cannot forge it; absent
     //    means a non-browser client, which is not a CSRF vector.
-    if is_state_changing(req.method()) {
-        if let Some(true) = req
+    if is_state_changing(req.method())
+        && req
             .headers()
             .get("sec-fetch-site")
             .and_then(|v| v.to_str().ok())
-            .map(is_cross_site)
-        {
-            return reject(
-                "Cross-site state-changing requests are refused. Use the dashboard \
-                 on this origin.\n",
-            );
-        }
+            .is_some_and(is_cross_site)
+    {
+        return reject(
+            "Cross-site state-changing requests are refused. Use the dashboard \
+             on this origin.\n",
+        );
     }
     next.run(req).await
 }
