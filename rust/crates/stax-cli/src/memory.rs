@@ -616,12 +616,9 @@ fn run_file(
 
 /// `cli._run_file_report` — the three file-scoped calls on one connection.
 ///
-/// Only the middle one is index-aware, and that asymmetry is the contract:
-/// `file_risk_summary` counts touching sessions with its own `LIKE` scan while
-/// the session *list* comes from bm25, so on a populated index Python prints
-/// "sessions touching the file: 0" directly above a list of twenty of them.
-/// Ported bug-for-bug — the report contradicting itself is what the agent
-/// reading it sees today.
+/// Only the middle one is index-aware: the session list adds sessions that
+/// mention the path to the ones that opened it, while `file_risk_summary` counts
+/// the latter.
 fn file_report(
     conn: &rusqlite::Connection,
     path: &str,

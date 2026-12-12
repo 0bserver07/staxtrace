@@ -1227,8 +1227,8 @@ pub fn project_timeline_page(
 
     let mut sql = String::from(
         "SELECT m.id, m.session_fk, m.seq, m.timestamp, m.role, m.raw_json \
-         FROM messages m JOIN sessions s ON s.id = m.session_fk \
-         WHERE s.project_id = ?",
+         FROM messages m \
+         WHERE m.session_fk IN (SELECT id FROM sessions WHERE project_id = ?)",
     );
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(project_id)];
     // `if since:` — Python truthiness, so an EMPTY `since` adds no clause.
