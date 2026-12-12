@@ -27,7 +27,7 @@
 //! pins it here.
 
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 pub mod command;
 pub mod daily;
@@ -58,8 +58,7 @@ pub trait MartBuilder {
     /// Drop + repopulate this mart from scratch.
     ///
     /// The concrete default from `base.py`: `DELETE FROM <name>_mart` then
-    /// `refresh(conn, 0)`. Every Python subclass overrides it with the identical
-    /// body except `command`, which owns a second table.
+    /// `refresh(conn, 0)`. `command` overrides it because it owns a second table.
     fn rebuild_from_scratch(&self, conn: &Connection) -> Result<()> {
         conn.execute(&format!("DELETE FROM {}_mart", self.name()), [])?;
         self.refresh(conn, 0)?;
@@ -84,6 +83,39 @@ pub fn all() -> Vec<Box<dyn MartBuilder>> {
         Box::new(command::CommandMartBuilder),
         Box::new(message_tool::MessageToolMartBuilder),
     ]
+}
+
+/// Run `write` as one commit, or as part of the caller's transaction.
+pub(crate) fn in_one_commit(conn: &Connection, write: impl FnOnce() -> Result<()>) -> Result<()> {
+    if !conn.is_autocommit() {
+        return write();
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    write()?;
+    Ok(tx.commit()?)
+}
+
+/// Run a mart's `INSERT OR REPLACE` for the keys in `(since, max]`, and for a
+/// `since` of 0, which means all of them, clear the table first.
+///
+/// The rows are replaced from all of their events, never added to. A window is
+/// added in one commit and recorded in [`watermark`] in another, so a process
+/// stopped between the two, or two refreshing at once, used to count the window
+/// twice. Replacing gives the same row however often it runs.
+fn replace_keys(
+    conn: &Connection,
+    table: &str,
+    since_event_id: i64,
+    insert: &str,
+    max_id: i64,
+) -> Result<()> {
+    in_one_commit(conn, || {
+        if since_event_id == 0 {
+            conn.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+        conn.execute(insert, rusqlite::params![since_event_id, max_id])?;
+        Ok(())
+    })
 }
 
 /// `SELECT MAX(id) FROM usage_events`, `0` when the table is empty.

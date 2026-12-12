@@ -19,15 +19,12 @@
 //! for the insert would be fine (each bucket sums independently), but the
 //! *within-bucket* order is the one that cannot move.
 //!
-//! # `session_count`'s real cost
+//! # A refresh reads whole days, not the window
 //!
-//! `COUNT(DISTINCT session_id)` is not additive across windows, and it cannot
-//! be reconstructed from the window alone — a session that used the tool in an
-//! earlier window would be invisible. So the recompute scans every event of
-//! each touched `(day, project_id, provider)` triple, re-parsing `tools_json`.
-//! Python documents this as option (d), chosen over a presence table; the cost
-//! is `O(groups touched × events-per-day-of-those-groups)` and `len(keys)` does
-//! not bound it.
+//! `session_count` cannot be worked out from a window alone: a session that used
+//! the tool in an earlier one would be missed. So a refresh reads every event of
+//! each touched `(day, project_id, provider)`, and the rows are replaced from
+//! that read, for the reason [`super::replace_keys`] gives.
 
 use std::collections::{HashMap, HashSet};
 
@@ -35,14 +32,15 @@ use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::Value;
 
-use super::{MartBuilder, lookup, max_event_id};
+use super::{MartBuilder, in_one_commit, lookup, max_event_id};
 
 /// Per-`(day, project, provider, tool_name)` cost + token rollup.
 pub struct ToolMartBuilder;
 
-/// The additive measures accumulated per bucket.
-#[derive(Default, Clone, Copy)]
-struct Bucket {
+/// One row's measures.
+#[derive(Default)]
+struct Bucket<'a> {
+    sessions: HashSet<&'a str>,
     event_count: i64,
     calls_total: i64,
     cost_usd: f64,
@@ -60,6 +58,7 @@ struct WindowRow {
     day: String,
     project_id: i64,
     provider: String,
+    session_id: String,
     cost_usd: f64,
     input_tokens: i64,
     output_tokens: i64,
@@ -85,7 +84,7 @@ impl MartBuilder for ToolMartBuilder {
         // order and the HashMap indexes into it. Python's dict gives both for
         // free; this is the same structure spelled out.
         let mut order: Vec<Key> = Vec::new();
-        let mut buckets: HashMap<Key, Bucket> = HashMap::new();
+        let mut buckets: HashMap<Key, Bucket<'_>> = HashMap::new();
 
         for r in &rows {
             let tool_counts = parse_tool_names(r.tools_json.as_deref());
@@ -116,6 +115,7 @@ impl MartBuilder for ToolMartBuilder {
                     buckets.insert(key.clone(), Bucket::default());
                 }
                 let bucket = buckets.get_mut(&key).expect("just inserted");
+                bucket.sessions.insert(&r.session_id);
                 bucket.event_count += 1;
                 bucket.calls_total += occurrences;
                 bucket.cost_usd += cost_share;
@@ -126,27 +126,23 @@ impl MartBuilder for ToolMartBuilder {
             }
         }
 
-        if !order.is_empty() {
+        in_one_commit(conn, || {
+            if since_event_id == 0 {
+                conn.execute("DELETE FROM tool_mart", [])?;
+            }
             let mut stmt = conn.prepare(
                 r"
-                INSERT INTO tool_mart (
+                INSERT OR REPLACE INTO tool_mart (
                     day, project_id, provider, tool_name,
                     event_count, calls_total, cost_usd, tokens_in, tokens_out,
-                    cache_read, cache_create,
-                    session_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                ON CONFLICT (day, project_id, provider, tool_name) DO UPDATE SET
-                    event_count  = event_count  + excluded.event_count,
-                    calls_total  = calls_total  + excluded.calls_total,
-                    cost_usd     = cost_usd     + excluded.cost_usd,
-                    tokens_in    = tokens_in    + excluded.tokens_in,
-                    tokens_out   = tokens_out   + excluded.tokens_out,
-                    cache_read   = cache_read   + excluded.cache_read,
-                    cache_create = cache_create + excluded.cache_create
+                    cache_read, cache_create, session_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ",
             )?;
             for key in &order {
                 let v = &buckets[key];
+                #[allow(clippy::cast_possible_wrap)]
+                let sessions = v.sessions.len() as i64;
                 stmt.execute(rusqlite::params![
                     key.0,
                     key.1,
@@ -161,20 +157,13 @@ impl MartBuilder for ToolMartBuilder {
                     trunc_i64(v.tokens_out),
                     trunc_i64(v.cache_read),
                     trunc_i64(v.cache_create),
+                    sessions,
                 ])?;
             }
-            drop(stmt);
-
-            recompute_session_counts(conn, &order)?;
-        }
+            Ok(())
+        })?;
 
         Ok(max_id)
-    }
-
-    fn rebuild_from_scratch(&self, conn: &Connection) -> Result<()> {
-        conn.execute("DELETE FROM tool_mart", [])?;
-        self.refresh(conn, 0)?;
-        Ok(())
     }
 }
 
@@ -184,8 +173,8 @@ fn trunc_i64(v: f64) -> i64 {
     v as i64
 }
 
-/// `tool._fetch_window` — event rows in `(since, max]` with their message's
-/// `tools_json`.
+/// Every event of each `(day, project, provider)` that has one in `(since,
+/// max]`, with its message's `tools_json`.
 ///
 /// Python `LEFT JOIN`ed the `messages` view, which SQLite answers by copying
 /// the whole view to a temp b-tree (see [`super::lookup`]); the events are read
@@ -207,7 +196,10 @@ fn fetch_window(conn: &Connection, since_event_id: i64, max_id: i64) -> Result<V
                e.cache_read_tokens   AS cache_read_tokens,
                e.cache_create_tokens AS cache_create_tokens
           FROM usage_events e
-         WHERE e.id > ? AND e.id <= ?
+         WHERE (e.day, e.project_id, e.provider) IN (
+               SELECT day, project_id, provider
+                 FROM usage_events
+                WHERE id > ? AND id <= ?)
          ORDER BY e.id
         ",
     )?;
@@ -218,6 +210,10 @@ fn fetch_window(conn: &Connection, since_event_id: i64, max_id: i64) -> Result<V
                 day: r.get::<_, Option<String>>("day")?.unwrap_or_default(),
                 project_id: r.get::<_, Option<i64>>("project_id")?.unwrap_or_default(),
                 provider: r.get::<_, Option<String>>("provider")?.unwrap_or_default(),
+                // `str(row["session_id"] or "")`
+                session_id: r
+                    .get::<_, Option<String>>("session_id")?
+                    .unwrap_or_default(),
                 // `float(r["cost_usd"] or 0.0)` / `int(r["…"] or 0)`
                 cost_usd: r.get::<_, Option<f64>>("cost_usd")?.unwrap_or(0.0),
                 input_tokens: r.get::<_, Option<i64>>("input_tokens")?.unwrap_or(0),
@@ -276,85 +272,6 @@ pub fn parse_tool_names(tools_json: Option<&str>) -> Vec<(String, i64)> {
         }
     }
     order.into_iter().map(|k| (k.clone(), counts[&k])).collect()
-}
-
-/// `tool._recompute_session_counts` — the true DISTINCT for the touched keys.
-///
-/// Keys are deduped to their `(day, project_id, provider)` groups first, so the
-/// per-group `tools_json` reparse happens once rather than once per tool name.
-fn recompute_session_counts(conn: &Connection, keys: &[Key]) -> Result<()> {
-    let mut group_order: Vec<(String, i64, String)> = Vec::new();
-    let mut group_tools: HashMap<(String, i64, String), HashSet<String>> = HashMap::new();
-    for k in keys {
-        let g = (k.0.clone(), k.1, k.2.clone());
-        if let Some(set) = group_tools.get_mut(&g) {
-            set.insert(k.3.clone());
-        } else {
-            group_order.push(g.clone());
-            group_tools.insert(g, HashSet::from([k.3.clone()]));
-        }
-    }
-
-    // Events only; their `tools_json` comes by id. Joining the view here
-    // copied every message to a temp b-tree once per touched group.
-    let mut scan = conn.prepare(
-        r"
-        SELECT e.session_id, e.source_message_fk
-          FROM usage_events e
-         WHERE e.day = ? AND e.project_id = ? AND e.provider = ?
-        ",
-    )?;
-    let mut update = conn.prepare(
-        r"
-        UPDATE tool_mart
-           SET session_count = ?
-         WHERE day = ? AND project_id = ?
-           AND provider = ? AND tool_name = ?
-        ",
-    )?;
-
-    for g in &group_order {
-        let wanted = &group_tools[g];
-        let events: Vec<(String, Option<i64>)> = scan
-            .query_map(rusqlite::params![g.0, g.1, g.2], |r| {
-                Ok((
-                    // `str(row["session_id"] or "")`
-                    r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                    r.get::<_, Option<i64>>(1)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut tools = tools_json_by_id(conn, events.iter().filter_map(|e| e.1))?;
-        let rows = events
-            .into_iter()
-            .map(|(sid, id)| (sid, id.and_then(|id| tools.remove(&id)).flatten()));
-
-        let mut per_tool_order: Vec<String> = Vec::new();
-        let mut per_tool_sessions: HashMap<String, HashSet<String>> = HashMap::new();
-        for (sid, tools_json) in rows {
-            let tools = parse_tool_names(tools_json.as_deref());
-            if tools.is_empty() {
-                continue;
-            }
-            for (t, _) in tools {
-                if wanted.contains(&t) {
-                    if let Some(set) = per_tool_sessions.get_mut(&t) {
-                        set.insert(sid.clone());
-                    } else {
-                        per_tool_order.push(t.clone());
-                        per_tool_sessions.insert(t, HashSet::from([sid.clone()]));
-                    }
-                }
-            }
-        }
-
-        for t in &per_tool_order {
-            #[allow(clippy::cast_possible_wrap)]
-            let n = per_tool_sessions[t].len() as i64;
-            update.execute(rusqlite::params![n, g.0, g.1, g.2, t])?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

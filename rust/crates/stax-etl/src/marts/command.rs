@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 
-use super::{MartBuilder, lookup, max_event_id};
+use super::{MartBuilder, in_one_commit, lookup, max_event_id};
 use crate::stats::classifier::{INTERRUPT_API, INTERRUPT_PREFIX, determine_kind};
 use crate::stats::enricher::{has_result_block_of, text_from};
 use crate::stats::pytext::py_lstrip;
@@ -42,8 +42,9 @@ pub(crate) const NO_PROMPT: &str = "__no_prompt__";
 /// Per-`(day, project_id, command_name)` cost + token rollup.
 pub struct CommandMartBuilder;
 
-#[derive(Default, Clone, Copy)]
-struct Bucket {
+#[derive(Default)]
+struct Bucket<'a> {
+    sessions: HashSet<&'a str>,
     event_count: i64,
     cost_usd: f64,
     tokens_in: i64,
@@ -57,6 +58,7 @@ struct WindowRow {
     message_id: Option<i64>,
     day: String,
     project_id: Option<i64>,
+    session_id: String,
     cost_usd: f64,
     input_tokens: i64,
     output_tokens: i64,
@@ -75,84 +77,7 @@ impl MartBuilder for CommandMartBuilder {
             return Ok(since_event_id);
         }
 
-        let rows = fetch_window(conn, since_event_id, max_id)?;
-
-        // `sorted({int(r["project_id"]) for r in rows if r["project_id"] is not None})`
-        let mut affected_projects: Vec<i64> = rows
-            .iter()
-            .filter_map(|r| r.project_id)
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        affected_projects.sort_unstable();
-
-        let mut prompt_cache: HashMap<(i64, i64), String> = HashMap::new();
-        let mut order: Vec<Key> = Vec::new();
-        let mut buckets: HashMap<Key, Bucket> = HashMap::new();
-
-        for r in &rows {
-            let command_name = match (r.session_fk, r.event_seq) {
-                (Some(fk), Some(seq)) => match prompt_cache.get(&(fk, seq)) {
-                    Some(c) => c.clone(),
-                    None => {
-                        let c = find_command_for(conn, fk, seq)?;
-                        prompt_cache.insert((fk, seq), c.clone());
-                        c
-                    }
-                },
-                _ => NO_PROMPT.to_string(),
-            };
-
-            // Python indexes `int(r["project_id"])` unconditionally here — a
-            // NULL project_id would raise. The column is NOT NULL.
-            let agg_key = (
-                r.day.clone(),
-                r.project_id.unwrap_or_default(),
-                command_name,
-            );
-            if !buckets.contains_key(&agg_key) {
-                order.push(agg_key.clone());
-                buckets.insert(agg_key.clone(), Bucket::default());
-            }
-            let bucket = buckets.get_mut(&agg_key).expect("just inserted");
-            bucket.event_count += 1;
-            bucket.cost_usd += r.cost_usd;
-            bucket.tokens_in += r.input_tokens;
-            bucket.tokens_out += r.output_tokens;
-        }
-
-        if !order.is_empty() {
-            let mut stmt = conn.prepare(
-                r"
-                INSERT INTO command_mart (
-                    day, project_id, command_name,
-                    event_count, cost_usd, tokens_in, tokens_out,
-                    session_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0)
-                ON CONFLICT (day, project_id, command_name) DO UPDATE SET
-                    event_count = event_count + excluded.event_count,
-                    cost_usd    = cost_usd    + excluded.cost_usd,
-                    tokens_in   = tokens_in   + excluded.tokens_in,
-                    tokens_out  = tokens_out  + excluded.tokens_out
-                ",
-            )?;
-            for key in &order {
-                let v = &buckets[key];
-                stmt.execute(rusqlite::params![
-                    key.0,
-                    key.1,
-                    key.2,
-                    v.event_count,
-                    v.cost_usd,
-                    v.tokens_in,
-                    v.tokens_out,
-                ])?;
-            }
-            drop(stmt);
-
-            recompute_session_counts(conn, &order)?;
-        }
-
+        let affected_projects = replace_days(conn, since_event_id, max_id)?;
         if !affected_projects.is_empty() && command_day_table_exists(conn)? {
             refresh_command_day_mart(conn, &affected_projects)?;
         }
@@ -171,8 +96,84 @@ impl MartBuilder for CommandMartBuilder {
     }
 }
 
-/// `command._fetch_window` — event rows in `(since, max]` with their message's
-/// `(session_fk, seq)`.
+/// Replace the rows of every `(day, project)` with an event in `(since, max]`,
+/// from all of its events; the projects touched. See [`super::replace_keys`].
+pub(super) fn replace_days(
+    conn: &Connection,
+    since_event_id: i64,
+    max_id: i64,
+) -> Result<Vec<i64>> {
+    let rows = fetch_window(conn, since_event_id, max_id)?;
+
+    // `sorted({int(r["project_id"]) for r in rows if r["project_id"] is not None})`
+    let mut affected_projects: Vec<i64> = rows
+        .iter()
+        .filter_map(|r| r.project_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    affected_projects.sort_unstable();
+
+    let mut order: Vec<Key> = Vec::new();
+    let mut buckets: HashMap<Key, Bucket<'_>> = HashMap::new();
+    for r in &rows {
+        let command_name = match (r.session_fk, r.event_seq) {
+            (Some(fk), Some(seq)) => find_command_for(conn, fk, seq)?,
+            _ => NO_PROMPT.to_string(),
+        };
+        // Python indexes `int(r["project_id"])` unconditionally here — a
+        // NULL project_id would raise. The column is NOT NULL.
+        let key = (
+            r.day.clone(),
+            r.project_id.unwrap_or_default(),
+            command_name,
+        );
+        if !buckets.contains_key(&key) {
+            order.push(key.clone());
+            buckets.insert(key.clone(), Bucket::default());
+        }
+        let bucket = buckets.get_mut(&key).expect("just inserted");
+        bucket.sessions.insert(&r.session_id);
+        bucket.event_count += 1;
+        bucket.cost_usd += r.cost_usd;
+        bucket.tokens_in += r.input_tokens;
+        bucket.tokens_out += r.output_tokens;
+    }
+
+    in_one_commit(conn, || {
+        if since_event_id == 0 {
+            conn.execute("DELETE FROM command_mart", [])?;
+        }
+        let mut stmt = conn.prepare(
+            r"
+            INSERT OR REPLACE INTO command_mart (
+                day, project_id, command_name,
+                event_count, cost_usd, tokens_in, tokens_out, session_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ",
+        )?;
+        for key in &order {
+            let v = &buckets[key];
+            #[allow(clippy::cast_possible_wrap)]
+            let sessions = v.sessions.len() as i64;
+            stmt.execute(rusqlite::params![
+                key.0,
+                key.1,
+                key.2,
+                v.event_count,
+                v.cost_usd,
+                v.tokens_in,
+                v.tokens_out,
+                sessions,
+            ])?;
+        }
+        Ok(())
+    })?;
+    Ok(affected_projects)
+}
+
+/// Every event of each `(day, project)` that has one in `(since, max]`, with its
+/// message's `(session_fk, seq)`.
 ///
 /// Python `LEFT JOIN`ed the `messages` view, which SQLite answers by copying
 /// the whole view to a temp b-tree (see [`super::lookup`]). The events are read
@@ -191,7 +192,10 @@ fn fetch_window(conn: &Connection, since_event_id: i64, max_id: i64) -> Result<V
                e.input_tokens      AS input_tokens,
                e.output_tokens     AS output_tokens
           FROM usage_events e
-         WHERE e.id > ? AND e.id <= ?
+         WHERE (e.day, e.project_id) IN (
+               SELECT day, project_id
+                 FROM usage_events
+                WHERE id > ? AND id <= ?)
          ORDER BY e.id
         ",
     )?;
@@ -201,6 +205,9 @@ fn fetch_window(conn: &Connection, since_event_id: i64, max_id: i64) -> Result<V
                 message_id: r.get::<_, Option<i64>>("message_id")?,
                 day: r.get::<_, Option<String>>("day")?.unwrap_or_default(),
                 project_id: r.get::<_, Option<i64>>("project_id")?,
+                session_id: r
+                    .get::<_, Option<String>>("session_id")?
+                    .unwrap_or_default(),
                 cost_usd: r.get::<_, Option<f64>>("cost_usd")?.unwrap_or(0.0),
                 input_tokens: r.get::<_, Option<i64>>("input_tokens")?.unwrap_or(0),
                 output_tokens: r.get::<_, Option<i64>>("output_tokens")?.unwrap_or(0),
@@ -314,83 +321,6 @@ pub fn parse_command_name(content_text: &str) -> String {
         }
     }
     FREEFORM.to_string()
-}
-
-/// `command._recompute_session_counts` — one scan per `(day, project_id)` group.
-fn recompute_session_counts(conn: &Connection, keys: &[Key]) -> Result<()> {
-    let mut group_order: Vec<(String, i64)> = Vec::new();
-    let mut seen: HashSet<(String, i64)> = HashSet::new();
-    for k in keys {
-        let g = (k.0.clone(), k.1);
-        if seen.insert(g.clone()) {
-            group_order.push(g);
-        }
-    }
-
-    // Events only; their positions come by id. Joining the view here copied
-    // every message to a temp b-tree once per touched group.
-    let mut scan = conn.prepare(
-        r"
-        SELECT e.session_id        AS session_id,
-               e.source_message_fk AS message_id
-          FROM usage_events e
-         WHERE e.day = ? AND e.project_id = ?
-        ",
-    )?;
-    let mut update = conn.prepare(
-        r"
-        UPDATE command_mart
-           SET session_count = ?
-         WHERE day = ? AND project_id = ? AND command_name = ?
-        ",
-    )?;
-
-    for (day, project_id) in &group_order {
-        let events: Vec<(String, Option<i64>)> = scan
-            .query_map(rusqlite::params![day, project_id], |r| {
-                Ok((
-                    r.get::<_, Option<String>>("session_id")?
-                        .unwrap_or_default(),
-                    r.get::<_, Option<i64>>("message_id")?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let positions = positions_by_id(conn, events.iter().filter_map(|e| e.1))?;
-        let rows = events.into_iter().map(|(session_id, id)| {
-            let pos = id.and_then(|id| positions.get(&id).copied());
-            (session_id, pos.map(|p| p.0), pos.map(|p| p.1))
-        });
-
-        let mut per_command_order: Vec<String> = Vec::new();
-        let mut per_command_sessions: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut local_cache: HashMap<(i64, i64), String> = HashMap::new();
-        for (session_id, session_fk, seq) in rows {
-            let cmd = match (session_fk, seq) {
-                (Some(fk), Some(s)) => match local_cache.get(&(fk, s)) {
-                    Some(c) => c.clone(),
-                    None => {
-                        let c = find_command_for(conn, fk, s)?;
-                        local_cache.insert((fk, s), c.clone());
-                        c
-                    }
-                },
-                _ => NO_PROMPT.to_string(),
-            };
-            if let Some(set) = per_command_sessions.get_mut(&cmd) {
-                set.insert(session_id);
-            } else {
-                per_command_order.push(cmd.clone());
-                per_command_sessions.insert(cmd, HashSet::from([session_id]));
-            }
-        }
-
-        for cmd in &per_command_order {
-            #[allow(clippy::cast_possible_wrap)]
-            let n = per_command_sessions[cmd].len() as i64;
-            update.execute(rusqlite::params![n, day, project_id, cmd])?;
-        }
-    }
-    Ok(())
 }
 
 /// `command._command_day_table_exists` — guards a store mid-migration.

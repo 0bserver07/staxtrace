@@ -7,7 +7,8 @@
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 
-use super::all;
+use super::{all, command, daily, max_event_id, model_day, provider_day, tool};
+use crate::marts::MartBuilder as _;
 
 /// `watermark.get_watermark` — the current `last_event_id`, `0` when unset.
 ///
@@ -71,6 +72,46 @@ pub fn refresh_all_marts(conn: &Connection, now: &str) -> Result<Vec<(String, i6
         out.push((name.to_string(), (new - old).max(0)));
     }
     Ok(out)
+}
+
+/// Recount the marts that used to be added to, if their totals are not the
+/// events'. Returns whether they were off.
+///
+/// See [`super::replace_keys`] for how a window got counted twice. Nothing can do
+/// that any more, so this runs to the end once on a store that has such rows and
+/// finds nothing to do after. `tool` has no total to compare, so it is recounted
+/// with the others.
+///
+/// # Errors
+/// Any SQLite error. Each mart is replaced in one commit, so a stop part-way
+/// leaves the rest for the next call.
+pub fn recount_if_off(conn: &Connection) -> Result<bool> {
+    let mut off = false;
+    for (mart, column) in [
+        ("daily", "message_count"),
+        ("provider_day", "message_count"),
+        ("model_day", "message_count"),
+        ("command", "event_count"),
+    ] {
+        off |= conn.query_row(
+            &format!(
+                "SELECT (SELECT COALESCE(SUM({column}), 0) FROM {mart}_mart) \
+                     <> (SELECT COUNT(*) FROM usage_events WHERE id <= ?)"
+            ),
+            [get_watermark(conn, mart)?],
+            |row| row.get::<_, bool>(0),
+        )?;
+    }
+    if off {
+        daily::DailyMartBuilder.refresh(conn, 0)?;
+        provider_day::ProviderDayMartBuilder.refresh(conn, 0)?;
+        model_day::ModelDayMartBuilder.refresh(conn, 0)?;
+        tool::ToolMartBuilder.refresh(conn, 0)?;
+        // Not its `refresh`, which also re-reads every message of every project
+        // for `command_day_mart`. That one was always replaced.
+        command::replace_days(conn, 0, max_event_id(conn)?)?;
+    }
+    Ok(off)
 }
 
 /// The wave-3 gate's rebuild path: wipe every mart and rebuild it from event 0.
@@ -154,6 +195,118 @@ mod tests {
         let out = refresh_all_marts(&c, "t").unwrap();
         assert_eq!(out.len(), 8);
         assert!(out.iter().all(|(_, n)| *n == 0));
+    }
+
+    /// Two days, two tools and a command, refreshed once; the rows of the marts
+    /// that used to be added to.
+    fn counted() -> Connection {
+        let c = testdb::conn();
+        testdb::project(&c, 1, "p", "claude");
+        testdb::session(&c, 1, 1, "s1");
+        testdb::message(
+            &c,
+            1,
+            1,
+            0,
+            "2026-01-01T00:00:00Z",
+            "user",
+            "/review it",
+            "[]",
+            "{}",
+        );
+        for (id, day, tools) in [
+            (2, "2026-01-01", r#"["Read","Bash"]"#),
+            (3, "2026-01-01", r#"["Read"]"#),
+            (4, "2026-01-02", "[]"),
+        ] {
+            let ts = format!("{day}T00:00:0{id}Z");
+            testdb::message(&c, id, 1, id, &ts, "assistant", "", tools, "{}");
+            testdb::event(
+                &c,
+                id,
+                Some(id),
+                1,
+                "s1",
+                "claude",
+                "m",
+                day,
+                (5, 7, 11, 13),
+                1.5,
+            );
+        }
+        refresh_all_marts(&c, "t").unwrap();
+        c
+    }
+
+    fn rows(c: &Connection) -> Vec<String> {
+        let mut out = Vec::new();
+        for (table, columns) in [
+            (
+                "daily_mart",
+                "day, message_count, input_tokens, session_count, cost_usd",
+            ),
+            (
+                "provider_day_mart",
+                "day, message_count, session_count, project_count, cost_usd",
+            ),
+            (
+                "model_day_mart",
+                "day, message_count, output_tokens, session_count, cost_usd",
+            ),
+            (
+                "tool_mart",
+                "tool_name, event_count, calls_total, session_count, cost_usd",
+            ),
+            (
+                "command_mart",
+                "command_name, event_count, tokens_in, session_count, cost_usd",
+            ),
+        ] {
+            let joined = columns.replace(", ", " || ' ' || ");
+            let mut stmt = c
+                .prepare(&format!(
+                    "SELECT '{table} ' || {joined} FROM {table} ORDER BY 1"
+                ))
+                .unwrap();
+            let read = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            out.extend(read.map(Result::unwrap));
+        }
+        out
+    }
+
+    /// What a stop between the refresh and the watermark leaves behind: the marts
+    /// have the window and the watermark says they do not.
+    #[test]
+    fn a_window_refreshed_twice_is_counted_once() {
+        let c = counted();
+        let before = rows(&c);
+        assert_eq!(before.len(), 2 + 2 + 2 + 2 + 2, "{before:#?}");
+
+        c.execute("UPDATE mart_watermark SET last_event_id = 2", [])
+            .unwrap();
+        refresh_all_marts(&c, "t").unwrap();
+        assert_eq!(rows(&c), before);
+        c.execute("DELETE FROM mart_watermark", []).unwrap();
+        refresh_all_marts(&c, "t").unwrap();
+        assert_eq!(rows(&c), before);
+    }
+
+    #[test]
+    fn a_store_that_already_counted_twice_is_put_right_once() {
+        let c = counted();
+        let right = rows(&c);
+        assert!(!recount_if_off(&c).unwrap(), "nothing to do");
+
+        c.execute_batch(
+            "UPDATE daily_mart SET message_count = message_count * 2, input_tokens = input_tokens * 2;
+             UPDATE tool_mart SET event_count = event_count * 2;
+             INSERT INTO command_mart (day, project_id, command_name, event_count)
+                 VALUES ('2025-01-01', 9, 'gone', 4);",
+        )
+        .unwrap();
+        assert!(recount_if_off(&c).unwrap());
+        assert_eq!(rows(&c), right);
+        assert!(!recount_if_off(&c).unwrap());
     }
 
     #[test]
