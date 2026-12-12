@@ -72,6 +72,7 @@ kept, deliberately and permanently:
 - **Daily, provider, model, tool and command totals no longer count messages twice** when `stax` is stopped while it is updating them. Stores that already have doubled days are recounted once at the next `stax start`.
 - **`stax memory file` finds the file.** It looked for paths where the store keeps only tool names, so it never reported past edits or failures, and read the whole history to say so. It now uses the recorded path of each tool call.
 - **Memory commands and the Claude Code hooks no longer read the whole history** to answer about one file, project or session. On a 1.5M-message store `memory worked` went from 71 s to 1, `memory ask` from 35 to under 1, and the Stop hook from 33 to 0.01.
+- **The dashboard's status badge no longer counts every event each 10 seconds**, and the Benchmark tab loads (2 s instead of never finishing on a large store).
 - **Memory search finds new sessions again.** Nothing had been adding to the index behind the `stax memory` commands since the Rust port. The watcher and `/api/refresh` now do.
 - **`stax start` picks up sessions written while it was not running**, and session logs over 128 MB are no longer skipped.
 - **The background watcher is much lighter.** It no longer copies the message history into temp files or holds a whole project in memory. It refreshes the summaries once per batch of changes and rests between batches, so a busy session cannot keep a core and the disk occupied.
