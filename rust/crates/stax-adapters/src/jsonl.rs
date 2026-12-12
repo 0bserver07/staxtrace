@@ -28,6 +28,15 @@ use serde_json::Value;
 /// that big is a runaway logger, and skipping beats OOMing the ingest worker.
 pub const MAX_SESSION_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
+/// The most UNREAD bytes one pass takes from a line-oriented session log.
+///
+/// The 128 MB whole-file cap above was applied here too, and real Claude and
+/// Codex logs grow past it (the largest on the maintainer's machine was 246 MB):
+/// from that day on every new message in the session was silently dropped. A
+/// JSONL log is read line by line from where the last pass stopped, so only the
+/// unread part matters; 512 MB still stops a runaway logger.
+pub const MAX_UNREAD_JSONL_BYTES: u64 = 512 * 1024 * 1024;
+
 /// A soft hint for adapters that read single-document formats
 /// (`_streaming.py:45`). Line iteration streams either way.
 pub const STREAM_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
@@ -231,6 +240,16 @@ fn exceeds_depth(bytes: &[u8], limit: usize) -> bool {
 /// nothing, do not raise".
 #[must_use]
 pub fn stat_or_skip(path: &Path) -> Option<u64> {
+    let size = regular_file_size(path)?;
+    if size > MAX_SESSION_FILE_BYTES {
+        // LOG: python warns "Skipping %s: size %d exceeds cap %d".
+        return None;
+    }
+    Some(size)
+}
+
+/// The size of `path` when it is a regular file, or `None`.
+fn regular_file_size(path: &Path) -> Option<u64> {
     // LOG: python warns "Cannot stat %s".
     let meta = std::fs::metadata(path).ok()?;
     // L4 of the 2026-11-13 review: a FIFO or a device (a symlink to
@@ -239,12 +258,7 @@ pub fn stat_or_skip(path: &Path) -> Option<u64> {
     if !meta.is_file() {
         return None;
     }
-    let size = meta.len();
-    if size > MAX_SESSION_FILE_BYTES {
-        // LOG: python warns "Skipping %s: size %d exceeds cap %d".
-        return None;
-    }
-    Some(size)
+    Some(meta.len())
 }
 
 /// `(line_offset, raw_line)` over a JSONL file, starting at `since_offset`.
@@ -269,7 +283,12 @@ impl JsonlLines {
             reader: None,
             offset: 0,
         };
-        if stat_or_skip(path).is_none() {
+        let Some(size) = regular_file_size(path) else {
+            return empty;
+        };
+        let unread = size.saturating_sub(u64::try_from(since_offset).unwrap_or(0));
+        if unread > MAX_UNREAD_JSONL_BYTES {
+            // LOG: python warns "Skipping %s: size %d exceeds cap %d".
             return empty;
         }
         // LOG: python warns "Cannot read %s".
@@ -313,8 +332,7 @@ impl Iterator for JsonlLines {
                 self.offset += read as u64;
                 #[allow(
                     clippy::cast_possible_wrap,
-                    reason = "file offsets past i64::MAX are unreachable — the \
-                     128 MB cap in `stat_or_skip` bounds this to 2^27"
+                    reason = "file offsets past i64::MAX are unreachable"
                 )]
                 Some((line_offset as i64, line))
             }
@@ -475,6 +493,35 @@ mod tests {
 
         let lines: Vec<_> = JsonlLines::open(&path, 3).collect();
         assert_eq!(lines, vec![(3, b"bbbb\n".to_vec()), (8, b"c\n".to_vec())]);
+    }
+
+    /// A log past the 128 MB document cap still yields its unread lines; only
+    /// the unread size counts. Sparse files keep this test off the disk.
+    #[test]
+    fn a_long_log_keeps_yielding_what_is_new() {
+        let path = scratch("long.jsonl");
+        let mut fh = File::create(&path).expect("create");
+        let start = 200 * 1024 * 1024; // 200 MB of hole, then two real lines
+        fh.set_len(start).expect("sparse");
+        std::io::Seek::seek(&mut fh, SeekFrom::Start(start)).expect("seek");
+        fh.write_all(b"{\"n\":1}\n{\"n\":2}\n").expect("write");
+        drop(fh);
+        assert_eq!(
+            stat_or_skip(&path),
+            None,
+            "a whole document is still capped"
+        );
+        let new: Vec<_> = JsonlLines::open(&path, i64::try_from(start).unwrap()).collect();
+        assert_eq!(new.len(), 2, "the unread tail is read");
+
+        let runaway = scratch("runaway.jsonl");
+        File::create(&runaway)
+            .expect("create")
+            .set_len(MAX_UNREAD_JSONL_BYTES + 1)
+            .expect("sparse");
+        assert_eq!(JsonlLines::open(&runaway, 0).count(), 0);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&runaway);
     }
 
     #[test]
