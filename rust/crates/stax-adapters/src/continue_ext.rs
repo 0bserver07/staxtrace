@@ -372,11 +372,7 @@ fn column_names(conn: &rusqlite::Connection, table: &str) -> Option<Vec<String>>
     let stmt = conn
         .prepare(&format!("SELECT * FROM {} LIMIT 0", quote_ident(table)))
         .ok()?;
-    Some(
-        stmt.column_names()
-            .map(ToString::to_string)
-            .collect(),
-    )
+    Some(stmt.column_names().map(ToString::to_string).collect())
 }
 
 /// `SELECT rowid, * FROM {sessions_table}` — note: no `ORDER BY`, exactly as
