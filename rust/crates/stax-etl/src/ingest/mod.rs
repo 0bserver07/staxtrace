@@ -369,6 +369,7 @@ pub mod guard {
 
     use anyhow::{Context, Result};
     use rusqlite::Connection;
+    use rusqlite::config::DbConfig;
 
     /// Open `path` read-write with the store's standard PRAGMAs.
     ///
@@ -393,6 +394,12 @@ pub mod guard {
              PRAGMA synchronous = NORMAL; \
              PRAGMA foreign_keys = ON;",
         )?;
+        // Plans must not depend on bound values. Since SQLite 3.54 they may, for
+        // nearly every `x = ?`, and clearing the values then makes the statement
+        // plan again. rusqlite clears them whenever it takes a statement back
+        // into its cache, so a cached statement was planned on every use: 0.17 ms
+        // instead of 0.016 for one lookup over the monthly tables.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
         Ok(conn)
     }
 
@@ -424,6 +431,28 @@ pub mod guard {
             let conn = open_read_write(&dir.join("store.db")).unwrap();
             drop(conn);
             let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        }
+
+        #[test]
+        fn a_cached_statement_is_planned_once() {
+            let dir =
+                std::env::temp_dir().join(format!("stax-planned-once-{}", std::process::id()));
+            let conn = open_read_write(&dir.join("store.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE t (a INTEGER, b INTEGER); CREATE INDEX i ON t (a, b);",
+            )
+            .unwrap();
+            let sql = "SELECT b FROM t WHERE a = ? AND b < ?";
+            for a in 0..5 {
+                assert!(!conn.prepare_cached(sql).unwrap().exists([a, 9]).unwrap());
+            }
+            let replanned = conn
+                .prepare_cached(sql)
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::RePrepare);
+            assert_eq!(replanned, 0);
+            drop(conn);
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]
