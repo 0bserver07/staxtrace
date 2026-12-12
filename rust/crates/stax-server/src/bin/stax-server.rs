@@ -187,6 +187,20 @@ async fn main() -> Result<()> {
         );
     }
 
+    // H1 of the same review: anyone who can reach an exposed address can send
+    // `Host: localhost`, so a network bind also asks for the access token.
+    let app = if cli.webhooks_only || cli.host.is_loopback() {
+        app
+    } else {
+        let token = stax_server::access_token::load_or_create(&app_dir)
+            .context("preparing the access token")?;
+        println!(
+            "access token: {} (open the dashboard once with ?token=<token>)",
+            stax_server::access_token::token_path(&app_dir).display()
+        );
+        stax_server::access_token::require(app, &token)
+    };
+
     let addr = SocketAddr::new(cli.host, cli.port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await

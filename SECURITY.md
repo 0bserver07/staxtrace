@@ -35,7 +35,10 @@ Things worth knowing:
   `HOST` variable that other tools export is ignored). The API has **no
   authentication**: anything that can reach it is treated as authorized. So a
   bind beyond loopback is refused unless `$STAX_ALLOWED_HOSTS` names the hosts
-  clients will use — the explicit opt-in to expose it to your LAN/tailnet.
+  clients will use — the explicit opt-in to expose it to your LAN/tailnet — and
+  then every request needs the access token kept in `access-token` in the data
+  directory (mode 0600): open `http://<host>:<port>/?token=<token>` once, or send
+  `Authorization: Bearer <token>`. On loopback there is no token.
 
 - **Anti-rebinding / anti-CSRF guard.** The server refuses requests whose `Host`
   header is not loopback, and refuses cross-site state-changing requests

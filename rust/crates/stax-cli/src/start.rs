@@ -158,6 +158,10 @@ pub fn run_start_with(args: &StartArgs, command_path: &str, prefix: String) -> R
     let mut err = String::new();
     if !is_loopback(&host) {
         err.push_str(&exposure_warning(&host));
+        err.push_str(&format!(
+            "     It asks for a token: open it once with ?token=<the token in {}>.\n",
+            app_dir().join("access-token").display()
+        ));
     }
 
     boot(args, &host, port, &config, &env, out, err)
