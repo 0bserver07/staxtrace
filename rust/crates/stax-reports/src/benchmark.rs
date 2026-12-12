@@ -791,6 +791,10 @@ pub fn load_facts(
         return Vec::new();
     }
 
+    // `first_user_text` selects `seq` as well, one level in: `messages` is a view
+    // over monthly tables, and only then can SQLite merge them in order and stop
+    // at the first row. Without it, each session read the whole store, 0.7 s
+    // times every session there is.
     let mut sql = String::from(
         "SELECT sm.session_id AS session_id, sm.project_id AS project_id, \
                 sm.primary_model AS primary_model, \
@@ -799,9 +803,10 @@ pub fn load_facts(
                 COALESCE(sm.output_tokens, 0) AS output_tokens, \
                 COALESCE(sm.assistant_message_count, 0) AS assistant_message_count, \
                 COALESCE(sm.is_one_shot, 0) AS is_one_shot, \
-                (SELECT m.content_text FROM messages m \
-                 WHERE m.session_fk = s.id AND m.role = 'user' \
-                 ORDER BY m.seq ASC LIMIT 1) AS first_user_text \
+                (SELECT content_text FROM ( \
+                    SELECT m.seq, m.content_text FROM messages m \
+                    WHERE m.session_fk = s.id AND m.role = 'user' \
+                    ORDER BY m.seq ASC LIMIT 1)) AS first_user_text \
          FROM session_mart sm \
          JOIN sessions s ON s.session_id = sm.session_id \
          WHERE sm.primary_model IS NOT NULL AND sm.primary_model != '' ",
