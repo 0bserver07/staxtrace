@@ -67,6 +67,18 @@ pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(200);
 /// `recv_timeout` granularity that bounds how long `stop()` takes to land.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// The longest [`rest_after`] one cycle.
+const MAX_REST: Duration = Duration::from_secs(300);
+
+/// How long to wait after a cycle that took `cycle`.
+///
+/// An open session appends all day, and each append is a change. Without a rest
+/// a large project's cycles run back to back and one resident keeps a core and
+/// the disk busy. See [`super::REST`].
+fn rest_after(cycle: Duration) -> Duration {
+    (cycle * super::REST).min(MAX_REST)
+}
+
 /// Returned by [`start_watcher`]. Call [`WatcherHandle::stop`] to halt cleanly.
 pub struct WatcherHandle {
     thread: Option<std::thread::JoinHandle<()>>,
@@ -904,6 +916,7 @@ where
             let _watcher = watcher;
             let adapters = adapter_factory();
             let mut debouncer = Debouncer::new();
+            let mut rested_at = Instant::now();
             // The watches are already registered, so a file that changes while
             // the catch-up runs is queued, not lost.
             if config.catch_up
@@ -925,9 +938,14 @@ where
                     // Every sender dropped — the platform watcher is gone.
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                if debouncer.is_empty() || !debouncer.is_ready(Instant::now(), config.debounce) {
+                // Paths keep collecting while it rests, so the next cycle has them.
+                if debouncer.is_empty()
+                    || !debouncer.is_ready(Instant::now(), config.debounce)
+                    || Instant::now() < rested_at
+                {
                     continue;
                 }
+                let started = Instant::now();
                 let batch = debouncer.drain();
                 let mut buckets: BTreeMap<usize, Vec<PathBuf>> = BTreeMap::new();
                 for path in batch {
@@ -958,6 +976,7 @@ where
                     }
                 }
                 drop(conn);
+                rested_at = Instant::now() + rest_after(started.elapsed());
             }
         })?;
 
@@ -1058,6 +1077,15 @@ mod tests {
         let report = run_cycle(&conn, &touched, &testdb::ctx(), &clock).unwrap();
         assert_eq!(report.messages_added(), 0);
         assert_eq!(testdb::count(&conn, "messages"), 0);
+    }
+
+    #[test]
+    fn the_rest_grows_with_the_cycle_up_to_a_limit() {
+        assert_eq!(
+            rest_after(Duration::from_millis(300)),
+            Duration::from_secs(3)
+        );
+        assert_eq!(rest_after(Duration::from_secs(600)), MAX_REST);
     }
 
     /// The catch-up is what a resident does about files it never saw change:
