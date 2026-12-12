@@ -53,6 +53,7 @@ pub mod outcomes;
 pub mod pr_ci;
 pub mod pyraw;
 pub mod reindex;
+pub mod search_index;
 pub mod teams;
 pub mod writer;
 

@@ -2111,6 +2111,12 @@ fn run_refresh(state: &AppState, per_project: bool) -> Result<Value, HttpError> 
         &stax_etl::ingest::ReindexConfig::default(),
     )
     .map_err(|err| any_500(&err))?;
+    // What the memory verbs search; a lag here is a silently incomplete answer.
+    stax_etl::ingest::search_index::refresh(
+        &conn,
+        &state.store_path().with_file_name("search_index.db"),
+    )
+    .map_err(|err| any_500(&err))?;
     drop(conn);
 
     // `sum(counts.values())`.

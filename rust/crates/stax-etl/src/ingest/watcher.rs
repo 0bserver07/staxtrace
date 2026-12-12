@@ -664,7 +664,7 @@ impl Debouncer {
 }
 
 /// Tunables — [`DEFAULT_DEBOUNCE`] and [`DEFAULT_POLL_INTERVAL`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct WatcherConfig {
     /// Window over which a burst collapses into one cycle.
     pub debounce: Duration,
@@ -673,6 +673,9 @@ pub struct WatcherConfig {
     /// Run one [`catch_up`] pass before the first event. The resident sets it;
     /// off by default, so a test that writes files still sees only its events.
     pub catch_up: bool,
+    /// The full-text index to keep current after every pass that added
+    /// messages, and once at start (see [`super::search_index`]).
+    pub search_index: Option<PathBuf>,
 }
 
 impl Default for WatcherConfig {
@@ -681,7 +684,21 @@ impl Default for WatcherConfig {
             debounce: DEFAULT_DEBOUNCE,
             poll_interval: DEFAULT_POLL_INTERVAL,
             catch_up: false,
+            search_index: None,
         }
+    }
+}
+
+/// Bring the full-text index up to the store, when one is configured. A failure
+/// is reported and the next pass tries again from where this one stopped.
+fn refresh_search_index(conn: &Connection, path: Option<&std::path::Path>) {
+    let Some(path) = path else {
+        return;
+    };
+    match super::search_index::refresh(conn, path) {
+        Ok(added) if added > 1_000 => eprintln!("  search index: +{added} messages"),
+        Ok(_) => {}
+        Err(err) => eprintln!("  search index: refresh failed: {err:#}"),
     }
 }
 
@@ -821,6 +838,7 @@ where
                     // "never crash the daemon": watching goes on without it.
                     Err(err) => eprintln!("  watcher: catch-up failed: {err}"),
                 }
+                refresh_search_index(&conn, config.search_index.as_deref());
             }
             while !stop_clone.load(Ordering::SeqCst) {
                 match rx.recv_timeout(config.poll_interval) {
@@ -857,6 +875,9 @@ where
                 // "never crash the daemon": a failed cycle is a skipped cycle.
                 if let Ok(report) = run_cycle(&conn, &touched, &ctx, clock.as_ref()) {
                     on_cycle(&report);
+                    if report.messages_added() > 0 {
+                        refresh_search_index(&conn, config.search_index.as_deref());
+                    }
                 }
                 drop(conn);
             }

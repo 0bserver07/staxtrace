@@ -644,6 +644,7 @@ fn resident_watcher(
         Box::new(SystemClock),
         watcher::WatcherConfig {
             catch_up: true,
+            search_index: Some(store_path.with_file_name("search_index.db")),
             ..watcher::WatcherConfig::default()
         },
         |report| {
