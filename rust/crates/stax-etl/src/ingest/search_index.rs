@@ -25,6 +25,17 @@ const WATERMARK: &str = ".store-watermark";
 /// an interrupted first pass.
 const WINDOW: i64 = 20_000;
 
+/// The newest message id in the store. Not `MAX(id)`: `messages` is a view over
+/// monthly tables, and SQLite answers `MAX` over it by reading every row (39 s
+/// for 1.5M messages). This stops at the first.
+const NEWEST_ID_SQL: &str = "SELECT id FROM messages ORDER BY id DESC LIMIT 1";
+/// One window of messages. `id` is selected so SQLite can merge the monthly
+/// tables in order instead of copying and sorting them.
+const WINDOW_SQL: &str = "SELECT id, session_fk, role, content_text, \
+        COALESCE(timestamp, ''), COALESCE(model, '') \
+   FROM messages WHERE id > ?1 AND id <= ?2 \
+    AND role IN ('user', 'assistant') AND content_text <> '' ORDER BY id";
+
 /// The schema Python's `SearchService` creates, verbatim: `messages_fts` is an
 /// external-content index the triggers keep in step with `messages`.
 const SCHEMA: &str = "
@@ -76,9 +87,10 @@ pub fn refresh(store: &Connection, index_path: &Path) -> Result<u64> {
     index.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
     index.execute_batch(SCHEMA)?;
 
-    let last: i64 = store.query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |row| {
-        row.get(0)
-    })?;
+    let last: i64 = store
+        .query_row(NEWEST_ID_SQL, [], |row| row.get(0))
+        .optional()?
+        .unwrap_or(0);
     let watermark: Option<i64> = index
         .query_row(
             "SELECT message_count FROM index_metadata WHERE project = ?1",
@@ -116,27 +128,23 @@ pub fn refresh(store: &Connection, index_path: &Path) -> Result<u64> {
         let to = from.saturating_add(WINDOW).min(last);
         let tx = index.transaction()?;
         {
-            let mut read = store.prepare_cached(
-                "SELECT session_fk, role, content_text, COALESCE(timestamp, ''), COALESCE(model, '') \
-                 FROM messages WHERE id > ?1 AND id <= ?2 \
-                 AND role IN ('user', 'assistant') AND content_text <> '' ORDER BY id",
-            )?;
+            let mut read = store.prepare_cached(WINDOW_SQL)?;
             let mut write = tx.prepare_cached(
                 "INSERT INTO messages (session_id, project, role, content, timestamp, model) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             let mut rows = read.query([from, to])?;
             while let Some(row) = rows.next()? {
-                let fk: i64 = row.get(0)?;
+                let fk: i64 = row.get(1)?;
                 let Some((session, project)) = sessions.get(&fk) else {
                     continue;
                 };
-                let timestamp: String = row.get(3)?;
+                let timestamp: String = row.get(4)?;
                 if already.get(session).is_some_and(|seen| timestamp <= *seen) {
                     continue;
                 }
                 let (role, content, model): (String, String, String) =
-                    (row.get(1)?, row.get(2)?, row.get(4)?);
+                    (row.get(2)?, row.get(3)?, row.get(5)?);
                 if content.trim().is_empty() {
                     continue;
                 }
@@ -203,6 +211,44 @@ mod tests {
             .unwrap();
         let rows = stmt.query_map([word], |row| Ok((row.get(0)?, row.get(1)?)));
         rows.unwrap().map(Result::unwrap).collect()
+    }
+
+    /// A real store's `messages` is a view over monthly tables. Both reads have to
+    /// walk those by id: this runs after every cycle that adds a message.
+    #[test]
+    fn neither_store_read_scans_or_sorts_the_whole_history() {
+        let store = store();
+        store
+            .execute_batch(
+                "ALTER TABLE messages RENAME TO messages_202605;
+                 CREATE TABLE messages_202606 (id INTEGER PRIMARY KEY, session_fk INTEGER,
+                     role TEXT, content_text TEXT, timestamp TEXT, model TEXT);
+                 CREATE VIEW messages AS SELECT * FROM messages_202605
+                     UNION ALL SELECT * FROM messages_202606;",
+            )
+            .unwrap();
+        let plan = |sql: &str| -> String {
+            let mut stmt = store.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            for i in 1..=stmt.parameter_count() {
+                stmt.raw_bind_parameter(i, 1).unwrap();
+            }
+            let mut rows = stmt.raw_query();
+            let mut lines = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                lines.push(row.get::<_, String>(3).unwrap());
+            }
+            lines.join("\n")
+        };
+        let copies = |plan: &str| plan.contains("CO-ROUTINE") || plan.contains("TEMP B-TREE");
+        for sql in [NEWEST_ID_SQL, WINDOW_SQL] {
+            let plan = plan(sql);
+            assert!(plan.starts_with("MERGE") && !copies(&plan), "{sql}\n{plan}");
+        }
+        assert!(
+            copies(&plan("SELECT MAX(id) FROM messages")),
+            "the shape this replaced is still the slow one"
+        );
+        assert_eq!(refresh(&store, &scratch("partitioned")).unwrap(), 4);
     }
 
     /// The case on every machine that came from Python: an index that stops in
