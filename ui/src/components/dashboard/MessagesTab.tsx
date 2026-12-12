@@ -13,6 +13,7 @@ import { useFilters } from '../../services/filters'
 import { shortenModelId } from '../../services/providerStyle'
 import { getParam, NAV_EVENT, type NavDetail } from '../../services/navigation'
 import { formatModelName } from '../../services/format'
+import { csvField } from '../../services/csv'
 
 interface MessagesTabProps {
   data: DashboardData
@@ -61,13 +62,6 @@ function truncateSessionId(id: string): string {
 // mentioned the words (e.g. "no errors found"), massively over-counting.
 function isErrorMessage(msg: Message): boolean {
   return msg.error === true || msg.type === 'error'
-}
-
-function escapeCsvField(value: string): string {
-  if (value.includes(',') || value.includes('"') || value.includes('\n')) {
-    return `"${value.replace(/"/g, '""')}"`
-  }
-  return value
 }
 
 // ---------------------------------------------------------------------------
@@ -377,12 +371,12 @@ export default function MessagesTab({ data, projectName }: MessagesTabProps) {
     const lines = [headers.join(',')]
     for (const row of rows) {
       lines.push([
-        escapeCsvField(row.type),
-        escapeCsvField(row.content),
-        escapeCsvField(row.timestamp),
-        escapeCsvField(row.model ?? ''),
-        escapeCsvField(row.session_id),
-        escapeCsvField((row.tools ?? []).map(t => typeof t === 'string' ? t : t.name).join('; ')),
+        csvField(row.type),
+        csvField(row.content),
+        csvField(row.timestamp),
+        csvField(row.model ?? ''),
+        csvField(row.session_id),
+        csvField((row.tools ?? []).map(t => typeof t === 'string' ? t : t.name).join('; ')),
       ].join(','))
     }
     return lines.join('\n')

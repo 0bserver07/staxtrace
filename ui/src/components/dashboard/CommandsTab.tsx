@@ -5,6 +5,7 @@ import type { Column } from '../common/DataTable'
 import DataTable from '../common/DataTable'
 import Badge from '../common/Badge'
 import { formatModelName } from '../../services/format'
+import { csvField } from '../../services/csv'
 
 interface CommandsTabProps {
   data: DashboardData
@@ -73,13 +74,6 @@ function formatTimestamp(ts: string): string {
   } catch {
     return ts
   }
-}
-
-function escapeCsvField(value: string): string {
-  if (value.includes(',') || value.includes('"') || value.includes('\n')) {
-    return `"${value.replace(/"/g, '""')}"`
-  }
-  return value
 }
 
 export default function CommandsTab({ data }: CommandsTabProps) {
@@ -187,10 +181,10 @@ export default function CommandsTab({ data }: CommandsTabProps) {
     for (const row of rows) {
       lines.push([
         String(row.index),
-        escapeCsvField(row.command.content),
-        escapeCsvField(row.timestamp),
-        escapeCsvField(row.model ?? ''),
-        escapeCsvField(row.toolsUsed.join('; ')),
+        csvField(row.command.content),
+        csvField(row.timestamp),
+        csvField(row.model ?? ''),
+        csvField(row.toolsUsed.join('; ')),
       ].join(','))
     }
     return lines.join('\n')
