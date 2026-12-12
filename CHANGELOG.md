@@ -67,6 +67,13 @@ kept, deliberately and permanently:
 
 ### Fixed
 
+- **Costs for the current models.** Claude Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.1/5.2, GPT-5.4 mini/nano, GPT-5.6 and GPT-6.x, and GLM-4.7 and 5.2–5.4 had no price, so their usage was reported at $0. Sonnet 5 stays at $2/$10; the increase the rate card expected was cancelled.
+- **Usage stored before its model had a price now gets one**, at the next `stax start` or `stax etl backfill`. It used to need `etl backfill --force`.
+- **Memory search finds new sessions again.** Nothing had been adding to the index behind the `stax memory` commands since the Rust port. The watcher and `/api/refresh` now do.
+- **`stax start` picks up sessions written while it was not running**, and session logs over 128 MB are no longer skipped.
+- **The watcher does far less work per change**: no count over the whole store for every file, no team rescan for untouched projects, and each session's prompts are read once.
+- **The dashboard can no longer be read or driven by another website.** It answers only its own host name and accepts changes only from its own pages. Opening it to a network takes `STAX_HOST`, `STAX_ALLOWED_HOSTS` and the access token from the data folder; plain `HOST` is no longer read.
+- **`stax memory` stays in the project you are in.** Run from a folder with no recorded sessions, it used to search every project. It now finds nothing unless you pass `--project ''`.
 - **`/api/plan`'s spend memo now keys on the calendar day** — previously an answer computed before local midnight was served after it until process restart.
 - **`?per_page=0` on `/api/search` and `/api/qa`** returned a 500 (division by zero); it is now a pydantic-validated 422 (`ge=1`), with the silent 100-ceiling clamp unchanged and pinned as contract.
 - **Context-injection hooks open the session store read-only**, as their documentation always claimed; previously every hook fire opened read-write and touched WAL state.
