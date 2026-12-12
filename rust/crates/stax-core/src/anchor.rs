@@ -247,7 +247,7 @@ impl AnchorDb {
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(sqlite_uri(path), flags)
+        let mut conn = Connection::open_with_flags(sqlite_uri(path), flags)
             .with_context(|| format!("opening the anchor db at {}", path.display()))?;
         conn.busy_handler(Some(busy_retry))
             .with_context(|| format!("installing the busy handler on {}", path.display()))?;

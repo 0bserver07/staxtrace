@@ -374,7 +374,6 @@ fn column_names(conn: &rusqlite::Connection, table: &str) -> Option<Vec<String>>
         .ok()?;
     Some(
         stmt.column_names()
-            .into_iter()
             .map(ToString::to_string)
             .collect(),
     )

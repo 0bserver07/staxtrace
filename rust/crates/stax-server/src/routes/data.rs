@@ -556,7 +556,7 @@ fn get_project_mart_row(
                 total_command_tools, total_command_steps \
          FROM project_mart WHERE project_id = ?",
     )?;
-    let names: Vec<String> = stmt.column_names().into_iter().map(str::to_owned).collect();
+    let names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
     let mut rows = stmt.query([project_id])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
