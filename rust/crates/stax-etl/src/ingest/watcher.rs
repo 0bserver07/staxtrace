@@ -670,6 +670,9 @@ pub struct WatcherConfig {
     pub debounce: Duration,
     /// How often the loop wakes to check the stop flag.
     pub poll_interval: Duration,
+    /// Run one [`catch_up`] pass before the first event. The resident sets it;
+    /// off by default, so a test that writes files still sees only its events.
+    pub catch_up: bool,
 }
 
 impl Default for WatcherConfig {
@@ -677,8 +680,45 @@ impl Default for WatcherConfig {
         Self {
             debounce: DEFAULT_DEBOUNCE,
             poll_interval: DEFAULT_POLL_INTERVAL,
+            catch_up: false,
         }
     }
+}
+
+/// One incremental pass over everything every adapter can see.
+///
+/// The watcher only hears about files that change while it runs, so every
+/// session written while the resident was down was missed for good, or until
+/// something happened to touch it again. A resident calls this once at start:
+/// `run_ingest` skips every file whose `(mtime, size)` is already recorded and
+/// reads only the rest, then the marts refresh if anything was added.
+///
+/// # Errors
+/// [`super::run_ingest`]'s.
+pub fn catch_up(
+    conn: &Connection,
+    adapters: &[Box<dyn SourceAdapter>],
+    ctx: &NormalizeContext,
+    clock: &dyn Clock,
+) -> Result<CycleReport> {
+    let started = Instant::now();
+    let ingest = super::run_ingest(conn, adapters, ctx, clock, &super::ReindexConfig::default())?;
+    let mut report = CycleReport {
+        counts: ingest.counts,
+        events_normalised: ingest.events_inserted,
+        notes: ingest.notes,
+        ..CycleReport::default()
+    };
+    if report.messages_added() > 0 {
+        match crate::marts::watermark::refresh_all_marts(conn, &clock.iso_utc()) {
+            Ok(marts) => report.marts = marts,
+            Err(err) => report
+                .notes
+                .push(format!("etl.watcher: refresh_all_marts failed: {err}")),
+        }
+    }
+    report.elapsed = started.elapsed();
+    Ok(report)
 }
 
 /// Spawn a thread watching every adapter's roots. Port of `start_watcher`.
@@ -770,6 +810,18 @@ where
             let _watcher = watcher;
             let adapters = adapter_factory();
             let mut debouncer = Debouncer::new();
+            // The watches are already registered, so a file that changes while
+            // the catch-up runs is queued, not lost.
+            if config.catch_up
+                && let Ok(conn) = conn_factory()
+            {
+                match catch_up(&conn, &adapters, &ctx, clock.as_ref()) {
+                    Ok(report) if report.messages_added() > 0 => on_cycle(&report),
+                    Ok(_) => {}
+                    // "never crash the daemon": watching goes on without it.
+                    Err(err) => eprintln!("  watcher: catch-up failed: {err}"),
+                }
+            }
             while !stop_clone.load(Ordering::SeqCst) {
                 match rx.recv_timeout(config.poll_interval) {
                     Ok(path) => debouncer.feed(path, Instant::now()),
@@ -907,6 +959,28 @@ mod tests {
         let report = run_cycle(&conn, &touched, &testdb::ctx(), &clock).unwrap();
         assert_eq!(report.messages_added(), 0);
         assert_eq!(testdb::count(&conn, "messages"), 0);
+    }
+
+    /// The catch-up is what a resident does about files it never saw change:
+    /// `run_cycle` above leaves them alone, this picks them up once, and a
+    /// second start finds nothing new.
+    #[test]
+    fn a_start_up_catch_up_ingests_what_changed_while_nothing_was_watching() {
+        let conn = testdb::store();
+        let clock = FixedClock::new(1_700_000_100.0, "2026-07-31T00:00:00+00:00");
+        let session = testdb::session_ref("claude", "-a-proj", "s1", 1_700_000_000.0, 240);
+        let adapters: Vec<Box<dyn SourceAdapter>> = vec![Box::new(
+            testdb::FakeAdapter::new_with_ref("claude", session, vec![testdb::billable_record(0)]),
+        )];
+        let first = catch_up(&conn, &adapters, &testdb::ctx(), &clock).unwrap();
+        assert_eq!(first.messages_added(), 1);
+        assert_eq!(first.marts.len(), 8, "the summary tables follow");
+        assert_eq!(testdb::count(&conn, "messages"), 1);
+
+        let second = catch_up(&conn, &adapters, &testdb::ctx(), &clock).unwrap();
+        assert_eq!(second.messages_added(), 0);
+        assert!(second.marts.is_empty(), "nothing new, nothing refreshed");
+        assert_eq!(testdb::count(&conn, "messages"), 1);
     }
 
     #[test]

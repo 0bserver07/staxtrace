@@ -638,7 +638,10 @@ fn resident_watcher(
         stax_adapters::registry::registered,
         ctx,
         Box::new(SystemClock),
-        watcher::WatcherConfig::default(),
+        watcher::WatcherConfig {
+            catch_up: true,
+            ..watcher::WatcherConfig::default()
+        },
         |report| {
             // Python's single `_log.info` line per cycle.
             eprintln!(
