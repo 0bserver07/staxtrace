@@ -668,8 +668,9 @@ pub struct WatcherConfig {
     pub debounce: Duration,
     /// How often the loop wakes to check the stop flag.
     pub poll_interval: Duration,
-    /// Run one [`catch_up`] pass before the first event. The resident sets it;
-    /// off by default, so a test that writes files still sees only its events.
+    /// Run one [`catch_up`] pass before the first event, then price what had no
+    /// price ([`crate::reprice`]). The resident sets it; off by default, so a
+    /// test that writes files still sees only its events.
     pub catch_up: bool,
     /// The full-text index to keep current after every pass that added
     /// messages, and once at start (see [`super::search_index`]).
@@ -697,6 +698,19 @@ fn refresh_search_index(conn: &Connection, path: Option<&std::path::Path>) {
         Ok(added) if added > 1_000 => eprintln!("  search index: +{added} messages"),
         Ok(_) => {}
         Err(err) => eprintln!("  search index: refresh failed: {err:#}"),
+    }
+}
+
+/// Price what was stored before the rate card knew its model. A resident starts
+/// with a new rate card only after an upgrade, so once per start is enough.
+fn reprice(conn: &Connection, ctx: &NormalizeContext, stop: &AtomicBool) {
+    match crate::reprice::reprice_unknown(conn, ctx, &|| !stop.load(Ordering::SeqCst)) {
+        Ok(done) if done.events > 0 => eprintln!(
+            "  pricing: {} earlier events had no price, now +${:.2}",
+            done.events, done.added_usd
+        ),
+        Ok(_) => {}
+        Err(err) => eprintln!("  pricing: could not price earlier events: {err:#}"),
     }
 }
 
@@ -838,6 +852,7 @@ where
                     Err(err) => eprintln!("  watcher: catch-up failed: {err}"),
                 }
                 refresh_search_index(&conn, config.search_index.as_deref());
+                reprice(&conn, &ctx, &stop_clone);
             }
             while !stop_clone.load(Ordering::SeqCst) {
                 match rx.recv_timeout(config.poll_interval) {
