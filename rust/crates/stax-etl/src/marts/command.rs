@@ -23,10 +23,11 @@
 //! rows on a full rebuild and does not get them back. That is Python's
 //! behaviour, and the port reproduces it.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 
 use super::{MartBuilder, max_event_id};
 use crate::stats::classifier::{INTERRUPT_API, INTERRUPT_PREFIX, determine_kind};
@@ -84,22 +85,12 @@ impl MartBuilder for CommandMartBuilder {
             .collect();
         affected_projects.sort_unstable();
 
-        let mut prompt_cache: HashMap<(i64, i64), String> = HashMap::new();
+        let mut prompts = SessionPrompts::default();
         let mut order: Vec<Key> = Vec::new();
         let mut buckets: HashMap<Key, Bucket> = HashMap::new();
 
         for r in &rows {
-            let command_name = match (r.session_fk, r.event_seq) {
-                (Some(fk), Some(seq)) => match prompt_cache.get(&(fk, seq)) {
-                    Some(c) => c.clone(),
-                    None => {
-                        let c = find_command_for(conn, fk, seq)?;
-                        prompt_cache.insert((fk, seq), c.clone());
-                        c
-                    }
-                },
-                _ => NO_PROMPT.to_string(),
-            };
+            let command_name = prompts.command_of(conn, r.session_fk, r.event_seq)?;
 
             // Python indexes `int(r["project_id"])` unconditionally here — a
             // NULL project_id would raise. The column is NOT NULL.
@@ -148,7 +139,7 @@ impl MartBuilder for CommandMartBuilder {
             }
             drop(stmt);
 
-            recompute_session_counts(conn, &order)?;
+            recompute_session_counts(conn, &order, &mut prompts)?;
         }
 
         if !affected_projects.is_empty() && command_day_table_exists(conn)? {
@@ -204,29 +195,55 @@ fn fetch_window(conn: &Connection, since_event_id: i64, max_id: i64) -> Result<V
     Ok(rows)
 }
 
-/// `command._find_command_for` — walk back to the most recent user prompt.
+/// `command._find_command_for` — the command of the most recent user prompt
+/// before an event, with each session's prompts read once.
 ///
-/// "No preceding user message" is `__no_prompt__`; a SQL error is an error.
-fn find_command_for(conn: &Connection, session_fk: i64, event_seq: i64) -> Result<String> {
-    let text: Option<Option<String>> = conn
-        .query_row(
-            r"
-            SELECT content_text
-              FROM messages
-             WHERE session_fk = ?
-               AND role = 'user'
-               AND seq < ?
-             ORDER BY seq DESC
-             LIMIT 1
-            ",
-            rusqlite::params![session_fk, event_seq],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()?;
-    match text {
-        None => Ok(NO_PROMPT.to_string()),
-        Some(t) => Ok(parse_command_name(t.as_deref().unwrap_or(""))),
+/// Python asks per event: `role = 'user' AND seq < ? ORDER BY seq DESC LIMIT 1`.
+/// `messages` is a UNION ALL view, so SQLite cannot stop at the first row: it
+/// reads and sorts every earlier message of the session, for every event. On a
+/// real store that was 4 to 38 ms an event.
+#[derive(Default)]
+pub(crate) struct SessionPrompts {
+    /// `(seq, command)` by session, ascending.
+    by_session: HashMap<i64, Vec<(i64, String)>>,
+}
+
+impl SessionPrompts {
+    /// `__no_prompt__` when no user message precedes the event, or when the
+    /// event's message is gone.
+    pub(crate) fn command_of(
+        &mut self,
+        conn: &Connection,
+        session_fk: Option<i64>,
+        event_seq: Option<i64>,
+    ) -> Result<String> {
+        let (Some(session_fk), Some(event_seq)) = (session_fk, event_seq) else {
+            return Ok(NO_PROMPT.to_string());
+        };
+        let prompts = match self.by_session.entry(session_fk) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(slot) => slot.insert(session_prompts(conn, session_fk)?),
+        };
+        let before = prompts.partition_point(|(seq, _)| *seq < event_seq);
+        Ok(match before.checked_sub(1) {
+            Some(last) => prompts[last].1.clone(),
+            None => NO_PROMPT.to_string(),
+        })
     }
+}
+
+fn session_prompts(conn: &Connection, session_fk: i64) -> Result<Vec<(i64, String)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT seq, content_text FROM messages \
+          WHERE session_fk = ? AND role = 'user' ORDER BY seq",
+    )?;
+    let prompts = stmt
+        .query_map([session_fk], |r| {
+            let text: Option<String> = r.get(1)?;
+            Ok((r.get(0)?, parse_command_name(text.as_deref().unwrap_or(""))))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(prompts)
 }
 
 /// `command.parse_command_name` — the slash-command name, or [`FREEFORM`].
@@ -283,7 +300,11 @@ pub fn parse_command_name(content_text: &str) -> String {
 }
 
 /// `command._recompute_session_counts` — one scan per `(day, project_id)` group.
-fn recompute_session_counts(conn: &Connection, keys: &[Key]) -> Result<()> {
+fn recompute_session_counts(
+    conn: &Connection,
+    keys: &[Key],
+    prompts: &mut SessionPrompts,
+) -> Result<()> {
     let mut group_order: Vec<(String, i64)> = Vec::new();
     let mut seen: HashSet<(String, i64)> = HashSet::new();
     for k in keys {
@@ -325,19 +346,8 @@ fn recompute_session_counts(conn: &Connection, keys: &[Key]) -> Result<()> {
 
         let mut per_command_order: Vec<String> = Vec::new();
         let mut per_command_sessions: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut local_cache: HashMap<(i64, i64), String> = HashMap::new();
         for (session_id, session_fk, seq) in rows {
-            let cmd = match (session_fk, seq) {
-                (Some(fk), Some(s)) => match local_cache.get(&(fk, s)) {
-                    Some(c) => c.clone(),
-                    None => {
-                        let c = find_command_for(conn, fk, s)?;
-                        local_cache.insert((fk, s), c.clone());
-                        c
-                    }
-                },
-                _ => NO_PROMPT.to_string(),
-            };
+            let cmd = prompts.command_of(conn, session_fk, seq)?;
             if let Some(set) = per_command_sessions.get_mut(&cmd) {
                 set.insert(session_id);
             } else {
