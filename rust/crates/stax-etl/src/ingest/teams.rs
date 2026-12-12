@@ -1275,6 +1275,21 @@ pub fn materialize_team_metadata(
     claude_root: &Path,
     provider: &str,
 ) -> Result<MaterializeReport> {
+    materialize_touched_teams(conn, claude_root, provider, None)
+}
+
+/// [`materialize_team_metadata`], for the teams with a candidate project in
+/// `touched` only (`None`: every team). A team none of whose projects gained a
+/// message would be written back exactly as it is.
+///
+/// # Errors
+/// As [`materialize_team_metadata`].
+pub fn materialize_touched_teams(
+    conn: &Connection,
+    claude_root: &Path,
+    provider: &str,
+    touched: Option<&BTreeSet<String>>,
+) -> Result<MaterializeReport> {
     let config_teams = discover_teams(claude_root);
     let (fallback_teams, worker_map) =
         discover_teams_from_jsonl(claude_root).unwrap_or_else(|| (Vec::new(), BTreeMap::new()));
@@ -1294,7 +1309,7 @@ pub fn materialize_team_metadata(
     }
 
     conn.execute_batch("BEGIN")?;
-    match materialize_inner(conn, claude_root, provider, &teams, &worker_map) {
+    match materialize_inner(conn, claude_root, provider, &teams, &worker_map, touched) {
         Ok(report) => {
             conn.execute_batch("COMMIT")?;
             Ok(report)
@@ -1341,8 +1356,26 @@ fn materialize_inner(
     provider: &str,
     teams: &[TeamRecord],
     worker_map: &WorkerMap,
+    touched: Option<&BTreeSet<String>>,
 ) -> std::result::Result<MaterializeReport, MaterializeError> {
     let mut report = MaterializeReport::default();
+    let touched_pids: Option<BTreeSet<i64>> = match touched {
+        None => None,
+        Some(slugs) => {
+            let mut stmt = conn.prepare("SELECT id, slug FROM projects")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut pids = BTreeSet::new();
+            for row in rows {
+                let (id, slug) = row?;
+                if slugs.contains(&slug) {
+                    pids.insert(id);
+                }
+            }
+            Some(pids)
+        }
+    };
 
     for team in teams {
         report.teams_seen += 1;
@@ -1374,6 +1407,12 @@ fn materialize_inner(
 
         if candidate_pids.is_empty() {
             continue; // nothing ingested for this team yet
+        }
+        if touched_pids
+            .as_ref()
+            .is_some_and(|pids| pids.is_disjoint(&candidate_pids))
+        {
+            continue;
         }
         let team_project_id = lead_pid.or_else(|| candidate_pids.iter().copied().next());
         let Some(team_project_id) = team_project_id else {

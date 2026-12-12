@@ -289,9 +289,13 @@ fn ingest_changed_paths(
                     continue;
                 }
             };
-            let pre = message_count(conn).unwrap_or(0);
-            match writer::ingest_file(conn, *adapter, &session, since, ctx, clock) {
-                Ok(file_report) => notes.extend(file_report.notes),
+            // The writer's own count, not a `COUNT(*)` of every message before
+            // and after: on a large store that alone took minutes per cycle.
+            let added = match writer::ingest_file(conn, *adapter, &session, since, ctx, clock) {
+                Ok(file_report) => {
+                    notes.extend(file_report.notes);
+                    i64::try_from(file_report.messages_added).unwrap_or(i64::MAX)
+                }
                 Err(err) => {
                     notes.push(format!(
                         "etl.watcher: ingest_file failed for {} ({}): {err}",
@@ -300,9 +304,7 @@ fn ingest_changed_paths(
                     ));
                     continue;
                 }
-            }
-            let post = message_count(conn).unwrap_or(pre);
-            let added = post - pre;
+            };
             match counts
                 .iter_mut()
                 .find(|(provider, _)| provider == adapter.name())
@@ -313,10 +315,6 @@ fn ingest_changed_paths(
         }
     }
     counts
-}
-
-fn message_count(conn: &Connection) -> Result<i64> {
-    Ok(conn.query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))?)
 }
 
 /// `_watermark_for` — the resume offset for `session`, or 0.
@@ -707,11 +705,12 @@ fn refresh_search_index(conn: &Connection, path: Option<&std::path::Path>) {
 /// The watcher only hears about files that change while it runs, so every
 /// session written while the resident was down was missed for good, or until
 /// something happened to touch it again. A resident calls this once at start:
-/// `run_ingest` skips every file whose `(mtime, size)` is already recorded and
-/// reads only the rest, then the marts refresh if anything was added.
+/// files whose `(mtime, size)` is already recorded are skipped and the rest read,
+/// then the marts refresh if anything was added. The post-ingest hooks (teams,
+/// git outcomes) are left to the next full refresh, as a watcher cycle does.
 ///
 /// # Errors
-/// [`super::run_ingest`]'s.
+/// [`super::ingest_changed`]'s.
 pub fn catch_up(
     conn: &Connection,
     adapters: &[Box<dyn SourceAdapter>],
@@ -719,7 +718,7 @@ pub fn catch_up(
     clock: &dyn Clock,
 ) -> Result<CycleReport> {
     let started = Instant::now();
-    let ingest = super::run_ingest(conn, adapters, ctx, clock, &super::ReindexConfig::default())?;
+    let ingest = super::ingest_changed(conn, adapters, ctx, clock)?;
     let mut report = CycleReport {
         counts: ingest.counts,
         events_normalised: ingest.events_inserted,

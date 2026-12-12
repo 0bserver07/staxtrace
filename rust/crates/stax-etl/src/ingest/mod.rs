@@ -170,6 +170,35 @@ pub fn run_ingest(
     clock: &dyn Clock,
     reindex_config: &ReindexConfig<'_>,
 ) -> Result<IngestReport> {
+    let mut report = ingest_changed(conn, adapters, ctx, clock)?;
+
+    let provider_names: Vec<&str> = adapters.iter().map(|a| a.name()).collect();
+    report.notes.extend(hooks::run_all(
+        conn,
+        &provider_names,
+        &hooks::HookEnv {
+            touched: Some(report.touched_slugs.iter().cloned().collect()),
+            ..hooks::HookEnv::live()
+        },
+    ));
+
+    if !report.touched_slugs.is_empty() {
+        report.reindex =
+            reindex::auto_reindex_touched(conn, &report.touched_slugs, reindex_config)?;
+    }
+    Ok(report)
+}
+
+/// The file half of [`run_ingest`]: read every changed file, nothing after.
+///
+/// # Errors
+/// As [`run_ingest`]'s per-file step.
+pub fn ingest_changed(
+    conn: &Connection,
+    adapters: &[Box<dyn SourceAdapter>],
+    ctx: &NormalizeContext,
+    clock: &dyn Clock,
+) -> Result<IngestReport> {
     let mut report = IngestReport::default();
 
     for session in enumerate::iter_refs(adapters) {
@@ -179,15 +208,11 @@ pub fn run_ingest(
         };
 
         let adapter = enumerate::lookup(adapters, &session.provider)?;
-        // The pre/post `COUNT(*)` is Python's own measurement of what the writer
-        // did, and it is ported rather than replaced by `FileReport::
-        // messages_added` because it is what fills the counts dict — including
-        // the case where the two could disagree (they cannot today; if they ever
-        // do, the port should disagree the same way).
-        let pre = message_count(conn)?;
+        // The writer's own count. The reference took `COUNT(*)` of the whole
+        // messages view before and after each file instead, which on a store of
+        // 1.5 million messages cost more than reading most of the files.
         let file_report = ingest_file(conn, adapter, &session, since, ctx, clock)?;
-        let post = message_count(conn)?;
-        let added = post - pre;
+        let added = i64::try_from(file_report.messages_added).unwrap_or(i64::MAX);
         report.files_processed += 1;
         report.events_inserted += file_report.events_inserted;
         report.notes.extend(file_report.notes);
@@ -203,23 +228,6 @@ pub fn run_ingest(
         if added > 0 && !report.touched_slugs.contains(&session.project_slug) {
             report.touched_slugs.push(session.project_slug.clone());
         }
-    }
-
-    // Per-adapter post-ingest hook. Claude uses it to materialise agent-team
-    // metadata so the Agents tab JOINs instead of re-parsing `raw_json` on every
-    // render. Each call is fenced — a hook hiccup must never break the pass.
-    // `HookEnv::live()` is `_claude_home()`, read here rather than inside the
-    // hook so a test can point it somewhere small — see [`hooks::HookEnv`].
-    let provider_names: Vec<&str> = adapters.iter().map(|a| a.name()).collect();
-    report.notes.extend(hooks::run_all(
-        conn,
-        &provider_names,
-        &hooks::HookEnv::live(),
-    ));
-
-    if !report.touched_slugs.is_empty() {
-        report.reindex =
-            reindex::auto_reindex_touched(conn, &report.touched_slugs, reindex_config)?;
     }
     Ok(report)
 }
@@ -303,11 +311,6 @@ fn resume_offset(
 )]
 fn is_unchanged(mtime: f64, size: i64, session: &SessionRef) -> bool {
     mtime == session.file_mtime && size == session.file_size as i64
-}
-
-/// `SELECT COUNT(*) FROM messages` — over the UNION-ALL view, as Python's is.
-fn message_count(conn: &Connection) -> Result<i64> {
-    Ok(conn.query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))?)
 }
 
 /// The store's write-side open.
