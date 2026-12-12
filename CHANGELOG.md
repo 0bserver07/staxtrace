@@ -71,7 +71,7 @@ kept, deliberately and permanently:
 - **Usage stored before its model had a price now gets one**, at the next `stax start` or `stax etl backfill`. It used to need `etl backfill --force`.
 - **Memory search finds new sessions again.** Nothing had been adding to the index behind the `stax memory` commands since the Rust port. The watcher and `/api/refresh` now do.
 - **`stax start` picks up sessions written while it was not running**, and session logs over 128 MB are no longer skipped.
-- **The watcher does far less work per change**: no count over the whole store for every file, no team rescan for untouched projects, and each session's prompts are read once.
+- **The background watcher is much lighter.** It no longer copies the message history into temp files or holds a whole project in memory. It refreshes the summaries once per batch of changes and rests between batches, so a busy session cannot keep a core and the disk occupied.
 - **The dashboard can no longer be read or driven by another website.** It answers only its own host name and accepts changes only from its own pages. Opening it to a network takes `STAX_HOST`, `STAX_ALLOWED_HOSTS` and the access token from the data folder; plain `HOST` is no longer read.
 - **`stax memory` stays in the project you are in.** Run from a folder with no recorded sessions, it used to search every project. It now finds nothing unless you pass `--project ''`.
 - **`/api/plan`'s spend memo now keys on the calendar day** — previously an answer computed before local midnight was served after it until process restart.
