@@ -36,10 +36,7 @@ staxtrace ingests session logs from 20 coding-agent providers into one local SQL
 
 ---
 
-> **Formerly published as StackUnderflow.** The engine is now the Rust
-> workspace under [`rust/`](rust/) — same store, same schema, no migration.
-> The Python implementation lives on the [`python-legacy`](../../tree/python-legacy)
-> branch in maintenance mode.
+> Formerly published as StackUnderflow.
 
 ## Quickstart
 
@@ -107,27 +104,10 @@ stax hooks install --scope user --inject
 It is idempotent, backs the file up first, and touches only its own entries.
 Check any time with `stax hooks status`.
 
-> **Upgrading from a pre-split install:** older installs wrote hook commands
-> that invoked the Python entry point (`stackunderflow hooks run …`) — a
-> program a Rust-only install no longer has. Re-running `stax hooks install`
-> (or `stax hooks repair`) rewrites those entries in place to the native form,
-> `stax-hooks run …`; the hook ids and every other tool's entries are
+> **Upgrading:** hooks registered by an older release are rewritten in place
+> by `stax hooks repair` (or by running `stax hooks install` again).
+> `stax hooks status` shows which ones are stale. Every other tool's entries are
 > untouched.
-
-**Python (maintenance mode)** lives on the
-[`python-legacy`](../../tree/python-legacy) branch — same store, same schema;
-the old PyPI packages have been removed — install from this repo.
-
-`stax` is the native binary; `stackunderflow` survives as its long-form alias on the [`python-legacy`](../../tree/python-legacy) branch. Where this README uses the long form, substitute `stax` — same commands, same flags, same output.
-
-> **Known issue — installing the python-legacy package overwrites the Rust
-> `stax`.** The legacy branch's `pyproject.toml` declares two console scripts,
-> `stackunderflow` **and** `stax`, both pointing at the Python CLI. `stax` is
-> also the native binary's name, so a `pip`/`pipx` install from that branch
-> drops a Python `stax` onto your `PATH` and the native one is silently
-> shadowed — `stax --version` starts answering `stackunderflow, version 0.9.x`
-> instead of `stax 1.0.0`. Re-run the `cargo install` above afterwards, and
-> check `stax --version` whenever you touch the Python package.
 
 Browser opens to `http://localhost:8081` with every project the local store knows about, indexed and ready. Background ingest + watcher start immediately; the dashboard is interactive while ingest runs.
 
@@ -316,7 +296,7 @@ flags; every read verb takes `--json`.
 | Pi + OMP | `~/.pi/agent/sessions/`, `~/.omp/agent/sessions/` |
 | Hermes | `~/.hermes/sessions/` |
 
-Thirteen more are registered the same way — KiloCode, Roo Code, OpenCode, Cursor Agent, Qwen, Gemini, Copilot, Codeium, Continue, Droid, Kiro, Antigravity, and Grok — and load automatically wherever their source directories exist. There is no opt-in flag; per-adapter fidelity is curated in `stackunderflow/adapters/capabilities.json`.
+Thirteen more are registered the same way — KiloCode, Roo Code, OpenCode, Cursor Agent, Qwen, Gemini, Copilot, Codeium, Continue, Droid, Kiro, Antigravity, and Grok — and load automatically wherever their source directories exist. There is no opt-in flag; per-adapter fidelity is curated in `rust/assets/adapters/capabilities.json`.
 
 See [docs/multi-provider.md](docs/multi-provider.md) for the per-provider source paths and the cost-source semantics each one uses (rate-card vs estimated).
 
@@ -343,7 +323,7 @@ See [docs/multi-provider.md](docs/multi-provider.md) for the per-provider source
 - **Auto-tagging** — sessions get tagged by language, framework, topic, intent (`build`, `fix`, `explore`, `refactor`, `test`, `ops`).
 
 ### Meta agent (Ask staxtrace)
-A **right-docked sidebar** lets you talk to an Ollama LLM about your own coding history. It calls a catalogue of read-only backend tools (search past decisions, find sessions touching a file, get a project's cost summary, replay a session's filesystem mutations, …) and answers in prose. Recommended models: `qwen2.5-coder`, `llama3.2`. The chat talks only to Ollama — local at `localhost:11434` by default, or the endpoint you set via `STACKUNDERFLOW_OLLAMA_URL` (+ `STACKUNDERFLOW_OLLAMA_API_KEY`); with no reachable endpoint the sidebar surfaces a banner. See [docs/meta-agent.md](docs/meta-agent.md).
+A **right-docked sidebar** lets you talk to an Ollama LLM about your own coding history. It calls a catalogue of read-only backend tools (search past decisions, find sessions touching a file, get a project's cost summary, replay a session's filesystem mutations, …) and answers in prose. Recommended models: `qwen2.5-coder`, `llama3.2`. The chat talks only to Ollama — local at `localhost:11434` by default, or the endpoint you set via `STAXTRACE_OLLAMA_URL` (+ `STAXTRACE_OLLAMA_API_KEY`); with no reachable endpoint the sidebar surfaces a banner. See [docs/meta-agent.md](docs/meta-agent.md).
 
 ![Ask staxtrace: a local model answering from your own session history via read-only tools](assets/agent-sidebar.png)
 
@@ -383,7 +363,7 @@ stax backup list
 stax backup restore <name>
 ```
 
-Snapshots land under `~/.stackunderflow/backups/<ts>[-label]/`. Unchanged files are hard-linked from the previous snapshot, so a daily backup of a quiet `~/.claude/` is roughly zero on-disk delta. Full surface in [docs/backup.md](docs/backup.md).
+Snapshots land under `~/.staxtrace/backups/<ts>[-label]/`. Unchanged files are hard-linked from the previous snapshot, so a daily backup of a quiet `~/.claude/` is roughly zero on-disk delta. Full surface in [docs/backup.md](docs/backup.md).
 
 ### Chat sidebar
 A header toggle slides in a chat drawer that streams from a **local** Ollama instance (proxied through `/api/ollama-api/*`, default upstream `http://localhost:11434`). Pick a pulled model, type, get a streamed reply — nothing leaves the machine. Empty model list = Ollama not running. See [docs/chat.md](docs/chat.md).
@@ -414,7 +394,7 @@ flowchart TD
     subgraph Engine ["⚡ staxtrace Core Engine"]
         Watcher["Filesystem Watcher<br/>• 200ms debounce<br/>• ~400ms fresh sync"]
         Ingest["Ingest & Normalizer<br/>• Standardizes events<br/>• Computes costs offline"]
-        Store[("SQLite Store<br/>~/.stackunderflow/store.db")]
+        Store[("SQLite Store<br/>~/.staxtrace/store.db")]
         ETL["Mart Builder (ETL)<br/>• Aggregates 8 reporting marts<br/>• Correlates Git yields"]
     end
     class Watcher,Ingest,ETL pipeline;
@@ -476,11 +456,8 @@ rust/crates/
 ui/                 # React + TypeScript + Tailwind + Recharts (builds into stax-server)
 ```
 
-The Python implementation this was ported from — `stackunderflow/` with its
-`adapters/`, `etl/`, `routes/`, `services/`, `cli.py` and `server.py` — lives on
-the [`python-legacy`](../../tree/python-legacy) branch. Comments throughout the
-Rust tree cite those files by path; they are provenance, and that is where to
-find them.
+Comments in the Rust code cite the Python implementation it was ported from by
+file path; that code is on the [`python-legacy`](../../tree/python-legacy) branch.
 
 For the deeper design rationale see `docs/specs/etl-architecture.md`. For the on-disk schema as a versioned spec other tools can target: [docs/specs/session-schema-v1.md](docs/specs/session-schema-v1.md) (+ [adapter-contract.md](docs/specs/adapter-contract.md) for the source-adapter Protocol). For the state-of-the-codebase walkthrough (recent history, gotchas, real-data state, what's left) see [docs/HANDOFF.md](docs/HANDOFF.md).
 
@@ -505,52 +482,11 @@ Inside the workspace, the crates are the seams — `stax-core` (store, schema),
 `stax-memory` (the envelope types), `stax-reports` (aggregation, no HTTP),
 `stax-adapters` (the 20 parsers). See [`rust/README.md`](rust/README.md).
 
-<details>
-<summary><b>The Python library API (python-legacy branch)</b></summary>
-
-The pre-split Python package exposed an importable API. It is unchanged on the
-[`python-legacy`](../../tree/python-legacy) branch and documented here for
-anyone still running it — it is **not** installable from `main`.
-
-```python
-import stackunderflow
-
-# Every project the local store knows about, provider-tagged.
-projects = stackunderflow.list_projects()
-# [{"slug": ..., "provider": "claude" | "codex" | "cursor" | ...,
-#   "display_name": ..., "path": ..., "first_seen": ..., "last_modified": ...}]
-
-# Filter to one provider:
-codex_only = stackunderflow.list_projects(provider="codex")
-
-# Sessions for a project:
-sessions = stackunderflow.list_sessions("project-slug")
-# [{"session_id": ..., "first_ts": ..., "last_ts": ..., "message_count": ...}]
-
-# Pipeline-formatted messages + statistics for one project:
-messages, stats = stackunderflow.process(projects[0]["slug"])
-print(f"Sessions: {stats['overview']['sessions']}")
-print(f"Cost: ${stats['overview']['total_cost']:.2f}")
-```
-
-`list_projects()` returns `[]` rather than raising when the store doesn't exist yet. `process()` raises `KeyError` when the slug isn't found.
-
-For lower-level access:
-
-```python
-from stackunderflow.store import db, queries, mart_queries
-from stackunderflow.etl import backfill, watermark
-from stackunderflow.etl.normalize import get as get_normalizer
-from stackunderflow.infra.discovery import locate_logs
-```
-
-</details>
-
 ---
 
 ## Claude Code skills
 
-staxtrace ships a set of [Claude Code skills](https://code.claude.com/docs/en/skills) that turn the local store into a reflex: Claude Code automatically surfaces prior session context when you start work in a project, mention a specific file, or reference a past decision. Install with `cp -r stackunderflow/skills/* ~/.claude/skills/` — see [docs/skills.md](docs/skills.md) for trigger semantics and example transcripts.
+staxtrace ships a set of [Claude Code skills](https://code.claude.com/docs/en/skills) that turn the local store into a reflex: Claude Code automatically surfaces prior session context when you start work in a project, mention a specific file, or reference a past decision. Install them with `stax init --install-skills` — see [docs/skills.md](docs/skills.md) for trigger semantics and example transcripts.
 
 ---
 
@@ -572,13 +508,9 @@ curl -X POST http://127.0.0.1:8081/api/etl/backfill
 
 # Disable the watcher (headless / debugging)
 stax start --no-watcher
-# or via env var:
-STACKUNDERFLOW_DISABLE_WATCHER=1 stax start
 
 # Skip the watcher single-instance lock (multi-server, or stale lock file)
 stax start --no-lock
-# or via env var:
-STACKUNDERFLOW_DISABLE_LOCK=1 stax start
 ```
 
 Watcher state (including the PID currently holding the watcher lock),
@@ -610,7 +542,7 @@ Selected keys (full list in [docs/cli-reference.md](docs/cli-reference.md)):
 | `plan_reset_day` | `1` | Day of month the budget resets |
 | `auto_reindex_on_ingest` | `true` | Refresh search/qa/tags after each ingest |
 
-Env vars override the persisted file. The Python descriptor in `stackunderflow/settings.py` resolves env → file → default lazily on every read.
+Env vars override the persisted file.
 
 ---
 
@@ -629,15 +561,15 @@ Everything runs locally. Nothing about your sessions, prompts, or code leaves th
 
 The other adapters add more source roots wherever their source directories exist. Full path list in [docs/multi-provider.md](docs/multi-provider.md).
 
-**What it writes** — `~/.stackunderflow/` only.
+**What it writes** — `~/.staxtrace/` only.
 - `store.db` — SQLite, WAL mode, the source of truth
 - `cache/` — currency rates (24h), Cursor vscdb fingerprint cache
 - `backups/` — only when you run `backup create`. Plain copy of `~/.claude/` snapshots — protect this directory.
 
 **What leaves your machine** — only when explicitly enabled:
-- Pricing snapshot from `github.com/BerriAI/litellm` (no user data sent; hardcoded fallback in `infra/costs.py`)
-- FX rates from `api.frankfurter.app` when `currency != USD` (no user data sent; ECB snapshot fallback embedded in `infra/currency.py`)
-- Chat and embedding requests to the Ollama endpoint you configure with `STACKUNDERFLOW_OLLAMA_URL` (these carry message text from your store). Unset, the only Ollama endpoint tried is local `localhost:11434` — or nothing at all.
+- Pricing snapshot from `github.com/BerriAI/litellm` (no user data sent)
+- FX rates from `api.frankfurter.app` when `currency != USD` (no user data sent)
+- Chat and embedding requests to the Ollama endpoint you configure with `STAXTRACE_OLLAMA_URL` (these carry message text from your store). Unset, the only Ollama endpoint tried is local `localhost:11434` — or nothing at all.
 
 No telemetry. No tracking. No crash reports. No analytics. The app is a single binary that talks to your filesystem and your browser.
 
@@ -655,15 +587,8 @@ cargo fmt --check
 
 # The React frontend (build output embeds into stax-server)
 cd ../ui && npm install && npm run build
-
-# Lint
-ruff check stackunderflow/
-
-# Frontend
-cd stackunderflow-ui
 npm run typecheck
-npm run build                          # outputs to ../stackunderflow/static/react/
-node --test tests/services/*.test.ts   # unit tests via Node 22+ built-in runner
+node --test tests/services/*.test.ts   # unit tests, Node 22+ built-in runner
 ```
 
 For an architecture walkthrough oriented at a new contributor or agent: [docs/HANDOFF.md](docs/HANDOFF.md).

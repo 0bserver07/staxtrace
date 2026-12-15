@@ -1029,8 +1029,7 @@ Force a re-fetch of pricing data from LiteLLM, bypassing the local cache.
 
 ### Global Stats shape (`GET /api/global-stats`)
 
-This endpoint is the primary data source for the Overview page. The authoritative implementation is in
-`stackunderflow/store/queries.py:get_global_stats()`. The `config` key is appended by the route handler.
+This endpoint is the primary data source for the Overview page. The `config` key is appended by the route handler.
 
 | Field | Type | Description |
 |-------|------|-------------|
