@@ -62,12 +62,12 @@ pub enum HooksVerb {
         #[arg(long = "capture-content")]
         capture_content: bool,
         /// Also install the context-injection hooks (SessionStart / UserPromptSubmit /
-        /// PreToolUse) that feed StackUnderflow's memory back into the live agent.
+        /// PreToolUse) that feed staxtrace's memory back into the live agent.
         /// Opt-in separately from capture; off by default.
         #[arg(long)]
         inject: bool,
     },
-    /// Rewrite stale StackUnderflow hook commands to the portable form (changes nothing else).
+    /// Rewrite stale staxtrace hook entries in place (changes nothing else).
     Repair {
         /// project = cwd's git root; user = ~/.claude; all = walk $HOME for every .claude/settings.json
         #[arg(long, default_value = "project", value_parser = ["project", "user", "all"])]

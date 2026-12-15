@@ -89,14 +89,14 @@ pub struct StartArgs {
     /// Disable the Wave 2C ETL filesystem watcher (headless / debugging).
     #[arg(long = "no-watcher")]
     pub no_watcher: bool,
-    /// Skip the singleton watcher lock at ~/.stackunderflow/server.lock.
+    /// Skip the singleton watcher lock (server.lock in the data folder).
     /// Headless / test scenarios only — letting two instances run watchers
     /// against the same store will race on ingest+marts.
     #[arg(long = "no-lock")]
     pub no_lock: bool,
-    /// Serve a dataset from somewhere other than ~/.stackunderflow — a store
-    /// copied off another machine, or a backup's stackunderflow-state/
-    /// directory. Same as setting STACKUNDERFLOW_HOME.
+    /// Serve a dataset from somewhere other than the default data folder
+    /// (~/.staxtrace) — a store copied off another machine, or the state
+    /// folder inside a backup. Same as setting STAXTRACE_HOME.
     #[arg(long = "data-dir", value_name = "DIRECTORY")]
     pub data_dir: Option<PathBuf>,
 }

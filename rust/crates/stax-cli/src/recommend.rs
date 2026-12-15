@@ -45,7 +45,7 @@ pub struct RecommendArgs {
 pub enum RecommendVerb {
     /// Recommend the cheapest model that fits this task.
     ///
-    /// Uses your local session history (``~/.stackunderflow/store.db``) —
+    /// Uses your local session history (``~/.staxtrace/store.db``) —
     /// nothing leaves the machine. ``confidence == 0.0`` means "not enough
     /// similar past sessions, no opinion".
     Mode(ModeArgs),
@@ -140,7 +140,7 @@ fn run_mode(args: &ModeArgs, env: &SkillsEnv) -> Result<Output> {
         anyhow::bail!(
             "no store at {} — the port does not create one (Python's `_open_store` would \
              `db.connect` + `schema.apply` here). Run `stax start` first, or point \
-             $STACKUNDERFLOW_HOME at an existing store.",
+             $STAXTRACE_HOME at an existing store.",
             env.store.display()
         );
     }

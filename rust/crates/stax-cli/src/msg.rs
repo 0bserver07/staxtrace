@@ -57,7 +57,7 @@ pub enum MsgVerb {
 #[derive(Debug, Args)]
 pub struct MsgSendArgs {
     /// Recipient: ssh://[user@]host[:port]/ABS_DATA_DIR (the machine's
-    /// STACKUNDERFLOW_HOME / --data-dir path)
+    /// STAXTRACE_HOME / --data-dir path)
     #[arg(long = "to", value_name = "DEST_URL")]
     pub dest_url: String,
     /// The message body.

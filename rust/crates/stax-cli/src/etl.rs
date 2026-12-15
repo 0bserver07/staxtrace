@@ -81,7 +81,7 @@ pub enum EtlVerb {
     ///
     /// Reads the live store and renders a one-screen snapshot — the same
     /// payload ``GET /api/etl/status`` returns. Works without a running
-    /// server (the CLI opens its own connection to ``~/.stackunderflow/store.db``).
+    /// server (the CLI opens its own connection to ``~/.staxtrace/store.db``).
     Status(StatusArgs),
 }
 

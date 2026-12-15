@@ -22,7 +22,7 @@ const STATIC_DIR_ENV: &str = "STAX_STATIC_DIR";
 #[derive(Parser, Debug)]
 #[command(
     name = "stax-server",
-    about = "Serve the StackUnderflow dashboard from the Rust port",
+    about = "Serve the staxtrace dashboard",
     long_about = None,
 )]
 struct Cli {
@@ -34,12 +34,12 @@ struct Cli {
     #[arg(long, default_value_t = DEFAULT_PORT)]
     port: u16,
 
-    /// Data directory (`$STACKUNDERFLOW_HOME`). Defaults to the same
+    /// Data directory (`$STAXTRACE_HOME`). Defaults to the same
     /// resolution `settings.app_dir()` performs.
     #[arg(long)]
     data_dir: Option<PathBuf>,
 
-    /// The `stackunderflow/` package directory — `deps.BASE_DIR`.
+    /// A package directory to read data files from.
     /// `data/models.toml` and `infra/model_candidates.json` are read from it
     /// when it exists, and fall back to the copies compiled into the binary
     /// when it does not.
@@ -155,7 +155,7 @@ async fn main() -> Result<()> {
 
     anyhow::ensure!(
         store_path.is_file(),
-        "no store at {} — point --data-dir at a StackUnderflow home",
+        "no store at {} — point --data-dir at a staxtrace data folder",
         store_path.display()
     );
 

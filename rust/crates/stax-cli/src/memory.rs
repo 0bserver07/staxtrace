@@ -117,7 +117,7 @@ pub struct MemoryOptions {
     )]
     pub limit: PyInt,
     /// Token budget for the output. Default:
-    /// STACKUNDERFLOW_DISCOVERY_BUDGET_TOKENS or 2000. Pass 0 to disable.
+    /// STAXTRACE_DISCOVERY_BUDGET_TOKENS or 2000. Pass 0 to disable.
     ///
     /// `allow_hyphen_values` as on `--limit` — `--context-budget -5` is a
     /// disabled budget on the Python side, not a parse error.
@@ -229,7 +229,7 @@ pub enum MemoryVerb {
     /// ``memory ask`` embeds NEW messages as they're ingested; this one-time
     /// backfill embeds everything already in the search index so semantic recall
     /// works over your whole history. Needs a reachable Ollama — cloud
-    /// (``STACKUNDERFLOW_OLLAMA_URL`` + ``STACKUNDERFLOW_OLLAMA_API_KEY``) or
+    /// (``STAXTRACE_OLLAMA_URL`` + ``STAXTRACE_OLLAMA_API_KEY``) or
     /// local; with neither it explains how to enable one and exits.
     // Appended at the tail of this enum rather than filed next to its siblings:
     // three agents edit `stax-cli` concurrently and the add-only rule applies

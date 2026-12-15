@@ -272,7 +272,7 @@ pub fn open_store(env: &SkillsEnv) -> Result<Connection> {
         anyhow::bail!(
             "no store at {} — the port does not create one (Python's `_open_store` would \
              `db.connect` + `schema.apply` here). Run `stax start` first, or point \
-             $STACKUNDERFLOW_HOME at an existing store.",
+             $STAXTRACE_HOME at an existing store.",
             env.store.display()
         );
     }

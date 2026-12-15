@@ -147,7 +147,7 @@ pub struct Export {
     pub text: String,
     /// `"text/csv"` or `"application/json"`, before starlette's charset rule.
     pub content_type: &'static str,
-    /// `stackunderflow-export-<period|rollup>-<YYYY-MM-DD>.<fmt>`.
+    /// `staxtrace-export-<period|rollup>-<YYYY-MM-DD>.<fmt>`.
     pub filename: String,
 }
 
@@ -222,7 +222,7 @@ pub fn run_export(
     // string) would also be "rollup"… except the route rejects it at the
     // allow-list first, so only `None` reaches here.
     let label = period.filter(|p| !p.is_empty()).unwrap_or("rollup");
-    let filename = format!("stackunderflow-export-{label}-{today}.{fmt}");
+    let filename = format!("staxtrace-export-{label}-{today}.{fmt}");
     let content_type = if fmt == "csv" {
         "text/csv"
     } else {
@@ -1963,16 +1963,13 @@ mod tests {
             &pinned,
         )
         .expect("all-time export");
-        assert_eq!(export.filename, "stackunderflow-export-all-2026-07-31.csv");
+        assert_eq!(export.filename, "staxtrace-export-all-2026-07-31.csv");
         assert_eq!(export.content_type, "text/csv");
 
         let export = run_export(&conn, &engine(), "json", None, None, None, None, &pinned)
             .expect("rollup export");
         // `label = period or "rollup"`.
-        assert_eq!(
-            export.filename,
-            "stackunderflow-export-rollup-2026-07-31.json"
-        );
+        assert_eq!(export.filename, "staxtrace-export-rollup-2026-07-31.json");
         assert_eq!(export.content_type, "application/json");
     }
 

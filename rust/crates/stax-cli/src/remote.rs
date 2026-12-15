@@ -69,7 +69,7 @@ pub struct RemoteAddArgs {
     /// Short name (the "area code"), e.g. user-hq.
     pub name: String,
     /// ssh://[user@]host[:port]/ABS_DATA_DIR — the machine's
-    /// STACKUNDERFLOW_HOME / --data-dir path.
+    /// STAXTRACE_HOME / --data-dir path.
     pub url: String,
     /// Absolute path of the remote's `stax` binary, for machines whose
     /// non-interactive shell PATH does not carry it (measured: a zsh remote
