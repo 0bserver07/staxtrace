@@ -371,7 +371,7 @@ pub fn search_past_decisions_unbudgeted(
     let mut params: Vec<rusqlite::types::Value> =
         vec![rusqlite::types::Value::Text(format!("%{needle}%"))];
     if let Some(slug) = project {
-        sql.push_str(" AND p.slug = ?");
+        sql.push_str(&format!(" AND {}", crate::queries::IN_PROJECT));
         params.push(rusqlite::types::Value::Text(slug.to_owned()));
     }
     if let Some(iso) = &since_iso {

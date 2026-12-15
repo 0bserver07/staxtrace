@@ -35,14 +35,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod access_token;
 pub mod assets;
 pub mod cors;
 pub mod currency;
+pub mod host_guard;
 pub mod json;
 pub mod method_semantics;
 pub mod path_semantics;
 pub mod qs;
 pub mod routes;
+pub mod security_headers;
 pub mod services;
 pub mod spa;
 pub mod state;
@@ -134,7 +137,16 @@ pub fn app(state: AppState) -> Router {
         axum::middleware::from_fn(move |req, next| cors::python_cors(cors.clone(), req, next))
             .layer(paths);
 
-    Router::new().fallback_service(cors)
+    // Outermost: the anti-DNS-rebinding Host-header guard. It runs before CORS,
+    // path and method handling so a rebound request is refused before it can
+    // reach any handler or read the store. Not applied to `webhook_receiver_app`
+    // (webhooks arrive with an external Host). See [`crate::host_guard`].
+    let guarded = axum::middleware::from_fn(host_guard::guard).layer(cors);
+    // Around even that: hardening headers on every response, the guard's 403s
+    // included. See [`crate::security_headers`].
+    let hardened = axum::middleware::from_fn(security_headers::add).layer(guarded);
+
+    Router::new().fallback_service(hardened)
 }
 
 /// The app fallback: FastAPI's `404` body, plus the marker layer 2 reads.

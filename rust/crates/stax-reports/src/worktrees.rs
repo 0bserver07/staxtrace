@@ -191,6 +191,20 @@ impl Host for SystemHost {
     }
 }
 
+/// Config overrides for every `git` this crate spawns. The verbs are read-only,
+/// but a repository's own `.git/config` can still make them run programs: the
+/// fsmonitor hook on `status`/`log`, hooks, and GPG through
+/// `log.showSignature`. Disabled up front, before any repo config is consulted
+/// (L6/L7 of the 2026-11-13 review).
+pub(crate) const SAFE_GIT_CONFIG: [&str; 6] = [
+    "-c",
+    "core.fsmonitor=",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "log.showSignature=false",
+];
+
 /// Spawn `git --no-optional-locks -C <cwd> <args…>` with a wall-clock ceiling.
 ///
 /// The pipes are drained on their own threads before the exit status is waited
@@ -203,6 +217,7 @@ fn spawn_git(cwd: &str, args: &[&str], timeout: Duration) -> Option<String> {
         // is the order Python builds the argv in. git accepts either; the argv
         // is part of what this port promises to reproduce.
         .arg("--no-optional-locks")
+        .args(SAFE_GIT_CONFIG)
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -747,6 +762,18 @@ fn shlex_quote(text: &str) -> String {
 /// Bounded twice: the 500 most recent sessions, then the first 50 distinct
 /// cwds. Repo-level dedup happens later via `--git-common-dir`, so several cwds
 /// inside one repo still cost one listing.
+/// `true` when `path` is one of the git roots the store itself would scan.
+///
+/// The dashboard route uses this to refuse a `?log_path=` it does not know: the
+/// scan runs `git` in that directory, and the route is reachable cross-site by a
+/// bare `<img src>` (L6 of the 2026-11-13 review).
+#[must_use]
+pub fn is_store_root(conn: &Connection, path: &str) -> bool {
+    candidate_roots_from_store(conn)
+        .iter()
+        .any(|root| root == path)
+}
+
 fn candidate_roots_from_store(conn: &Connection) -> Vec<String> {
     let Ok(session_fks) = recent_session_fks(conn) else {
         return Vec::new();
@@ -1809,6 +1836,70 @@ mod tests {
         assert_eq!(
             candidate_roots_from_store(&conn),
             vec!["/repo/.worktrees/w".to_owned(), "/repo".to_owned()]
+        );
+    }
+
+    #[test]
+    fn only_a_root_the_store_would_scan_is_known() {
+        let conn = seeded();
+        assert!(is_store_root(&conn, "/repo"));
+        assert!(is_store_root(&conn, "/repo/.worktrees/w"));
+        assert!(!is_store_root(&conn, "/"));
+        assert!(!is_store_root(&conn, "/repo/"));
+        assert!(!is_store_root(&conn, "/Users/someone/elsewhere"));
+        assert!(!is_store_root(&conn, ""));
+    }
+
+    /// L6/L7 of the 2026-11-13 review, against the real `git`: a repo whose own
+    /// config names an fsmonitor hook runs that hook on `git status`. Our spawn
+    /// must not. The control run (plain `git status`) proves the hook is live,
+    /// so a pass is not just a git that ignores fsmonitor.
+    #[cfg(unix)]
+    #[test]
+    fn a_repo_configured_fsmonitor_hook_never_runs_under_our_spawn() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "stax-fsmon-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        };
+        if !git(&["init", "-q"]) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return; // no git on this machine: nothing to prove
+        }
+        let marker = dir.join("HOOK-RAN");
+        let hook = dir.join("hook.sh");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).expect("hook");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(git(&["config", "core.fsmonitor", &hook.to_string_lossy()]));
+        std::fs::write(dir.join("f.txt"), "x").expect("file");
+
+        let cwd = dir.to_string_lossy().into_owned();
+        assert!(spawn_git(&cwd, &["status", "--porcelain"], GIT_TIMEOUT).is_some());
+        assert!(!marker.exists(), "our git ran the repo's fsmonitor hook");
+
+        // Control: plain git does run it, so the assertion above has teeth.
+        git(&["status", "--porcelain"]);
+        let control = marker.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            control,
+            "control: plain `git status` should have run the hook"
         );
     }
 

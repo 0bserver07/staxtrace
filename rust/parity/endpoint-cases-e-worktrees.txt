@@ -55,11 +55,11 @@
 # `path = log_path or deps.current_log_path`, and the whole-store branch needs
 # BOTH to be falsy. The shared file selects a project early
 # (`P-by-dir-known`), which sets `deps.current_log_path` to
-# `/home/tmos/.claude/projects/-media-…-StackUnderflow` — a directory that is
+# `/home/user/.claude/projects/-media-…-StackUnderflow` — a directory that is
 # not a git repo. So `W-worktrees` and `W-blank` below are the SCOPED-to-a-
 # non-repo case, and their body is the empty scan:
 #
-#   {"scope":"/home/tmos/.claude/projects/-media-…","worktrees":[],
+#   {"scope":"/home/user/.claude/projects/-media-…","worktrees":[],
 #    "summary":{"total":0,…,"attributed_cost_usd":0.0},"scanned_at":…}
 #
 # (measured, and the same prefix the pre-existing `!W-worktrees` row recorded).
@@ -84,7 +84,7 @@
 # Select a project so `deps.current_log_path` is set. The integrator strips this
 # row when merging — it already runs earlier in the shared file. `W-worktrees`
 # and `W-blank` DEPEND on it having run.
-P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 
 # ── the default resolution ───────────────────────────────────────────────────
 # No query parameter: falls to `deps.current_log_path`, which is the .claude
@@ -100,7 +100,7 @@ P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bum
 # agent-…`, and a detached one under /tmp). ~1.4 s end to end — comfortably
 # inside the differ's 300 s per-case timeout. This is where a `dirty_count`
 # difference will show up if an agent is writing while the matrix runs.
-!W-scoped           | GET | /api/worktrees?log_path=/media/tmos-bumblebe/dev_dev/year26/jul26/StackUnderflow | -
+!W-scoped           | GET | /api/worktrees?log_path=/media/user-datadisk/dev_dev/year26/jul26/StackUnderflow | -
 
 # A path that is not a directory short-circuits at the stat, so NO git process
 # is spawned at all — and `scope` still echoes the requested path verbatim

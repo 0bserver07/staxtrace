@@ -898,8 +898,8 @@ mod tests {
     fn the_query_path_folds_into_slug_space() {
         assert_eq!(query_slug("/Users/t/my_ws"), "-Users-t-my-ws");
         assert_eq!(
-            query_slug("/media/tmos/dev_dev/year26"),
-            "-media-tmos-dev-dev-year26"
+            query_slug("/media/user/dev_dev/year26"),
+            "-media-user-dev-dev-year26"
         );
         // Trailing separators go before folding, so no trailing `-` survives.
         assert_eq!(query_slug("/Users/t/my_ws/"), "-Users-t-my-ws");

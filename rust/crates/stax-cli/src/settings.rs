@@ -109,7 +109,10 @@ pub struct Spec {
 /// verbatim and `cfg set`'s "Valid:" list sorts it.
 pub const SPECS: &[Spec] = &[
     spec("port", Some("PORT"), Default::Int(8081)),
-    spec("host", Some("HOST"), Default::Str("127.0.0.1")),
+    // `STAX_HOST`, not the reference's bare `HOST`: dev setups export
+    // `HOST=0.0.0.0` for other servers, and inheriting it exposed every
+    // transcript to the network (M3 of the 2026-11-13 review).
+    spec("host", Some("STAX_HOST"), Default::Str("127.0.0.1")),
     spec("auto_browser", Some("AUTO_BROWSER"), Default::Bool(true)),
     spec(
         "max_date_range_days",
@@ -599,7 +602,7 @@ mod tests {
     fn an_empty_env_value_still_counts_as_set() {
         // `os.getenv(env) is not None` — `""` is not None, so the env leg wins
         // and `_cast("")` runs. For `host` that yields the empty string.
-        let env = MapEnv(vec![("HOST".into(), String::new())]);
+        let env = MapEnv(vec![("STAX_HOST".into(), String::new())]);
         assert_eq!(get("host", &empty(), &env), Some(Value::Str(String::new())));
         assert_eq!(
             source_of(spec_of("host").unwrap(), &empty(), &env),

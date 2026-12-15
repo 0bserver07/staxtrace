@@ -298,7 +298,7 @@ fn connect(path: &str) -> Result<Connection, String> {
 fn dump_table(conn: &Connection, table: &str, order: &str) -> Result<Value, String> {
     let sql = format!("SELECT * FROM {table} ORDER BY {order}");
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let names: Vec<String> = stmt.column_names().into_iter().map(str::to_owned).collect();
+    let names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
     let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {

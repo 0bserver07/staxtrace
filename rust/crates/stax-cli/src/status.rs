@@ -282,8 +282,14 @@ pub fn resolve_package_dir(
     if let Some(value) = raw.filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(value));
     }
+    // L18 of the 2026-11-13 review: the walk used to start at the cwd too, so
+    // any repo you stood in could ship `rust/assets/data/models.toml` (or a
+    // `capabilities.json` beside it) and falsify pricing or the support
+    // matrix. Only the executable's own tree is trusted now; with no disk copy
+    // there, the caller prices from the manifest compiled into the binary.
+    let _ = cwd;
     let from_exe = exe.and_then(Path::parent);
-    for start in [Some(cwd), from_exe].into_iter().flatten() {
+    for start in [from_exe].into_iter().flatten() {
         for ancestor in start.ancestors() {
             for name in ["rust/assets", "stackunderflow"] {
                 let candidate = ancestor.join(name);
@@ -426,6 +432,30 @@ mod tests {
             "an empty value counts as unset, and no checkout above /tmp means \
              no disk copy — the caller prices from the embedded manifest"
         );
+    }
+
+    /// L18 of the 2026-11-13 review: a repo the user stands in cannot supply
+    /// the pricing manifest; the executable's own checkout still can.
+    #[test]
+    fn a_manifest_in_the_cwd_is_not_trusted_but_one_beside_the_binary_is() {
+        let base = std::env::temp_dir().join(format!(
+            "stax-l18-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let planted = base.join("repo/rust/assets/data");
+        std::fs::create_dir_all(&planted).unwrap();
+        std::fs::write(planted.join("models.toml"), "# falsified").unwrap();
+        let repo = base.join("repo");
+        assert_eq!(resolve_package_dir(None, &repo, None), None);
+        let exe = base.join("repo/rust/target/release/stax");
+        assert_eq!(
+            resolve_package_dir(None, Path::new("/"), Some(&exe)),
+            Some(base.join("repo/rust/assets"))
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

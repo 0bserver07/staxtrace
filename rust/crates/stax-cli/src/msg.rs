@@ -57,7 +57,7 @@ pub enum MsgVerb {
 #[derive(Debug, Args)]
 pub struct MsgSendArgs {
     /// Recipient: ssh://[user@]host[:port]/ABS_DATA_DIR (the machine's
-    /// STACKUNDERFLOW_HOME / --data-dir path)
+    /// STAXTRACE_HOME / --data-dir path)
     #[arg(long = "to", value_name = "DEST_URL")]
     pub dest_url: String,
     /// The message body.
@@ -198,9 +198,12 @@ pub fn run_inbox(args: &MsgInboxArgs) -> Output {
     let mut out = String::new();
     for message in &messages {
         let seen = if message.is_seen() { "  (seen)" } else { "" };
+        // L16: every field is whatever the peer wrote.
         out.push_str(&format!(
             "  [{}] from {}{seen}\n      {}\n",
-            message.ts, message.sender, message.text
+            crate::click::terminal_safe(&message.ts).replace('\n', " "),
+            crate::click::terminal_safe(&message.sender).replace('\n', " "),
+            crate::click::terminal_safe(&message.text)
         ));
     }
     if args.ack {

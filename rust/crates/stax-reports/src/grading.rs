@@ -348,12 +348,13 @@ const SYSTEM_PROMPT: &str = concat!(
 /// `routes/static_analysis.rs`, whose Python *does* migrate and therefore needed
 /// a table-existence stand-in (DIV-134); the guard would be a divergence here.
 fn build_transcript(conn: &Connection, session_id: &str) -> Result<String, GradeError> {
+    // Filtered on the view's own column, not on a joined `sessions`: that read
+    // every message in the store first. `seq` is selected so the monthly tables
+    // are merged in order.
     let mut stmt = conn.prepare(
-        "SELECT m.role, m.content_text \
-         FROM messages m \
-         JOIN sessions s ON s.id = m.session_fk \
-         WHERE s.session_id = ? \
-         ORDER BY m.seq",
+        "SELECT role, content_text, seq FROM messages \
+         WHERE session_fk IN (SELECT id FROM sessions WHERE session_id = ?) \
+         ORDER BY seq",
     )?;
     let mut rows = stmt.query([session_id])?;
 

@@ -128,9 +128,9 @@ Returns the currently selected project. When no project has been set, `status` i
 ```json
 {
   "status": "active",
-  "project_path": "Users/yadkonrad/dev/myproject",
-  "log_path": "/Users/yadkonrad/.claude/projects/-Users-yadkonrad-dev-myproject",
-  "log_dir_name": "-Users-yadkonrad-dev-myproject"
+  "project_path": "Users/developer/dev/myproject",
+  "log_path": "/Users/developer/.claude/projects/-Users-developer-dev-myproject",
+  "log_dir_name": "-Users-developer-dev-myproject"
 }
 ```
 
@@ -145,7 +145,7 @@ Set the active project by filesystem path. The server locates the Claude log dir
 **Request body**
 
 ```json
-{"project_path": "/Users/yadkonrad/dev/myproject"}
+{"project_path": "/Users/developer/dev/myproject"}
 ```
 
 **Response**
@@ -153,8 +153,8 @@ Set the active project by filesystem path. The server locates the Claude log dir
 ```json
 {
   "status": "success",
-  "project_path": "/Users/yadkonrad/dev/myproject",
-  "log_path": "/Users/yadkonrad/.claude/projects/-Users-yadkonrad-dev-myproject",
+  "project_path": "/Users/developer/dev/myproject",
+  "log_path": "/Users/developer/.claude/projects/-Users-developer-dev-myproject",
   "message": "Project set successfully. You can now view the dashboard."
 }
 ```
@@ -172,7 +172,7 @@ This is the endpoint the React UI calls when the user picks a project from the s
 **Request body**
 
 ```json
-{"dir_name": "-Users-yadkonrad-dev-dev-year26-jan26-staxtrace"}
+{"dir_name": "-Users-developer-dev-dev-year26-jan26-staxtrace"}
 ```
 
 **Response**
@@ -180,10 +180,10 @@ This is the endpoint the React UI calls when the user picks a project from the s
 ```json
 {
   "status": "success",
-  "project_path": "Users/yadkonrad/dev/dev/year26/jan26/staxtrace",
-  "log_path": "/Users/yadkonrad/.claude/projects/-Users-yadkonrad-dev-dev-year26-jan26-staxtrace",
-  "log_dir_name": "-Users-yadkonrad-dev-dev-year26-jan26-staxtrace",
-  "message": "Now analyzing logs from: -Users-yadkonrad-dev-dev-year26-jan26-staxtrace"
+  "project_path": "Users/developer/dev/dev/year26/jan26/staxtrace",
+  "log_path": "/Users/developer/.claude/projects/-Users-developer-dev-dev-year26-jan26-staxtrace",
+  "log_dir_name": "-Users-developer-dev-dev-year26-jan26-staxtrace",
+  "message": "Now analyzing logs from: -Users-developer-dev-dev-year26-jan26-staxtrace"
 }
 ```
 
@@ -212,15 +212,15 @@ List all known projects from the session store with metadata. Supports sorting a
 {
   "projects": [
     {
-      "dir_name": "-Users-yadkonrad-dev-myproject",
-      "log_path": "/Users/yadkonrad/.claude/projects/-Users-yadkonrad-dev-myproject",
+      "dir_name": "-Users-developer-dev-myproject",
+      "log_path": "/Users/developer/.claude/projects/-Users-developer-dev-myproject",
       "file_count": 0,
       "total_size_mb": 0.0,
       "last_modified": 1776649168.04,
       "first_seen": 1772585609.12,
-      "display_name": "-Users-yadkonrad-dev-myproject",
+      "display_name": "-Users-developer-dev-myproject",
       "in_cache": false,
-      "url_slug": "-Users-yadkonrad-dev-myproject",
+      "url_slug": "-Users-developer-dev-myproject",
       "provider": "claude",
       "providers": ["claude"],
       "stats": null
@@ -255,7 +255,7 @@ twice. `file_count` is always `0` here (the store does not track a per-project f
 {
   "projects": [
     {
-      "dir_name": "-Users-yadkonrad-dev-myproject",
+      "dir_name": "-Users-developer-dev-myproject",
       "log_path": "",
       "last_modified": 1776649168.04,
       "file_count": 0
@@ -351,7 +351,7 @@ Key nested sections include `overview`, `tools`, `sessions`, `daily_usage`, `mod
 {
   "overview": {
     "project_name": "staxtrace",
-    "log_dir_name": "-Users-yadkonrad-dev-dev-year26-jan26-staxtrace",
+    "log_dir_name": "-Users-developer-dev-dev-year26-jan26-staxtrace",
     "total_messages": 11341,
     "date_range": {"start": "2026-01-30T20:58:11.193Z", "end": "2026-04-20T01:39:11.887Z"},
     "sessions": 20,
@@ -449,7 +449,7 @@ which ballooned to ~37 MB on a 26K-message project — pagination caps the worst
       "content": "What does this function do?",
       "tools": [],
       "tokens": {"input": 0, "output": 0, "cache_creation": 0, "cache_read": 0},
-      "cwd": "/Users/yadkonrad/dev/myproject",
+      "cwd": "/Users/developer/dev/myproject",
       "uuid": "…",
       "parent_uuid": "…",
       "is_sidechain": false,
@@ -781,7 +781,7 @@ Return the raw parsed messages for a single session, identified by filename.
     "first_timestamp": "2026-01-30T20:58:11.193Z",
     "last_timestamp": "2026-04-20T01:39:20.887Z",
     "duration_minutes": 117.6,
-    "cwd": "/Users/yadkonrad/dev/myproject"
+    "cwd": "/Users/developer/dev/myproject"
   }
 }
 ```
@@ -851,7 +851,7 @@ Returns `503` if the search service failed to initialise on startup.
     {
       "id": 238980,
       "session_id": "7f72e05c-93a2-4221-9a3b-ce5648e0b433",
-      "project": "-Users-yadkonrad-dev-myproject",
+      "project": "-Users-developer-dev-myproject",
       "role": "assistant",
       "content": "Here is the refactored version...",
       "timestamp": "2026-03-23T20:58:44.155Z",
@@ -906,7 +906,7 @@ Return metadata about the search index — total message count, known models, an
   "models": ["claude-opus-4-6", "claude-sonnet-4-6", "claude-opus-4-7"],
   "indexed_projects": [
     {
-      "project": "-Users-yadkonrad-dev-myproject",
+      "project": "-Users-developer-dev-myproject",
       "indexed_at": "2026-04-02T02:48:28.332578+00:00",
       "message_count": 13525
     }
@@ -945,7 +945,7 @@ tuple extracted from sessions. Returns `503` if the Q&A service failed to initia
     {
       "id": "edaf6f427ec0a5de",
       "session_id": "14b76974-d5c3-4430-b7e6-db7513bb1499",
-      "project": "-Users-yadkonrad-dev-myproject",
+      "project": "-Users-developer-dev-myproject",
       "question_text": "help me find this chrome tab plugin...",
       "answer_text": "Let me search for the ObserverTab extension...",
       "code_snippets": [],
@@ -1010,7 +1010,7 @@ Return aggregate statistics about the Q&A index, including a per-project breakdo
 {
   "total_pairs": 4986,
   "by_project": [
-    {"project": "-Users-yadkonrad-dev-myproject", "count": 1310}
+    {"project": "-Users-developer-dev-myproject", "count": 1310}
   ]
 }
 ```
@@ -1057,7 +1057,7 @@ List every session that carries a given tag.
 {
   "tag": "python",
   "sessions": [
-    {"session_id": "020a13e5-...", "project": "-Users-yadkonrad-dev-myproject"}
+    {"session_id": "020a13e5-...", "project": "-Users-developer-dev-myproject"}
   ],
   "count": 78
 }
@@ -1707,7 +1707,7 @@ Productive vs reverted vs abandoned breakdown for the sessions in a window. Same
   },
   "entries": [
     {
-      "session_id": "ada0010e-f34f-4db5-9025-caa4a0db2b6a",
+      "session_id": "00000000-0000-4000-8000-000000000010",
       "project_slug": "-Users-you-dev-myproj",
       "cwd": "/Users/you/dev/myproj",
       "started_at": "2026-04-25T14:02:11+00:00",
@@ -1972,7 +1972,7 @@ Same surface as `stax optimize`.
   "scope": "this month (May 2026)",
   "waste": [
     {
-      "project": "-Users-yadkonrad-dev-myproject",
+      "project": "-Users-developer-dev-myproject",
       "looped_pairs": 7,
       "sample_questions": ["why did the test fail again", "..."]
     }

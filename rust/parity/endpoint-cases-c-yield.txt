@@ -35,7 +35,7 @@
 # row when merging — it already runs earlier in the shared file. `/api/yield`
 # itself is global and does not read the current project, but the shared file's
 # ordering contract is the contract.
-P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 
 # ── the happy path and every period branch ───────────────────────────────────
 # `Y-today` is the empty case on the harness store (0 sessions started today),
@@ -56,14 +56,14 @@ Y-all               | GET | /api/yield?period=all              | -
 # field and agree in every other. Both rows are here for that reason.
 
 # ── the project filter (a repeatable query parameter) ────────────────────────
-Y-project           | GET | /api/yield?period=all&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
-Y-project-multi     | GET | /api/yield?period=all&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&project=-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow | -
+Y-project           | GET | /api/yield?period=all&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
+Y-project-multi     | GET | /api/yield?period=all&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&project=-Users-developer-dev-dev-year26-jan26-StackUnderflow | -
 # A slug nothing matches: the empty-entries shape again, this time reached
 # through the SQL `IN (…)` rather than through an empty window.
 Y-project-miss      | GET | /api/yield?period=month&project=-no-such-project-anywhere | -
 # The filter narrows a period that WOULD have had rows — `jan26` has no July
 # sessions, so this must come back empty while `Y-month` does not.
-Y-project-narrows   | GET | /api/yield?period=month&project=-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow | -
+Y-project-narrows   | GET | /api/yield?period=month&project=-Users-developer-dev-dev-year26-jan26-StackUnderflow | -
 
 # ── validation: every 400 shape ──────────────────────────────────────────────
 # The detail joins `_VALID_PERIODS` in TUPLE order, so `week` and `all` sit in

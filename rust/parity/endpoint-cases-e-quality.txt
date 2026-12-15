@@ -51,7 +51,7 @@
 # the differ's 300 s timeout, so it terminates (DIV-136) — but it is ~10 s of
 # wall clock and one line to drop if the matrix budget says no.
 
-P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 
 # ── the 404: the leg that fires BEFORE the grader, on both endpoints ─────────
 # `SELECT id FROM sessions` misses -> `HTTPException(404, f"Session {sid} not

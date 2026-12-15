@@ -59,8 +59,8 @@ pub const TOOL_NAME_MAP: [(&str, &str); 9] = [
 ];
 
 /// Rollouts bigger than this are warned about but still parsed
-/// (`_LARGE_FILE_BYTES`). The hard 128 MB skip lives in
-/// [`crate::jsonl::MAX_SESSION_FILE_BYTES`].
+/// (`_LARGE_FILE_BYTES`). The hard limit, on the unread part, is
+/// [`crate::jsonl::MAX_UNREAD_JSONL_BYTES`].
 pub const LARGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Codex writes its own framing as `role: "user"` messages — the AGENTS.md

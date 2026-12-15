@@ -22,7 +22,7 @@ const STATIC_DIR_ENV: &str = "STAX_STATIC_DIR";
 #[derive(Parser, Debug)]
 #[command(
     name = "stax-server",
-    about = "Serve the StackUnderflow dashboard from the Rust port",
+    about = "Serve the staxtrace dashboard",
     long_about = None,
 )]
 struct Cli {
@@ -34,12 +34,12 @@ struct Cli {
     #[arg(long, default_value_t = DEFAULT_PORT)]
     port: u16,
 
-    /// Data directory (`$STACKUNDERFLOW_HOME`). Defaults to the same
+    /// Data directory (`$STAXTRACE_HOME`). Defaults to the same
     /// resolution `settings.app_dir()` performs.
     #[arg(long)]
     data_dir: Option<PathBuf>,
 
-    /// The `stackunderflow/` package directory — `deps.BASE_DIR`.
+    /// A package directory to read data files from.
     /// `data/models.toml` and `infra/model_candidates.json` are read from it
     /// when it exists, and fall back to the copies compiled into the binary
     /// when it does not.
@@ -110,6 +110,8 @@ async fn main() -> Result<()> {
     );
 
     let app_dir = cli.data_dir.unwrap_or_else(stax_core::settings::app_dir);
+    // M8 of the 2026-11-13 review: keep the data dir private to its owner.
+    stax_core::settings::tighten_app_dir(&app_dir);
     let store_path = app_dir.join("store.db");
     let package_dir = cli.package_dir.unwrap_or_else(default_package_dir);
     let static_dir = cli.static_dir.or_else(|| {
@@ -117,7 +119,14 @@ async fn main() -> Result<()> {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
     });
-    let config = Config::load(&app_dir);
+    let mut config = Config::load(&app_dir);
+    // L11 of the 2026-11-13 review: the CORS allow-list is built from
+    // `config.port`, which defaults to 8081 while a standalone server binds
+    // 8096, so the origin of whatever ran on 8081 was trusted here. Use the
+    // port actually requested (0 asks the OS for one; leave the config alone).
+    if cli.port != 0 {
+        config.port = cli.port;
+    }
 
     if let Some(request) = &cli.analyze {
         let (payload, code) =
@@ -146,7 +155,7 @@ async fn main() -> Result<()> {
 
     anyhow::ensure!(
         store_path.is_file(),
-        "no store at {} — point --data-dir at a StackUnderflow home",
+        "no store at {} — point --data-dir at a staxtrace data folder",
         store_path.display()
     );
 
@@ -158,6 +167,38 @@ async fn main() -> Result<()> {
         stax_server::webhook_receiver_app(state)
     } else {
         stax_server::app(state)
+    };
+
+    // M3 of the 2026-11-13 review: the dashboard has no login, so a bind
+    // beyond loopback needs the explicit opt-in the Host guard needs anyway.
+    // The webhook receiver serves no store data and legitimately faces out.
+    let allowed_hosts = std::env::var("STAX_ALLOWED_HOSTS").unwrap_or_default();
+    if !cli.webhooks_only
+        && !cli.host.is_loopback()
+        && !allowed_hosts
+            .split(',')
+            .any(|entry| !entry.trim().is_empty())
+    {
+        anyhow::bail!(
+            "refusing to bind {}: the dashboard has no login, so anyone who can reach \
+             that address could read every transcript. Bind 127.0.0.1, or expose it on \
+             purpose by setting STAX_ALLOWED_HOSTS to the host names clients will use.",
+            cli.host
+        );
+    }
+
+    // H1 of the same review: anyone who can reach an exposed address can send
+    // `Host: localhost`, so a network bind also asks for the access token.
+    let app = if cli.webhooks_only || cli.host.is_loopback() {
+        app
+    } else {
+        let token = stax_server::access_token::load_or_create(&app_dir)
+            .context("preparing the access token")?;
+        println!(
+            "access token: {} (open the dashboard once with ?token=<token>)",
+            stax_server::access_token::token_path(&app_dir).display()
+        );
+        stax_server::access_token::require(app, &token)
     };
 
     let addr = SocketAddr::new(cli.host, cli.port);

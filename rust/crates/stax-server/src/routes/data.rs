@@ -556,7 +556,7 @@ fn get_project_mart_row(
                 total_command_tools, total_command_steps \
          FROM project_mart WHERE project_id = ?",
     )?;
-    let names: Vec<String> = stmt.column_names().into_iter().map(str::to_owned).collect();
+    let names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
     let mut rows = stmt.query([project_id])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
@@ -2109,6 +2109,12 @@ fn run_refresh(state: &AppState, per_project: bool) -> Result<Value, HttpError> 
         &ctx,
         &stax_etl::ingest::SystemClock,
         &stax_etl::ingest::ReindexConfig::default(),
+    )
+    .map_err(|err| any_500(&err))?;
+    // What the memory verbs search; a lag here is a silently incomplete answer.
+    stax_etl::ingest::search_index::refresh(
+        &conn,
+        &state.store_path().with_file_name("search_index.db"),
     )
     .map_err(|err| any_500(&err))?;
     drop(conn);

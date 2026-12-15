@@ -62,7 +62,7 @@ pub struct PricingArgs {
 pub enum PricingVerb {
     /// Report pricing health: unpriced models, stale rates, unknown cost rows.
     ///
-    /// Reads the live store (``~/.stackunderflow/store.db``) and renders the
+    /// Reads the live store (``~/.staxtrace/store.db``) and renders the
     /// same payload ``GET /api/pricing/doctor`` returns. Works without a
     /// running server. Strictly read-only — no DB writes, no network.
     Doctor(DoctorArgs),

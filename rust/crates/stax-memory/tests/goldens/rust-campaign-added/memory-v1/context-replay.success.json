@@ -2,7 +2,7 @@
   "schema": "staxtrace.memory/1",
   "command": "context-replay",
   "query": {
-    "session_id": "43da8464-3633-45cc-a2a4-a056daaffb84",
+    "session_id": "00000000-0000-4000-8000-000000000005",
     "around": "the retry decision",
     "limit": 2
   },

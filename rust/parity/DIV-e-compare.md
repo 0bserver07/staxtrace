@@ -246,7 +246,7 @@ sessions exist, the handler looks them up again in the `session_costs` rows and
 `messages` rows** clears the first check and produces no collector entry.
 
 The harness store has **2 103** such sessions. `2c0af9c7-b01c-45ea-9404-8de61fcb363c`
-in project `-home-tmos` is one, and the reference answers
+in project `-home-user` is one, and the reference answers
 `404 'Session(s) not found: 2c0af9c7-…'` for it — so `J-compare-no-costs` is a
 green row on the only path to that branch, and the branch is not an unported leg
 wearing a green tick (law 5).

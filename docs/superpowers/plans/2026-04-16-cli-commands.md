@@ -1520,7 +1520,7 @@ git commit -m "style: ruff cleanup in new reports/ and cli data commands"
 
 ## Notes for the executing agent
 
-1. **Do not read `/Users/yadkonrad/dev_dev/year26/apr26/codeburn/`.** MIT-licensed but we build independently. Work from this plan only.
+1. **Do not read `/Users/developer/dev_dev/year26/apr26/codeburn/`.** MIT-licensed but we build independently. Work from this plan only.
 2. **Do not add `--refresh` live mode, menubar, or currency conversion.** Those are out of scope.
 3. **Do not touch the existing `start`/`init`/`cfg`/`backup` commands.** Additions only.
 4. **Do not add the plan file or any `docs/superpowers/` content to your commits.**

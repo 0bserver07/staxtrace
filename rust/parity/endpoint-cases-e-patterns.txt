@@ -44,7 +44,7 @@
 # dispositioned divergence under a new id.
 
 # ── the state row this file needs first (integrator strips it) ───────────────
-P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 
 # ── the three inherited rows ─────────────────────────────────────────────────
 # Two stay open forever; the third flips. Kept in their original order and with
@@ -52,7 +52,7 @@ P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bum
 #
 # `!PT-patterns` runs AFTER the selection row, so `project` resolves through
 # `deps.current_log_path` and the body opens
-# `{"project":"-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnd…` — proof the
+# `{"project":"-media-user-datadisk-dev-dev-year26-jul26-StackUnd…` — proof the
 # basename-as-slug fallback fires. Everything after `report.window.since` in that
 # body is deterministic; only that one string moves.
 !PT-patterns         | GET | /api/patterns                     | -
@@ -81,7 +81,7 @@ PT-bad-since         | GET | /api/patterns?since=nonsense      | -
 !PT-since-padded     | GET | /api/patterns?since=%20%207d%20   | -
 # An explicit `?project=` wins over `deps.current_log_path`. This one names the
 # selected project itself, so it must agree with `!PT-patterns` field for field.
-!PT-project-self     | GET | /api/patterns?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+!PT-project-self     | GET | /api/patterns?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 # An unknown slug resolves to an EMPTY id list, which `mine_patterns` reads as
 # "a filter matched nothing" — an empty report, NOT a 404. The feature is
 # advisory and this is the row that says so.

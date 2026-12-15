@@ -23,7 +23,7 @@
 # this matrix. Setting a plan is a home mutation, not a case row.
 
 # ── the state row this file needs first (integrator strips it) ───────────────
-P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 
 # ── the endpoint ─────────────────────────────────────────────────────────────
 # The happy path. On the harness home this is the no-plan payload:

@@ -5,9 +5,9 @@
 //! allowlisted verb *where the data lives*:
 //!
 //! ```text
-//! stax remote add tmos-hq ssh://user@host:2222/abs/data-dir
-//! stax memory sessions --at tmos-hq
-//! stax resume --at tmos-hq
+//! stax remote add user-hq ssh://user@host:2222/abs/data-dir
+//! stax memory sessions --at user-hq
+//! stax resume --at user-hq
 //! ```
 //!
 //! # Form, per the spec
@@ -66,10 +66,10 @@ pub enum RemoteVerb {
 /// `remote add`'s two positionals, plus the binary override.
 #[derive(Debug, Args)]
 pub struct RemoteAddArgs {
-    /// Short name (the "area code"), e.g. tmos-hq.
+    /// Short name (the "area code"), e.g. user-hq.
     pub name: String,
     /// ssh://[user@]host[:port]/ABS_DATA_DIR — the machine's
-    /// STACKUNDERFLOW_HOME / --data-dir path.
+    /// STAXTRACE_HOME / --data-dir path.
     pub url: String,
     /// Absolute path of the remote's `stax` binary, for machines whose
     /// non-interactive shell PATH does not carry it (measured: a zsh remote
@@ -336,8 +336,11 @@ pub fn run_at(name: &str, original_args: &[String]) -> Result<ExitCode> {
         let output = command
             .output()
             .with_context(|| format!("spawning {program}"))?;
-        std::io::Write::write_all(&mut std::io::stderr(), &output.stderr).ok();
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        // L16: the other machine's bytes go to this terminal only once made
+        // safe (valid JSON never carries a raw control character anyway).
+        let stderr = crate::click::terminal_safe(&String::from_utf8_lossy(&output.stderr));
+        std::io::Write::write_all(&mut std::io::stderr(), stderr.as_bytes()).ok();
+        let stdout = crate::click::terminal_safe(&String::from_utf8_lossy(&output.stdout));
         if !stdout.is_empty() && !envelope_schema_is_ours(&stdout) {
             eprintln!(
                 "stax: warning: remote answered with an unrecognised envelope schema — \
@@ -386,7 +389,7 @@ mod tests {
         assert!(list(&config).is_empty());
         upsert(
             &mut config,
-            "tmos-hq",
+            "user-hq",
             "ssh://user@host:2222/srv/data",
             None,
         );
@@ -407,7 +410,7 @@ mod tests {
         // Upsert replaces in place, keeping order.
         upsert(
             &mut config,
-            "tmos-hq",
+            "user-hq",
             "ssh://user@host:2223/srv/data",
             None,
         );
@@ -440,12 +443,12 @@ mod tests {
 
     #[test]
     fn strip_at_removes_both_spellings_and_nothing_else() {
-        let args: Vec<String> = ["memory", "--at", "tmos-hq", "sessions", "--json"]
+        let args: Vec<String> = ["memory", "--at", "user-hq", "sessions", "--json"]
             .iter()
             .map(ToString::to_string)
             .collect();
         assert_eq!(strip_at(&args), vec!["memory", "sessions", "--json"]);
-        let args: Vec<String> = ["memory", "--at=tmos-hq", "ask", "why"]
+        let args: Vec<String> = ["memory", "--at=user-hq", "ask", "why"]
             .iter()
             .map(ToString::to_string)
             .collect();
@@ -454,7 +457,7 @@ mod tests {
 
     #[test]
     fn the_remote_argv_is_the_sync_transport_plus_one_quoted_command() {
-        let config = config_with("t", "ssh://tmos@host.example:2222/srv/su data");
+        let config = config_with("t", "ssh://user@host.example:2222/srv/su data");
         let (target, entry) = resolve(&config, "t").expect("registered");
         let tail: Vec<String> = ["memory", "decisions", "cache keys", "--json"]
             .iter()
@@ -464,7 +467,7 @@ mod tests {
         let command = argv.last().expect("the remote command");
         assert_eq!(
             &argv[argv.len() - 4..argv.len() - 1],
-            &["-p", "2222", "tmos@host.example"]
+            &["-p", "2222", "user@host.example"]
         );
         assert_eq!(
             command,

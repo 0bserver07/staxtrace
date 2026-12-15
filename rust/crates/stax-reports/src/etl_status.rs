@@ -77,6 +77,8 @@
 // or a second `table_exists`. A forked helper is what DIV-375 cost.
 
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use serde_json::{Map, Value};
@@ -197,6 +199,76 @@ pub struct EventsSummary {
     pub max_id: i64,
 }
 
+/// One `(provider, cost_source, events)` row of the cross-tab.
+type CrossTabRow = (Option<String>, Option<String>, i64);
+
+/// The cross-tab as last counted, and how far into the events it reaches.
+struct Counted {
+    store: String,
+    at: Instant,
+    max_id: i64,
+    rows: Vec<CrossTabRow>,
+}
+
+static COUNTED: Mutex<Option<Counted>> = Mutex::new(None);
+
+/// How long a count is added to before it is taken again in full. Re-pricing
+/// changes the `cost_source` of events already counted.
+const RECOUNT_AFTER: Duration = Duration::from_secs(600);
+
+/// Events per `(provider, cost_source)` up to `max_id`.
+///
+/// No index covers both columns, so the count reads the whole table, and every
+/// open dashboard page polls it each 10 seconds: half a core on an 856,000-event
+/// store. Events are only ever appended, so a later poll counts the new ones and
+/// adds them.
+fn cross_tab(conn: &Connection, max_id: i64) -> rusqlite::Result<Vec<CrossTabRow>> {
+    // An in-memory store has no name to remember it by.
+    let store = conn.path().filter(|path| !path.is_empty());
+    let mut memo = COUNTED.lock().unwrap_or_else(PoisonError::into_inner);
+    let (from, mut rows) = match memo.take() {
+        Some(last)
+            if Some(last.store.as_str()) == store
+                && last.max_id <= max_id
+                && last.at.elapsed() < RECOUNT_AFTER =>
+        {
+            let from = (last.max_id, last.at);
+            (Some(from), last.rows)
+        }
+        _ => (None, Vec::new()),
+    };
+    let mut stmt = conn.prepare_cached(
+        "SELECT provider, cost_source, COUNT(*) FROM usage_events \
+         WHERE id > ? AND id <= ? GROUP BY provider, cost_source",
+    )?;
+    let mut added = stmt.query([from.map_or(0, |(id, _)| id), max_id])?;
+    while let Some(row) = added.next()? {
+        // NULL and non-TEXT are both possible on a store an older writer touched;
+        // `r["provider"]` in Python hands back whatever the driver produced and
+        // `if prov:` then tests Python truthiness. `None` and `""` are both
+        // falsy, and so is the integer `0` — the three collapse to "no key" here.
+        let key = (truthy_text(row.get_ref(0)?), truthy_text(row.get_ref(1)?));
+        let n: i64 = row.get(2)?;
+        match rows
+            .iter_mut()
+            .find(|row| (&row.0, &row.1) == (&key.0, &key.1))
+        {
+            Some(row) => row.2 += n,
+            None => rows.push((key.0, key.1, n)),
+        }
+    }
+    rows.sort();
+    if let Some(store) = store {
+        *memo = Some(Counted {
+            store: store.to_owned(),
+            at: from.map_or_else(Instant::now, |(_, at)| at),
+            max_id,
+            rows: rows.clone(),
+        });
+    }
+    Ok(rows)
+}
+
 /// `_events_summary` — one `GROUP BY provider, cost_source` pass, summed host
 /// side.
 ///
@@ -230,20 +302,7 @@ pub fn events_summary(conn: &Connection) -> rusqlite::Result<EventsSummary> {
     let mut total: i64 = 0;
     let mut by_provider = Map::new();
     let mut by_cost_source = Map::new();
-    let mut stmt = conn.prepare(
-        "SELECT provider, cost_source, COUNT(*) AS n \
-         FROM usage_events GROUP BY provider, cost_source",
-    )?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        // NULL and non-TEXT are both possible on a store an older writer touched;
-        // `r["provider"]` in Python hands back whatever the driver produced and
-        // `if prov:` then tests Python truthiness. `None` and `""` are both
-        // falsy, and so is the integer `0` — the three collapse to "no key" here.
-        let provider = truthy_text(row.get_ref(0)?);
-        let cost_source = truthy_text(row.get_ref(1)?);
-        let n: i64 = row.get(2)?;
-
+    for (provider, cost_source, n) in cross_tab(conn, max_id)? {
         // `total` counts every event, including rows whose provider or
         // cost_source is blank — summed BEFORE the truthiness filters so it stays
         // identical to the `COUNT(*)` it replaced.
@@ -628,6 +687,39 @@ mod tests {
 
     fn status(conn: &Connection) -> Value {
         assemble_status(conn, &scratch_dir("empty"), None, None, None).expect("status")
+    }
+
+    /// The poll adds what is new to the last count. It has to be what counting
+    /// everything gives, and a store that was rebuilt has to be counted afresh.
+    #[test]
+    fn a_later_poll_counts_the_new_events_only_and_agrees() {
+        let path = scratch_dir("cross-tab").join("store.db");
+        let _ = std::fs::remove_file(&path);
+        let conn = Connection::open(&path).expect("open");
+        conn.execute_batch(testdb::SCHEMA).expect("schema");
+        let summary = || events_summary(&conn).expect("events").value;
+
+        testdb::event(&conn, 1, "codex", "unknown");
+        testdb::event(&conn, 2, "claude", "rate_card");
+        assert_eq!(summary()["by_provider"], json!({"claude": 1, "codex": 1}));
+
+        testdb::event(&conn, 3, "claude", "rate_card");
+        testdb::event(&conn, 4, "gemini", "rate_card");
+        let later = summary();
+        assert_eq!(later["total"], json!(4));
+        assert_eq!(
+            later["by_provider"],
+            json!({"claude": 2, "codex": 1, "gemini": 1})
+        );
+        assert_eq!(
+            later["by_cost_source"],
+            json!({"rate_card": 3, "unknown": 1})
+        );
+
+        conn.execute_batch("DELETE FROM usage_events")
+            .expect("rebuilt");
+        testdb::event(&conn, 1, "claude", "rate_card");
+        assert_eq!(summary()["total"], json!(1));
     }
 
     /// A store with none of the ETL tables must answer a complete payload of

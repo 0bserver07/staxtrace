@@ -843,6 +843,12 @@ fn builder_tail(after: &str) -> Option<&str> {
 /// `read_text()` does not catch `UnicodeDecodeError`, and the exception escapes
 /// this function. See the module header.
 pub fn discover_tasks(claude_root: &Path, team_id: &str) -> Result<Vec<TaskRecord>> {
+    // L20 of the 2026-11-13 review: `team_id` is a team name taken from a
+    // transcript, and was joined into a path as-is — `../../.ssh` read another
+    // directory's JSON into the store. Only a plain name is a team directory.
+    if !is_plain_name(team_id) {
+        return Ok(Vec::new());
+    }
     let tasks_dir = claude_root.join("tasks").join(team_id);
     if !tasks_dir.is_dir() {
         return Ok(Vec::new());
@@ -1269,6 +1275,21 @@ pub fn materialize_team_metadata(
     claude_root: &Path,
     provider: &str,
 ) -> Result<MaterializeReport> {
+    materialize_touched_teams(conn, claude_root, provider, None)
+}
+
+/// [`materialize_team_metadata`], for the teams with a candidate project in
+/// `touched` only (`None`: every team). A team none of whose projects gained a
+/// message would be written back exactly as it is.
+///
+/// # Errors
+/// As [`materialize_team_metadata`].
+pub fn materialize_touched_teams(
+    conn: &Connection,
+    claude_root: &Path,
+    provider: &str,
+    touched: Option<&BTreeSet<String>>,
+) -> Result<MaterializeReport> {
     let config_teams = discover_teams(claude_root);
     let (fallback_teams, worker_map) =
         discover_teams_from_jsonl(claude_root).unwrap_or_else(|| (Vec::new(), BTreeMap::new()));
@@ -1288,7 +1309,7 @@ pub fn materialize_team_metadata(
     }
 
     conn.execute_batch("BEGIN")?;
-    match materialize_inner(conn, claude_root, provider, &teams, &worker_map) {
+    match materialize_inner(conn, claude_root, provider, &teams, &worker_map, touched) {
         Ok(report) => {
             conn.execute_batch("COMMIT")?;
             Ok(report)
@@ -1335,8 +1356,26 @@ fn materialize_inner(
     provider: &str,
     teams: &[TeamRecord],
     worker_map: &WorkerMap,
+    touched: Option<&BTreeSet<String>>,
 ) -> std::result::Result<MaterializeReport, MaterializeError> {
     let mut report = MaterializeReport::default();
+    let touched_pids: Option<BTreeSet<i64>> = match touched {
+        None => None,
+        Some(slugs) => {
+            let mut stmt = conn.prepare("SELECT id, slug FROM projects")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut pids = BTreeSet::new();
+            for row in rows {
+                let (id, slug) = row?;
+                if slugs.contains(&slug) {
+                    pids.insert(id);
+                }
+            }
+            Some(pids)
+        }
+    };
 
     for team in teams {
         report.teams_seen += 1;
@@ -1368,6 +1407,12 @@ fn materialize_inner(
 
         if candidate_pids.is_empty() {
             continue; // nothing ingested for this team yet
+        }
+        if touched_pids
+            .as_ref()
+            .is_some_and(|pids| pids.is_disjoint(&candidate_pids))
+        {
+            continue;
         }
         let team_project_id = lead_pid.or_else(|| candidate_pids.iter().copied().next());
         let Some(team_project_id) = team_project_id else {
@@ -1426,8 +1471,35 @@ fn materialize_inner(
     Ok(report)
 }
 
+/// `[A-Za-z0-9._-]+`, and not `.` or `..`: a name that stays one path component.
+fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
 #[cfg(test)]
 mod tests {
+    /// L20 of the 2026-11-13 review.
+    #[test]
+    fn a_team_name_that_is_a_path_finds_no_tasks() {
+        for name in ["team-a", "Team_1.v2"] {
+            assert!(super::is_plain_name(name), "{name}");
+        }
+        for name in ["", ".", "..", "../x", "a/b", "/etc", "a\\b", "x\0"] {
+            assert!(!super::is_plain_name(name), "{name:?}");
+        }
+        let root = std::env::temp_dir();
+        assert!(
+            super::discover_tasks(&root, "../..")
+                .expect("runs")
+                .is_empty()
+        );
+    }
+
     use super::*;
 
     // ── BUILDER_RE ───────────────────────────────────────────────────────────

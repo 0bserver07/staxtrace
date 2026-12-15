@@ -1,0 +1,1 @@
+import{j as t}from"./react-vendor-CqssqTpj.js";import{o as a,n as i,B as n}from"./index-gC-hiy2P.js";function c({provider:o,size:r="sm"}){const e=a(o),s=i(o);return t.jsx(n,{color:e,size:r,children:s})}export{c as P};

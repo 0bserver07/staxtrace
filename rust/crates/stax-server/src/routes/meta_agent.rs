@@ -109,7 +109,7 @@ const TOOL_CATALOG_JSON: &str = r#"
             "type": "function",
             "function": {
                 "name": "search_past_decisions",
-                "description": "Search the user's StackUnderflow store for past sessions whose messages mention a free-form query string. Returns a ranked list of matching sessions with project / cost / a short content excerpt. Use this for 'have I dealt with X before?' style questions.",
+                "description": "Search the user's staxtrace store for past sessions whose messages mention a free-form query string. Returns a ranked list of matching sessions with project / cost / a short content excerpt. Use this for 'have I dealt with X before?' style questions.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -142,7 +142,7 @@ const TOOL_CATALOG_JSON: &str = r#"
             "type": "function",
             "function": {
                 "name": "find_sessions_in_path",
-                "description": "List the user's StackUnderflow sessions whose project filesystem path is ``path`` or any ancestor of it. Useful for 'show me what happened in this repo' / 'recent activity in this directory' questions.",
+                "description": "List the user's staxtrace sessions whose project filesystem path is ``path`` or any ancestor of it. Useful for 'show me what happened in this repo' / 'recent activity in this directory' questions.",
                 "parameters": {
                     "type": "object",
                     "properties": {

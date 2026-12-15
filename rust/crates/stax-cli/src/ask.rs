@@ -112,9 +112,28 @@ pub fn run_ask_with(
     // filter. The equivalent here is "no scope, no cwd detection"; the echo is
     // restored to `''` below, because that is the string Python prints.
     let empty_project = options.project.as_deref() == Some("");
+    // M5 of the 2026-11-13 review: resolve the cwd scope HERE, so a directory
+    // no recorded project contains answers with nothing instead of the engine
+    // searching every project. `--project ''` still means every project.
+    let detected = match options.project.as_deref() {
+        None => match stax_core::queries::detect_cwd_project_slug(conn, &cwd) {
+            Some(slug) => Some(slug),
+            None => {
+                return Ok(crate::memory::unrecorded_scope(
+                    "ask",
+                    echo,
+                    budget.tokens,
+                    json_mode,
+                ));
+            }
+        },
+        Some(_) => None,
+    };
     let request = ask::AskRequest {
         question,
-        project: options.project.as_deref().filter(|slug| !slug.is_empty()),
+        project: detected
+            .as_deref()
+            .or_else(|| options.project.as_deref().filter(|slug| !slug.is_empty())),
         since: options.since.as_deref(),
         // Saturating, not [`stax_core::queries::Limit`]: nothing on `ask`'s path
         // binds `--limit` into SQL (the FTS half binds `candidate_k`, a
