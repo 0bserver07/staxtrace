@@ -162,6 +162,9 @@ pub fn collect_recalls(payload: &Value, env: &HookEnv) -> Vec<Recall> {
     let budget = timeout_seconds(env.recall_timeout.as_deref());
     let mut recalls = Vec::new();
     for path in paths {
+        if is_folder(&path, cwd) {
+            continue;
+        }
         let remaining = budget - started.elapsed().as_secs_f64();
         if remaining <= 0.05 {
             break; // deadline spent — never stretch it for more paths
@@ -174,6 +177,15 @@ pub fn collect_recalls(payload: &Value, env: &HookEnv) -> Vec<Recall> {
         }
     }
     recalls
+}
+
+/// A folder is not a file about to change. Looked up, it counts every session
+/// that touched anything inside it, so `cd repo` recalled the whole history.
+fn is_folder(path: &str, cwd: Option<&str>) -> bool {
+    match cwd {
+        Some(dir) => std::path::Path::new(dir).join(path).is_dir(),
+        None => std::path::Path::new(path).is_dir(),
+    }
 }
 
 // ── payload → candidate paths ───────────────────────────────────────────────
@@ -702,6 +714,19 @@ mod tests {
             paths_from_command("cat a.py b.py c.py d.py").len(),
             MAX_BASH_PATHS
         );
+    }
+
+    #[test]
+    fn folders_are_not_looked_up() {
+        let dir = std::env::temp_dir().join(format!("stax-recall-folder-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "").unwrap();
+        let cwd = dir.to_str();
+        assert!(is_folder("src", cwd));
+        assert!(is_folder(dir.to_str().unwrap(), None));
+        assert!(!is_folder("src/main.rs", cwd));
+        assert!(!is_folder("src/not-yet-written.rs", cwd));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
