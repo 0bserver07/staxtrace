@@ -13,82 +13,302 @@
 //!
 //! # This is where DIV-002 lands in a column
 //!
-//! [`count_message_dims`] classifies with
-//! [`crate::stats::classifier::determine_kind`], whose fall-through sends every
-//! unplaceable entry to `"assistant"`. On the maintainer's store that is 5,656
-//! legacy-history user turns counted as assistant messages, and it is *also*
-//! why 57 of 243 events-backed rows report `total_commands = 0`. Cent-exact
-//! mart parity means reproducing both numbers exactly (§6b divergence 2), so
-//! nothing here rounds the corner off.
+//! The classifier's fall-through sends every unplaceable entry to `"assistant"`.
+//! On the maintainer's store that is 5,656 legacy-history user turns counted as
+//! assistant messages, and it is *also* why 57 of 243 events-backed rows report
+//! `total_commands = 0`. Cent-exact mart parity means reproducing both numbers
+//! exactly (§6b divergence 2), so nothing here rounds the corner off.
 //!
-//! # One parse, two counters
+//! # Only what is new is read again
 //!
-//! Python parses each `raw_json` twice — once inside `_count_message_dims`,
-//! once inside `_count_interaction_dims`. This port parses once and feeds both,
-//! which is observationally identical: the only mutation Python makes
-//! (`payload["timestamp"] = r["timestamp"]`, in the second counter) happens
-//! after the first has finished, and neither `_determine_kind` nor `_text_from`
-//! reads `timestamp`. The order is preserved here for the same reason.
+//! `project_mart` and `command_day_mart` are both counted from a project's
+//! messages, and both used to read all of them each time the project gained
+//! one. On a machine where agents work all day that was 157,000 messages, twice,
+//! for a few hundred new ones. [`totals`] counts a project whole once and
+//! remembers what everything up to some prompt added up to ([`Settled`]). After
+//! that it reads from that prompt on, as long as nothing arrived from before it.
+
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::Value;
 
-use crate::stats::classifier::{
-    INTERRUPT_API, INTERRUPT_PREFIX, RawEntry, determine_kind, tag_one,
-};
-use crate::stats::command_analysis::command_analysis;
-use crate::stats::enricher::{
-    EnrichedDataset, build, has_result_block_of, text_from, tools_from_raw,
-};
-use crate::stats::pytext::py_json_dumps_counter;
+use crate::stats::command_analysis::{CommandAnalysis, command_analysis};
+use crate::stats::dataset::{Row, Window, entry, expected, walk};
+use crate::stats::enricher::{Builder, Detail, EnrichedDataset, Record, assemble};
+use crate::stats::pytext::{py_char_prefix, py_json_dumps_counter};
 
-/// The v022 message-type + command dims.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct MessageDims {
+/// How many of a project's latest messages to read again each time, at least.
+/// Messages arrive a little out of order when several sessions run at once, and
+/// one from before the settled prompt costs a whole count.
+const KEEP: usize = 5_000;
+
+/// What a run of a project's messages adds up to.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct Totals {
     /// `overview.message_types["user"]`.
-    pub user: i64,
+    user: i64,
     /// `overview.message_types["assistant"]`.
-    pub assistant: i64,
+    assistant: i64,
     /// Assistant records carrying `tool_use` blocks.
-    pub tool_use: i64,
-    /// Records carrying a `tool_result` block.
-    pub tool_result: i64,
-    /// `user_interactions.user_commands_analyzed`.
-    pub commands: i64,
-}
-
-/// The v023 Overview rate numerators.
-#[derive(Debug, Default, Clone)]
-pub struct InteractionDims {
+    tool_use: i64,
+    /// Records carrying a `tool_result` block, of *any* kind.
+    tool_result: i64,
+    /// `user_interactions.user_commands_analyzed`: real user turns, neither a
+    /// tool's result nor an interruption.
+    commands: i64,
+    /// The commands of each day that had any, by the first ten characters of
+    /// the message's timestamp. Untimed ones are in `commands` only.
+    pub(super) days: BTreeMap<String, i64>,
     /// `len(EnrichedDataset.records)` — the all-kinds record count `errors.rate`
     /// divides by. Distinct from `total_messages`, which is billable events.
-    pub records: i64,
+    records: i64,
     /// `_CacheCollector.w_read` — the `cache.hit_rate` numerator.
-    pub cache_read_messages: i64,
-    /// `_ErrorsCollector._total`.
-    pub errors_total: i64,
-    /// `json.dumps(dict(_ErrorsCollector.by_category))`, CPython separators.
-    pub errors_by_category_json: String,
-    /// `_command_analysis["commands_followed_by_interruption"]`.
-    pub commands_followed_by_interruption: i64,
-    /// `_command_analysis["total_tools_used"]`.
-    pub command_tools: i64,
-    /// `_command_analysis["total_assistant_steps"]`.
-    pub command_steps: i64,
+    cache_read_messages: i64,
+    /// `_ErrorsCollector.by_category`, in order of first occurrence: that is
+    /// the order `json.dumps` writes a `Counter` in.
+    errors: Vec<(String, i64)>,
+    /// `_command_analysis`'s numerators.
+    analysis: CommandAnalysis,
 }
 
-/// One `messages` row as the dims pass sees it.
+impl Totals {
+    fn of(dataset: &EnrichedDataset) -> Self {
+        let mut totals = Self {
+            analysis: command_analysis(dataset),
+            ..Self::default()
+        };
+        for record in &dataset.records {
+            totals.tally(record);
+        }
+        totals
+    }
+
+    fn tally(&mut self, record: &Record) {
+        self.records += 1;
+        if record.has_tool_result {
+            self.tool_result += 1;
+        }
+        if record.kind == "user" {
+            self.user += 1;
+            if record.is_prompt() && !record.content_is_interrupt {
+                self.commands += 1;
+                if record.is_timed() {
+                    let day = py_char_prefix(&record.timestamp, 10);
+                    *self.days.entry(day.to_owned()).or_default() += 1;
+                }
+            }
+        } else if record.kind == "assistant" {
+            self.assistant += 1;
+            if !record.tools.is_empty() {
+                self.tool_use += 1;
+            }
+            if record.cache_read_truthy {
+                self.cache_read_messages += 1;
+            }
+        }
+        if record.is_error {
+            // `rec.error_category or "Other"` — falsy includes the empty string.
+            let category = record.error_category.as_deref().filter(|c| !c.is_empty());
+            self.count_error(category.unwrap_or("Other"), 1);
+        }
+    }
+
+    fn count_error(&mut self, category: &str, n: i64) {
+        match self.errors.iter_mut().find(|(known, _)| known == category) {
+            Some((_, count)) => *count += n,
+            None => self.errors.push((category.to_owned(), n)),
+        }
+    }
+
+    /// Put `later`, the messages that follow these, on the end (`sign` 1) or
+    /// take them off it again (-1).
+    fn add(&mut self, later: &Self, sign: i64) {
+        self.user += sign * later.user;
+        self.assistant += sign * later.assistant;
+        self.tool_use += sign * later.tool_use;
+        self.tool_result += sign * later.tool_result;
+        self.commands += sign * later.commands;
+        self.records += sign * later.records;
+        self.cache_read_messages += sign * later.cache_read_messages;
+        self.analysis.commands_followed_by_interruption +=
+            sign * later.analysis.commands_followed_by_interruption;
+        self.analysis.total_tools_used += sign * later.analysis.total_tools_used;
+        self.analysis.total_assistant_steps += sign * later.analysis.total_assistant_steps;
+        for (category, n) in &later.errors {
+            self.count_error(category, sign * n);
+        }
+        self.errors.retain(|(_, n)| *n != 0);
+        for (day, n) in &later.days {
+            *self.days.entry(day.clone()).or_default() += sign * n;
+        }
+        self.days.retain(|_, n| *n != 0);
+    }
+
+    fn errors_total(&self) -> i64 {
+        self.errors.iter().map(|(_, n)| n).sum()
+    }
+}
+
+/// A project's totals up to a prompt it has moved on from.
+///
+/// Cutting there is safe because nothing after a prompt changes what was
+/// counted before it: a prompt ends the reply to the one before, whichever
+/// session either is in, and the only messages merged with one another share
+/// their time. So the totals are the settled ones plus those of the rest.
 #[derive(Debug, Clone)]
-pub struct DimRow {
-    /// `m.raw_json`.
-    pub raw_json: Option<String>,
-    /// `s.session_id`.
-    pub session_id: Option<String>,
-    /// `m.timestamp`.
-    pub timestamp: Option<String>,
-    /// `p.provider`.
-    pub provider: Option<String>,
+struct Settled {
+    totals: Totals,
+    /// The prompt's time. It and everything later is not in `totals`.
+    from: String,
+    /// The lowest id of a message not in `totals`.
+    first_id: i64,
+    /// The highest id the project had, and how many messages up to it.
+    last_id: i64,
+    messages: i64,
+}
+
+impl Settled {
+    /// Whether the project still has the messages it had, and has gained none
+    /// from before the cut. Messages are only ever added, with a higher id each
+    /// time, but a file can be read late, and a session can change projects.
+    fn holds(&self, conn: &Connection, project_id: i64) -> Result<bool> {
+        let mut sessions = conn.prepare_cached("SELECT id FROM sessions WHERE project_id = ?")?;
+        let mut had =
+            conn.prepare_cached("SELECT COUNT(*) FROM messages WHERE session_fk = ? AND +id <= ?")?;
+        let mut late = conn.prepare_cached(
+            "SELECT 1 FROM messages WHERE session_fk = ? AND +id > ? AND +timestamp <= ? LIMIT 1",
+        )?;
+        let mut messages = 0;
+        let mut rows = sessions.query([project_id])?;
+        while let Some(row) = rows.next()? {
+            let session: i64 = row.get(0)?;
+            if late.exists(rusqlite::params![session, self.last_id, self.from])? {
+                return Ok(false);
+            }
+            messages += had.query_row([session, self.last_id], |r| r.get::<_, i64>(0))?;
+        }
+        Ok(messages == self.messages)
+    }
+}
+
+/// The [`Settled`] totals of the projects this process has counted, by store and
+/// project. A few kilobytes each.
+static SETTLED: Mutex<BTreeMap<(String, i64), Settled>> = Mutex::new(BTreeMap::new());
+
+fn remembered() -> MutexGuard<'static, BTreeMap<(String, i64), Settled>> {
+    SETTLED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The project's totals as of now.
+///
+/// The first call in a process reads all of its messages, one at a time: each
+/// payload is parsed, reduced to a lean record and dropped before the next is
+/// read. The ignored tests below are the proof that later calls, which read the
+/// last few thousand, give the same numbers.
+///
+/// # Errors
+/// On any SQLite failure.
+pub(super) fn totals(conn: &Connection, project_id: i64) -> Result<Totals> {
+    // A store in memory has no path to know it by.
+    let key = conn
+        .path()
+        .filter(|path| !path.is_empty())
+        .map(|path| (path.to_owned(), project_id));
+    let settled = key.as_ref().and_then(|key| remembered().remove(key));
+    let (totals, settled) = count(conn, project_id, settled, KEEP)?;
+    if let Some((key, settled)) = key.zip(settled) {
+        remembered().insert(key, settled);
+    }
+    Ok(totals)
+}
+
+/// The project's totals, and what to settle for next time.
+fn count(
+    conn: &Connection,
+    project_id: i64,
+    settled: Option<Settled>,
+    keep: usize,
+) -> Result<(Totals, Option<Settled>)> {
+    // One snapshot for the check and the read: a message stored between the two
+    // would be missed by both.
+    let snapshot = conn.is_autocommit().then(|| conn.unchecked_transaction());
+    let _snapshot = snapshot.transpose()?;
+
+    let settled = match settled {
+        Some(settled) if settled.holds(conn, project_id)? => Some(settled),
+        _ => None,
+    };
+    let (window, room) = match &settled {
+        Some(settled) => (
+            Window {
+                since: Some(&settled.from),
+                until: None,
+                first_id: Some(settled.first_id),
+            },
+            keep,
+        ),
+        None => (Window::default(), expected(conn, &[project_id])),
+    };
+    let known = settled.as_ref().map(|settled| settled.last_id);
+    let mut last_id = known.unwrap_or_default();
+    let mut messages = settled.as_ref().map_or(0, |settled| settled.messages);
+    let mut records = Builder::with_capacity(Detail::Lean, room);
+    walk(conn, &[project_id], window, |row| {
+        if known.is_none_or(|known| row.id > known) {
+            messages += 1;
+        }
+        last_id = last_id.max(row.id);
+        push(&mut records, row);
+    })?;
+
+    let dataset = records.finish_in_time_order();
+    let mut before = match &settled {
+        Some(settled) => settled.totals.clone(),
+        None => Totals::default(),
+    };
+    before.add(&Totals::of(&dataset), 1);
+    let totals = before.clone();
+
+    let settled = match cut(&dataset.records, keep) {
+        Some(at) => {
+            let mut records = dataset.records;
+            let rest = records.split_off(at);
+            let from = rest[0].timestamp.clone();
+            let first_id = rest.iter().map(|r| r.row_id).min().unwrap_or_default();
+            before.add(&Totals::of(&assemble(rest)), -1);
+            Some(Settled {
+                totals: before,
+                from,
+                first_id,
+                last_id,
+                messages,
+            })
+        }
+        None => settled.map(|settled| Settled {
+            last_id,
+            messages,
+            ..settled
+        }),
+    };
+    Ok((totals, settled))
+}
+
+/// The last prompt with `keep` records after it that is the first of its time.
+///
+/// `None` when a row without a time of its own took one from its payload: such
+/// a record isn't where its time says it is.
+fn cut(records: &[Record], keep: usize) -> Option<usize> {
+    let end = records.len().checked_sub(keep)?;
+    let at = (1..end)
+        .rev()
+        .find(|&i| records[i].is_prompt() && records[i - 1].timestamp < records[i].timestamp)?;
+    records
+        .iter()
+        .all(|r| r.is_timed() || r.timestamp.is_empty())
+        .then_some(at)
 }
 
 /// `project._refresh_message_dims` — recompute and store the dims for each id.
@@ -96,30 +316,7 @@ pub struct DimRow {
 /// Callers pass only ids they just wrote a row for (the events pass or the
 /// coverage seed), so the UPDATE always matches; an id that somehow has no row
 /// is a silent no-op rather than an error.
-///
-/// # Memory
-///
-/// The project's rows are folded as they stream out of SQLite: each payload is
-/// parsed, tallied, classified into a lean [`crate::stats::enricher::Record`]
-/// and dropped before the next row is read. The first port collected every
-/// row, raw JSON included, and then every parsed payload, before counting
-/// anything — a 1.9 GB peak on an 83,000-message project, once per watcher
-/// tick that touched it, which is what the resident's "2–3 GB" was. Nothing
-/// but the lean records accumulates now, and the numbers are the same row for
-/// row: the ignored `bench_…` harness run with `ALL` is the oracle.
-///
-/// # Disk
-///
-/// The payload stays out of the sort. Python's statement sorted the rows with
-/// `raw_json` in them, and SQLite's sorter spills to temp files past its small
-/// in-memory budget: measured on the maintainer's store, one refresh of the
-/// 83,819-message project wrote 448,274,432 bytes to disk and threw them away,
-/// on every tick that touched it. [`DIMS_ORDER_SQL`] sorts the same rows
-/// without the payload, and the payloads are then read [`ROW_CHUNK`] at a time
-/// by id and handed to the fold in the sorted order, so the fold sees the same
-/// sequence.
 pub fn refresh_message_dims(conn: &Connection, project_ids: &[i64]) -> Result<()> {
-    let mut order = conn.prepare(DIMS_ORDER_SQL)?;
     let mut update = conn.prepare(
         "UPDATE project_mart SET \
          total_user_messages = ?, \
@@ -138,137 +335,35 @@ pub fn refresh_message_dims(conn: &Connection, project_ids: &[i64]) -> Result<()
     )?;
 
     for pid in project_ids {
-        let keyed: Vec<(i64, DimRow)> = order
-            .query_map([pid], |r| {
-                Ok((
-                    r.get::<_, i64>("id")?,
-                    DimRow {
-                        raw_json: None,
-                        session_id: r.get::<_, Option<String>>("session_id")?,
-                        timestamp: r.get::<_, Option<String>>("timestamp")?,
-                        provider: r.get::<_, Option<String>>("provider")?,
-                    },
-                ))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        let rows = keyed
-            .chunks(ROW_CHUNK)
-            .flat_map(|chunk| with_payloads(conn, chunk));
-        let (dims, rate) = fold_dims(rows)?;
+        let t = totals(conn, *pid)?;
         update.execute(rusqlite::params![
-            dims.user,
-            dims.assistant,
-            dims.tool_use,
-            dims.tool_result,
-            dims.commands,
-            rate.records,
-            rate.errors_total,
-            rate.errors_by_category_json,
-            rate.cache_read_messages,
-            rate.commands_followed_by_interruption,
-            rate.command_tools,
-            rate.command_steps,
+            t.user,
+            t.assistant,
+            t.tool_use,
+            t.tool_result,
+            t.commands,
+            t.records,
+            t.errors_total(),
+            py_json_dumps_counter(&t.errors),
+            t.cache_read_messages,
+            t.analysis.commands_followed_by_interruption,
+            t.analysis.total_tools_used,
+            t.analysis.total_assistant_steps,
             pid,
         ])?;
     }
     Ok(())
 }
 
-/// Python's statement with `m.raw_json` swapped for `m.id`: the rows' order and
-/// every column the fold needs except the payload.
-///
-/// Nothing else may change, because the order of equal timestamps is the plan's:
-/// each partition arm walks the project's sessions through the index that covers
-/// the selected `sessions` columns, then each session's messages by `seq`, sorts
-/// its rows, and the arms are merged. Measured on SQLite 3.53: drop
-/// `s.session_id` from the select and the planner walks sessions by rowid
-/// instead (ties reorder); sort on a `sessions` column and the view can no
-/// longer be flattened into the merge, so every partition is scanned in full.
-/// The ignored `the_id_sort_keeps_the_shipped_order_on_a_real_store` harness
-/// compares the two orders project by project.
-const DIMS_ORDER_SQL: &str = "SELECT m.id AS id, s.session_id AS session_id, \
-     \x20      m.timestamp AS timestamp, p.provider AS provider \
-     FROM messages m \
-     JOIN sessions s ON s.id = m.session_fk \
-     JOIN projects p ON p.id = s.project_id \
-     WHERE s.project_id = ? \
-     ORDER BY m.timestamp";
-
-/// Rows per by-id read: one chunk of `raw_json` in memory at a time.
-const ROW_CHUNK: usize = 256;
-
-/// `keyed` with each row's `raw_json` filled in, read by id, order kept.
-///
-/// A bound `id IN (…)` is pushed into every partition arm as a primary-key
-/// seek. A row that vanished between the two reads is skipped, as a single
-/// statement run a moment later would not have returned it.
-fn with_payloads(conn: &Connection, keyed: &[(i64, DimRow)]) -> Vec<rusqlite::Result<DimRow>> {
-    let read = || -> rusqlite::Result<Vec<rusqlite::Result<DimRow>>> {
-        let placeholders = vec!["?"; keyed.len()].join(",");
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT id, raw_json FROM messages WHERE id IN ({placeholders})"
-        ))?;
-        let mut raw: std::collections::HashMap<i64, Option<String>> = stmt
-            .query_map(rusqlite::params_from_iter(keyed.iter().map(|k| k.0)), |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(keyed
-            .iter()
-            .filter_map(|(id, row)| {
-                let raw_json = raw.remove(id)?;
-                Some(Ok(DimRow {
-                    raw_json,
-                    ..row.clone()
-                }))
-            })
-            .collect())
-    };
-    read().unwrap_or_else(|err| vec![Err(err)])
-}
-
-/// Both counters over one shared parse of the project's rows, from a slice —
-/// the shape the tests use. [`refresh_message_dims`] runs the same fold over
-/// the store's cursor.
-///
-/// See the module docs for why sharing the parse is safe.
-#[must_use]
-pub fn count_dims(rows: &[DimRow]) -> (MessageDims, InteractionDims) {
-    fold_dims(rows.iter().cloned().map(Ok)).expect("a slice yields no row errors")
-}
-
-/// The fold: rows in, the twelve numerators out, one payload alive at a time.
-///
-/// A row error stops the stream and is returned after the enricher drains
-/// what came before it, so a bad row means no UPDATE — the same outcome as
-/// the collect-then-count shape, without the collect.
-fn fold_dims<I: Iterator<Item = rusqlite::Result<DimRow>>>(
-    rows: I,
-) -> rusqlite::Result<(MessageDims, InteractionDims)> {
-    let mut dims = MessageDims::default();
-    let mut failure: Option<rusqlite::Error> = None;
-    let tagged = rows
-        .map_while(|row| match row {
-            Ok(row) => Some(row),
-            Err(err) => {
-                failure = Some(err);
-                None
-            }
-        })
-        .filter_map(parse_row)
-        .map(|(row, payload)| {
-            tally_message(&mut dims, &payload);
-            tag_one(raw_entry(row, payload))
-        });
-    let dataset = build(tagged);
-    if let Some(err) = failure {
-        return Err(err);
+fn push(records: &mut Builder, row: Row<'_>) {
+    if let Some(payload) = parse(row.raw_json) {
+        let timestamp = row.timestamp.as_deref();
+        let entry = entry(payload, timestamp, row.session_id, row.provider);
+        records.push_row(row.id, timestamp, entry);
     }
-    let rate = interaction_numerators(&dataset);
-    Ok((dims, rate))
 }
 
-/// Parse one row's payload and drop its text. `None` skips the row.
+/// One row's payload, its text dropped. `None` skips the row.
 ///
 /// Both Python counters open with the identical guard, so one filter serves
 /// both:
@@ -288,154 +383,29 @@ fn fold_dims<I: Iterator<Item = rusqlite::Result<DimRow>>>(
 /// *assistant message*. It then also counts as an assistant step of whatever
 /// command precedes it. A port that treats "nothing to parse" as "nothing to
 /// count" reads the same and moves four columns.
-fn parse_row(mut row: DimRow) -> Option<(DimRow, Value)> {
-    let raw = row.raw_json.take();
-    let payload = match raw.as_deref() {
+fn parse(raw_json: Option<String>) -> Option<Value> {
+    let payload = match raw_json.as_deref() {
         None | Some("") => Value::Object(serde_json::Map::new()),
         Some(text) => super::json::loads(Some(text))?,
     };
-    payload.is_object().then_some((row, payload))
-}
-
-/// The second counter's entry shape: the clean column timestamp wins over any
-/// timestamp in the raw payload, exactly as `queries.build_enriched_dataset`
-/// does it.
-fn raw_entry(row: DimRow, mut payload: Value) -> RawEntry {
-    // `if r["timestamp"]: payload["timestamp"] = r["timestamp"]` — a truthy
-    // column value overwrites; NULL and '' leave the payload's own.
-    if let Some(ts) = row.timestamp.as_deref().filter(|t| !t.is_empty())
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert("timestamp".to_string(), Value::String(ts.to_string()));
-    }
-    RawEntry {
-        payload,
-        session_id: row.session_id.unwrap_or_default(),
-        // `provider=r["provider"] or "anthropic"`
-        provider: match row.provider.as_deref() {
-            Some(p) if !p.is_empty() => p.to_string(),
-            _ => "anthropic".to_string(),
-        },
-    }
-}
-
-/// `project._count_message_dims`.
-///
-/// * `user` / `assistant` are the classifier's kind counts.
-/// * `tool_use` counts assistant records carrying `tool_use` blocks.
-/// * `tool_result` counts records carrying a `tool_result` block — *any* kind,
-///   which is why it is tallied before the kind branch.
-/// * `commands` is a real user turn: kind `user`, not a tool_result, not an
-///   interruption. The same rule `command_day_mart` uses, which is what makes
-///   the two tables agree.
-#[must_use]
-pub fn count_message_dims<'a>(payloads: impl Iterator<Item = &'a Value>) -> MessageDims {
-    let mut d = MessageDims::default();
-    for payload in payloads {
-        tally_message(&mut d, payload);
-    }
-    d
-}
-
-/// One payload's contribution to [`MessageDims`].
-fn tally_message(d: &mut MessageDims, payload: &Value) {
-    let kind = determine_kind(payload);
-    let has_tool_result = has_result_block_of(payload);
-    if has_tool_result {
-        d.tool_result += 1;
-    }
-    if kind == "user" {
-        d.user += 1;
-        if !has_tool_result {
-            let text = text_from(payload);
-            if !(text.starts_with(INTERRUPT_PREFIX) || text.starts_with(INTERRUPT_API)) {
-                d.commands += 1;
-            }
-        }
-    } else if kind == "assistant" {
-        d.assistant += 1;
-        if !tools_from_raw(payload).is_empty() {
-            d.tool_use += 1;
-        }
-    }
-}
-
-/// `project._count_interaction_dims`, read off the enriched dataset the fold
-/// built: the numerators straight off the records and
-/// `aggregator._command_analysis`.
-fn interaction_numerators(dataset: &EnrichedDataset) -> InteractionDims {
-    let records = &dataset.records;
-
-    let cache_read_messages = records
-        .iter()
-        .filter(|rec| rec.kind == "assistant" && rec.cache_read_truthy)
-        .count();
-
-    // `Counter` insertion order is what `json.dumps` emits, so the order of
-    // first occurrence is preserved here too.
-    let mut errors_total = 0_i64;
-    let mut cat_order: Vec<String> = Vec::new();
-    let mut by_category: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-    for rec in records {
-        if rec.is_error {
-            errors_total += 1;
-            // `rec.error_category or "Other"` — falsy includes the empty string.
-            let cat = match rec.error_category.as_deref() {
-                Some(c) if !c.is_empty() => c.to_string(),
-                _ => "Other".to_string(),
-            };
-            if let Some(n) = by_category.get_mut(&cat) {
-                *n += 1;
-            } else {
-                cat_order.push(cat.clone());
-                by_category.insert(cat, 1);
-            }
-        }
-    }
-    let pairs: Vec<(String, i64)> = cat_order
-        .into_iter()
-        .map(|k| {
-            let v = by_category[&k];
-            (k, v)
-        })
-        .collect();
-
-    let ca = command_analysis(dataset);
-
-    #[allow(clippy::cast_possible_wrap)]
-    InteractionDims {
-        records: records.len() as i64,
-        cache_read_messages: cache_read_messages as i64,
-        errors_total,
-        errors_by_category_json: py_json_dumps_counter(&pairs),
-        commands_followed_by_interruption: ca.commands_followed_by_interruption,
-        command_tools: ca.total_tools_used,
-        command_steps: ca.total_assistant_steps,
-    }
+    payload.is_object().then_some(payload)
 }
 
 #[cfg(test)]
 mod tests {
 
-    /// Not a test: the order oracle for [`DIMS_ORDER_SQL`]. For every project
-    /// in the COPY at `STAX_DIMS_BENCH_STORE`, the id sequence of the statement
-    /// Python shipped (raw rows sorted by `m.timestamp`) must equal the id
-    /// sort's, under the SQLite this crate bundles — the fold is order-sensitive,
-    /// so equal counts alone would not prove the rewrite.
+    /// Not a test: the order oracle for [`walk`]. For every project in the COPY
+    /// at `STAX_DIMS_BENCH_STORE`, the rows it hands over, back in time order,
+    /// must be the id sequence of the statement Python shipped (raw rows sorted
+    /// by `m.timestamp`), under the SQLite this crate bundles. The fold is
+    /// order-sensitive, so equal counts alone would not prove it.
     #[test]
     #[ignore]
-    fn the_id_sort_keeps_the_shipped_order_on_a_real_store() {
+    fn the_walk_keeps_the_shipped_order_on_a_real_store() {
         let Ok(store) = std::env::var("STAX_DIMS_BENCH_STORE") else {
             return;
         };
         let conn = Connection::open(&store).expect("open the copied store");
-        let shipped_sql = "SELECT m.id, m.raw_json AS raw_json, s.session_id AS session_id, \
-                           m.timestamp AS timestamp, p.provider AS provider \
-                           FROM messages m \
-                           JOIN sessions s ON s.id = m.session_fk \
-                           JOIN projects p ON p.id = s.project_id \
-                           WHERE s.project_id = ? \
-                           ORDER BY m.timestamp";
         let ids = |sql: &str, pid: i64| -> Vec<i64> {
             conn.prepare(sql)
                 .unwrap()
@@ -444,12 +414,25 @@ mod tests {
                 .collect::<rusqlite::Result<_>>()
                 .unwrap()
         };
+        let shipped_sql = "SELECT m.id, m.raw_json AS raw_json, s.session_id AS session_id, \
+                           m.timestamp AS timestamp, p.provider AS provider \
+                           FROM messages m \
+                           JOIN sessions s ON s.id = m.session_fk \
+                           JOIN projects p ON p.id = s.project_id \
+                           WHERE s.project_id = ? \
+                           ORDER BY m.timestamp";
         let projects = ids("SELECT id FROM projects WHERE id > ? ORDER BY id", 0);
         let (mut rows, mut differing) = (0, Vec::new());
         for pid in &projects {
             let shipped = ids(shipped_sql, *pid);
             rows += shipped.len();
-            if shipped != ids(DIMS_ORDER_SQL, *pid) {
+            let mut walked: Vec<(Option<String>, i64)> = Vec::new();
+            walk(&conn, &[*pid], Window::default(), |row| {
+                walked.push((row.timestamp, row.id));
+            })
+            .unwrap();
+            walked.sort_by(|a, b| a.0.cmp(&b.0));
+            if !shipped.iter().eq(walked.iter().map(|(_, id)| id)) {
                 differing.push(*pid);
             }
         }
@@ -512,25 +495,35 @@ mod tests {
         );
     }
 
+    use super::super::testdb;
     use super::*;
 
-    fn row(raw: &str, ts: &str) -> DimRow {
-        DimRow {
-            raw_json: Some(raw.to_string()),
-            session_id: Some("s1".to_string()),
+    fn row(raw: &str, ts: &str) -> Row<'static> {
+        Row {
+            id: 0,
+            session_id: "s1",
+            provider: Some("claude"),
             timestamp: Some(ts.to_string()),
-            provider: Some("claude".to_string()),
+            raw_json: Some(raw.to_string()),
         }
+    }
+
+    fn count_rows(rows: Vec<Row<'_>>) -> Totals {
+        let mut records = Builder::new(Detail::Lean);
+        for row in rows {
+            push(&mut records, row);
+        }
+        Totals::of(&records.finish_in_time_order())
     }
 
     #[test]
     fn div_002_a_legacy_user_turn_is_counted_as_an_assistant_message() {
         // No `type`, no `message.role` — exactly the shape behind the 5,656.
         let rows = vec![row(r#"{"message":{"content":"legacy user text"}}"#, "t1")];
-        let (dims, _) = count_dims(&rows);
-        assert_eq!(dims.user, 0, "the bug: this IS a user turn");
-        assert_eq!(dims.assistant, 1, "…and Python counts it as an assistant");
-        assert_eq!(dims.commands, 0, "…so it is not a command either");
+        let totals = count_rows(rows);
+        assert_eq!(totals.user, 0, "the bug: this IS a user turn");
+        assert_eq!(totals.assistant, 1, "…and Python counts it as an assistant");
+        assert_eq!(totals.commands, 0, "…so it is not a command either");
     }
 
     #[test]
@@ -555,12 +548,12 @@ mod tests {
                 "t4",
             ),
         ];
-        let (dims, _) = count_dims(&rows);
-        assert_eq!(dims.user, 2, "the tool_result turn is still kind=user");
-        assert_eq!(dims.assistant, 2);
-        assert_eq!(dims.tool_use, 1);
-        assert_eq!(dims.tool_result, 1);
-        assert_eq!(dims.commands, 1, "a tool_result turn is not a command");
+        let totals = count_rows(rows);
+        assert_eq!(totals.user, 2, "the tool_result turn is still kind=user");
+        assert_eq!(totals.assistant, 2);
+        assert_eq!(totals.tool_use, 1);
+        assert_eq!(totals.tool_result, 1);
+        assert_eq!(totals.commands, 1, "a tool_result turn is not a command");
     }
 
     #[test]
@@ -576,9 +569,9 @@ mod tests {
                 "t3",
             ),
         ];
-        let (dims, _) = count_dims(&rows);
-        assert_eq!(dims.user, 3);
-        assert_eq!(dims.commands, 1);
+        let totals = count_rows(rows);
+        assert_eq!(totals.user, 3);
+        assert_eq!(totals.commands, 1);
     }
 
     #[test]
@@ -590,10 +583,10 @@ mod tests {
             row("5", "t4"),
             row(r#"{"type":"human","message":{"content":"ok"}}"#, "t5"),
         ];
-        let (dims, rate) = count_dims(&rows);
-        assert_eq!(dims.user, 1);
-        assert_eq!(dims.assistant, 0);
-        assert_eq!(rate.records, 1, "the record count must skip them too");
+        let totals = count_rows(rows);
+        assert_eq!(totals.user, 1);
+        assert_eq!(totals.assistant, 0);
+        assert_eq!(totals.records, 1, "the record count must skip them too");
     }
 
     #[test]
@@ -604,19 +597,23 @@ mod tests {
         // it. "Nothing to parse" is not "nothing to count".
         let rows = vec![
             row(r#"{"type":"human","message":{"content":"go"}}"#, "t1"),
-            DimRow {
+            Row {
                 raw_json: None,
-                session_id: Some("s1".into()),
-                timestamp: Some("t2".into()),
-                provider: Some("claude".into()),
+                ..row("", "t2")
             },
             row("", "t3"),
         ];
-        let (dims, rate) = count_dims(&rows);
-        assert_eq!(dims.user, 1);
-        assert_eq!(dims.assistant, 2, "both empty rows are assistant messages");
-        assert_eq!(rate.records, 3);
-        assert_eq!(rate.command_steps, 2, "…and both are steps of the command");
+        let totals = count_rows(rows);
+        assert_eq!(totals.user, 1);
+        assert_eq!(
+            totals.assistant, 2,
+            "both empty rows are assistant messages"
+        );
+        assert_eq!(totals.records, 3);
+        assert_eq!(
+            totals.analysis.total_assistant_steps, 2,
+            "…and both are steps of the command"
+        );
     }
 
     #[test]
@@ -633,10 +630,10 @@ mod tests {
             row(&err("Traceback again"), "t3"),
             row(&err("nothing matches this"), "t4"),
         ];
-        let (_, rate) = count_dims(&rows);
-        assert_eq!(rate.errors_total, 4);
+        let totals = count_rows(rows);
+        assert_eq!(totals.errors_total(), 4);
         assert_eq!(
-            rate.errors_by_category_json,
+            py_json_dumps_counter(&totals.errors),
             r#"{"Code Runtime Error": 2, "Permission Error": 1, "Other": 1}"#
         );
     }
@@ -647,9 +644,9 @@ mod tests {
             r#"{"type":"human","message":{"content":"fine"}}"#,
             "t1",
         )];
-        let (_, rate) = count_dims(&rows);
-        assert_eq!(rate.errors_by_category_json, "{}");
-        assert_eq!(rate.errors_total, 0);
+        let totals = count_rows(rows);
+        assert_eq!(py_json_dumps_counter(&totals.errors), "{}");
+        assert_eq!(totals.errors_total(), 0);
     }
 
     #[test]
@@ -669,8 +666,8 @@ mod tests {
                 "t3",
             ),
         ];
-        let (_, rate) = count_dims(&rows);
-        assert_eq!(rate.cache_read_messages, 1);
+        let totals = count_rows(rows);
+        assert_eq!(totals.cache_read_messages, 1);
     }
 
     #[test]
@@ -686,11 +683,11 @@ mod tests {
                 "b",
             ),
         ];
-        let (_, rate) = count_dims(&rows);
+        let totals = count_rows(rows);
         // With the column timestamps (a < b) the assistant follows the user and
         // counts as its step. With the payload ones (z-late > a-early) it would
         // precede it and count as nothing.
-        assert_eq!(rate.command_steps, 1);
+        assert_eq!(totals.analysis.total_assistant_steps, 1);
     }
 
     #[test]
@@ -708,10 +705,210 @@ mod tests {
                 "t3",
             ),
         ];
-        let (_, rate) = count_dims(&rows);
-        assert_eq!(rate.command_tools, 2);
-        assert_eq!(rate.command_steps, 1);
-        assert_eq!(rate.commands_followed_by_interruption, 1);
-        assert_eq!(rate.records, 3);
+        let totals = count_rows(rows);
+        assert_eq!(totals.analysis.total_tools_used, 2);
+        assert_eq!(totals.analysis.total_assistant_steps, 1);
+        assert_eq!(totals.analysis.commands_followed_by_interruption, 1);
+        assert_eq!(totals.records, 3);
+    }
+
+    #[test]
+    fn a_stored_copy_of_a_request_counts_for_nothing() {
+        let copy = r#"{"type":"api-request-blob","message":{"role":"user","content":"go"}}"#;
+        let real = r#"{"type":"user","message":{"role":"user","content":"go"}}"#;
+        assert_eq!(
+            count_rows(vec![row(real, "t1"), row(copy, "")]),
+            count_rows(vec![row(real, "t1")])
+        );
+    }
+
+    // ── what is settled ──────────────────────────────────────────────────────
+
+    /// A project that grows: sessions side by side, times that repeat.
+    struct Growing {
+        conn: Connection,
+        id: i64,
+        random: u64,
+    }
+
+    impl Growing {
+        fn new(seed: u64) -> Self {
+            let conn = testdb::conn();
+            testdb::project(&conn, 1, "p", "claude");
+            for (fk, name) in [(1, "zeta"), (2, "alpha"), (3, "mid")] {
+                testdb::session(&conn, fk, 1, name);
+            }
+            Self {
+                conn,
+                id: 0,
+                random: seed,
+            }
+        }
+
+        fn pick(&mut self, n: u64) -> u64 {
+            // xorshift: the same messages on every run.
+            self.random ^= self.random << 13;
+            self.random ^= self.random >> 7;
+            self.random ^= self.random << 17;
+            self.random % n
+        }
+
+        fn add(&mut self, time: &str) {
+            self.id += 1;
+            let session = i64::try_from(self.pick(3)).unwrap() + 1;
+            let (id, tool) = (self.id, self.pick(40));
+            let raw = match self.pick(12) {
+                0 | 1 => format!(r#"{{"type":"human","message":{{"content":"ask {tool}"}}}}"#),
+                2 => r#"{"type":"human","message":{"content":"[Request interrupted by user]"}}"#
+                    .to_owned(),
+                3 => format!(
+                    r#"{{"type":"human","message":{{"content":[{{"type":"tool_result",
+                        "tool_use_id":"t{tool}","is_error":true,"content":"{}"}}]}}}}"#,
+                    ["Traceback", "permission denied", "odd"][self.random as usize % 3]
+                ),
+                4 => r#"{"type":"assistant","message":{"content":
+                        "API Error: Request was aborted."}}"#
+                    .to_owned(),
+                5 => "not json".to_owned(),
+                6 => r#"{"type":"summary","summary":"s"}"#.to_owned(),
+                _ => format!(
+                    r#"{{"type":"assistant","message":{{"usage":{{"cache_read_input_tokens":{}}},
+                        "content":[{{"type":"tool_use","id":"t{tool}","name":"Read"}}]}}}}"#,
+                    tool % 2
+                ),
+            };
+            testdb::message(&self.conn, id, session, id, time, "user", "", "[]", &raw);
+        }
+
+        /// Counts it both ways; whether the short way was taken.
+        fn check(&self, settled: &mut Option<Settled>, keep: usize) -> bool {
+            let short = settled
+                .as_ref()
+                .is_some_and(|s| s.holds(&self.conn, 1).unwrap());
+            let (whole, _) = count(&self.conn, 1, None, keep).unwrap();
+            let (totals, next) = count(&self.conn, 1, settled.take(), keep).unwrap();
+            assert_eq!(totals, whole, "after message {}", self.id);
+            *settled = next;
+            short
+        }
+    }
+
+    #[test]
+    fn counting_from_a_settled_prompt_gives_the_whole_count() {
+        let (mut short, mut long) = (0, 0);
+        for seed in 1..=8 {
+            let mut project = Growing::new(seed * 7_919);
+            let mut settled = None;
+            let mut clock = 0_u64;
+            for step in 0..60 {
+                for _ in 0..=project.pick(9) {
+                    // Two in three messages share the last one's time.
+                    clock += u64::from(project.pick(3) == 0);
+                    let (day, second) = (clock / 40 + 1, clock % 40);
+                    let time = format!("2026-09-{day:02}T00:00:{second:02}");
+                    match project.pick(150) {
+                        0 => project.add("2026-08-31T00:00:00"),
+                        1 => project.add(""),
+                        _ => project.add(&time),
+                    }
+                }
+                if project.check(&mut settled, 12) {
+                    short += 1;
+                } else if step > 10 {
+                    long += 1;
+                }
+            }
+        }
+        assert!(short > 200, "the short way was taken {short} times");
+        assert!(long > 5, "and given up {long} times for a late message");
+    }
+
+    #[test]
+    fn messages_that_went_away_are_noticed() {
+        let mut project = Growing::new(3);
+        for i in 0..60 {
+            project.add(&format!("2026-09-01T00:00:{i:02}"));
+        }
+        let mut settled = None;
+        project.check(&mut settled, 5);
+        assert!(project.check(&mut settled, 5));
+        project
+            .conn
+            .execute("DELETE FROM messages WHERE id = 4", [])
+            .unwrap();
+        assert!(!project.check(&mut settled, 5));
+        // A session that joins the project brings messages with low ids.
+        testdb::project(&project.conn, 2, "q", "claude");
+        assert!(project.check(&mut settled, 5));
+        project
+            .conn
+            .execute("UPDATE sessions SET project_id = 2 WHERE id = 2", [])
+            .unwrap();
+        assert!(!project.check(&mut settled, 5));
+    }
+
+    /// Not a test: the same proof on real messages. Project
+    /// `STAX_DIMS_BENCH_PROJECT` of the COPY at `STAX_DIMS_BENCH_STORE` is
+    /// stored again message by message, in the order it was first stored, and
+    /// counted both ways a few times on the way.
+    #[test]
+    #[ignore]
+    fn the_short_way_agrees_on_a_real_store() {
+        let Ok(store) = std::env::var("STAX_DIMS_BENCH_STORE") else {
+            return;
+        };
+        let pid: i64 = std::env::var("STAX_DIMS_BENCH_PROJECT")
+            .expect("STAX_DIMS_BENCH_PROJECT, an id")
+            .parse()
+            .expect("an id");
+        let source = Connection::open(store).unwrap();
+        let mut project = Growing::new(1);
+        project
+            .conn
+            .execute_batch(
+                "DELETE FROM sessions; CREATE INDEX by_session ON messages(session_fk, seq);",
+            )
+            .unwrap();
+        let mut rows: Vec<(i64, i64)> = Vec::new();
+        let mut sessions = source
+            .prepare("SELECT id, session_id FROM sessions WHERE project_id = ?")
+            .unwrap();
+        let mut ids = source
+            .prepare("SELECT id FROM messages WHERE session_fk = ?")
+            .unwrap();
+        let found: Vec<(i64, String)> = sessions
+            .query_map([pid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for (fk, name) in found {
+            testdb::session(&project.conn, fk, 1, &name);
+            rows.extend(
+                ids.query_map([fk], |r| Ok((r.get(0)?, fk)))
+                    .unwrap()
+                    .map(Result::unwrap),
+            );
+        }
+        rows.sort_unstable();
+        let mut message = source
+            .prepare("SELECT seq, timestamp, raw_json FROM messages WHERE id = ?")
+            .unwrap();
+        let mut settled = None;
+        let (mut short, mut counts) = (0, 0);
+        for step in rows.chunks(rows.len() / 24 + 1) {
+            for (id, fk) in step {
+                let (seq, time, raw): (i64, String, String) = message
+                    .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .unwrap();
+                testdb::message(&project.conn, *id, *fk, seq, &time, "", "", "[]", &raw);
+                project.id = *id;
+            }
+            short += u32::from(project.check(&mut settled, KEEP.min(rows.len() / 20)));
+            counts += 1;
+        }
+        eprintln!(
+            "project {pid}: {} messages, {counts} counts agree, {short} of them the short way",
+            rows.len()
+        );
     }
 }

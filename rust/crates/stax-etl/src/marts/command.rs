@@ -23,14 +23,12 @@
 //! rows on a full rebuild and does not get them back. That is Python's
 //! behaviour, and the port reproduces it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 
-use super::{MartBuilder, in_one_commit, lookup, max_event_id};
-use crate::stats::classifier::{INTERRUPT_API, INTERRUPT_PREFIX, determine_kind};
-use crate::stats::enricher::{has_result_block_of, text_from};
+use super::{MartBuilder, dims, in_one_commit, lookup, max_event_id};
 use crate::stats::pytext::py_lstrip;
 
 /// Synthetic bucket for prompts that do not start with a slash command.
@@ -43,8 +41,8 @@ pub(crate) const NO_PROMPT: &str = "__no_prompt__";
 pub struct CommandMartBuilder;
 
 #[derive(Default)]
-struct Bucket<'a> {
-    sessions: HashSet<&'a str>,
+struct Bucket {
+    sessions: HashSet<String>,
     event_count: i64,
     cost_usd: f64,
     tokens_in: i64,
@@ -57,7 +55,7 @@ type Key = (String, i64, String);
 struct WindowRow {
     message_id: Option<i64>,
     day: String,
-    project_id: Option<i64>,
+    project_id: i64,
     session_id: String,
     cost_usd: f64,
     input_tokens: i64,
@@ -103,46 +101,66 @@ pub(super) fn replace_days(
     since_event_id: i64,
     max_id: i64,
 ) -> Result<Vec<i64>> {
-    let rows = fetch_window(conn, since_event_id, max_id)?;
+    replace(conn, Rows::Since(since_event_id, max_id))
+}
 
-    // `sorted({int(r["project_id"]) for r in rows if r["project_id"] is not None})`
-    let mut affected_projects: Vec<i64> = rows
-        .iter()
-        .filter_map(|r| r.project_id)
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    affected_projects.sort_unstable();
+/// Both tables again for one project, whose messages changed under them.
+pub(crate) fn recount_project(conn: &Connection, project_id: i64) -> Result<()> {
+    replace(conn, Rows::Project(project_id))?;
+    if command_day_table_exists(conn)? {
+        refresh_command_day_mart(conn, &[project_id])?;
+    }
+    Ok(())
+}
 
+/// The rows of `command_mart` to replace.
+#[derive(Clone, Copy)]
+enum Rows {
+    /// Every `(day, project)` with an event in `(since, max]`.
+    Since(i64, i64),
+    Project(i64),
+}
+
+/// The old rows go first. A name that lost its last event would otherwise stay.
+fn replace(conn: &Connection, rows: Rows) -> Result<Vec<i64>> {
+    let mut touched: BTreeSet<(String, i64)> = BTreeSet::new();
     let mut order: Vec<Key> = Vec::new();
-    let mut buckets: HashMap<Key, Bucket<'_>> = HashMap::new();
-    for r in &rows {
+    let mut buckets: HashMap<Key, Bucket> = HashMap::new();
+    each_event(conn, rows, |r| {
         let command_name = match (r.session_fk, r.event_seq) {
             (Some(fk), Some(seq)) => find_command_for(conn, fk, seq)?,
             _ => NO_PROMPT.to_string(),
         };
-        // Python indexes `int(r["project_id"])` unconditionally here — a
-        // NULL project_id would raise. The column is NOT NULL.
-        let key = (
-            r.day.clone(),
-            r.project_id.unwrap_or_default(),
-            command_name,
-        );
+        if !touched.contains(&(r.day.clone(), r.project_id)) {
+            touched.insert((r.day.clone(), r.project_id));
+        }
+        let key = (r.day, r.project_id, command_name);
         if !buckets.contains_key(&key) {
             order.push(key.clone());
             buckets.insert(key.clone(), Bucket::default());
         }
         let bucket = buckets.get_mut(&key).expect("just inserted");
-        bucket.sessions.insert(&r.session_id);
+        if !bucket.sessions.contains(&r.session_id) {
+            bucket.sessions.insert(r.session_id);
+        }
         bucket.event_count += 1;
         bucket.cost_usd += r.cost_usd;
         bucket.tokens_in += r.input_tokens;
         bucket.tokens_out += r.output_tokens;
-    }
+        Ok(())
+    })?;
 
     in_one_commit(conn, || {
-        if since_event_id == 0 {
-            conn.execute("DELETE FROM command_mart", [])?;
+        match rows {
+            Rows::Since(0, _) => conn.execute("DELETE FROM command_mart", [])?,
+            Rows::Since(..) => 0,
+            Rows::Project(id) => {
+                conn.execute("DELETE FROM command_mart WHERE project_id = ?", [id])?
+            }
+        };
+        let mut old = conn.prepare("DELETE FROM command_mart WHERE day = ? AND project_id = ?")?;
+        for (day, project_id) in &touched {
+            old.execute(rusqlite::params![day, project_id])?;
         }
         let mut stmt = conn.prepare(
             r"
@@ -169,19 +187,39 @@ pub(super) fn replace_days(
         }
         Ok(())
     })?;
-    Ok(affected_projects)
+    // `sorted({int(r["project_id"]) for r in rows if r["project_id"] is not None})`
+    let projects: BTreeSet<i64> = touched.into_iter().map(|(_, id)| id).collect();
+    Ok(projects.into_iter().collect())
 }
 
-/// Every event of each `(day, project)` that has one in `(since, max]`, with its
-/// message's `(session_fk, seq)`.
+/// Events per position lookup in [`each_event`].
+const CHUNK: usize = 4_096;
+
+/// Every event `rows` are made of, with its message's `(session_fk, seq)`, in
+/// the order of their ids. A few thousand are in memory at a time: a rebuild
+/// asks for all of them.
 ///
 /// Python `LEFT JOIN`ed the `messages` view, which SQLite answers by copying
 /// the whole view to a temp b-tree (see [`super::lookup`]). The events are read
 /// on their own, in the same `ORDER BY e.id`, and the position is fetched by id;
 /// an event whose message is gone keeps `None` and lands in `__no_prompt__`, as
 /// the join's `NULL` did.
-fn fetch_window(conn: &Connection, since_event_id: i64, max_id: i64) -> Result<Vec<WindowRow>> {
-    let mut stmt = conn.prepare(
+fn each_event(
+    conn: &Connection,
+    rows: Rows,
+    mut visit: impl FnMut(WindowRow) -> Result<()>,
+) -> Result<()> {
+    let (which, ids) = match rows {
+        Rows::Since(since, max) => (
+            "(e.day, e.project_id) IN (
+               SELECT day, project_id
+                 FROM usage_events
+                WHERE id > ? AND id <= ?)",
+            vec![since, max],
+        ),
+        Rows::Project(id) => ("e.project_id = ?", vec![id]),
+    };
+    let mut stmt = conn.prepare(&format!(
         r"
         SELECT e.id                AS event_id,
                e.source_message_fk AS message_id,
@@ -192,38 +230,44 @@ fn fetch_window(conn: &Connection, since_event_id: i64, max_id: i64) -> Result<V
                e.input_tokens      AS input_tokens,
                e.output_tokens     AS output_tokens
           FROM usage_events e
-         WHERE (e.day, e.project_id) IN (
-               SELECT day, project_id
-                 FROM usage_events
-                WHERE id > ? AND id <= ?)
+         WHERE {which}
          ORDER BY e.id
         ",
-    )?;
-    let mut rows = stmt
-        .query_map(rusqlite::params![since_event_id, max_id], |r| {
-            Ok(WindowRow {
-                message_id: r.get::<_, Option<i64>>("message_id")?,
-                day: r.get::<_, Option<String>>("day")?.unwrap_or_default(),
-                project_id: r.get::<_, Option<i64>>("project_id")?,
-                session_id: r
-                    .get::<_, Option<String>>("session_id")?
-                    .unwrap_or_default(),
-                cost_usd: r.get::<_, Option<f64>>("cost_usd")?.unwrap_or(0.0),
-                input_tokens: r.get::<_, Option<i64>>("input_tokens")?.unwrap_or(0),
-                output_tokens: r.get::<_, Option<i64>>("output_tokens")?.unwrap_or(0),
-                session_fk: None,
-                event_seq: None,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let positions = positions_by_id(conn, rows.iter().filter_map(|r| r.message_id))?;
-    for row in &mut rows {
-        if let Some(&(fk, seq)) = row.message_id.and_then(|id| positions.get(&id)) {
-            row.session_fk = Some(fk);
-            row.event_seq = Some(seq);
+    ))?;
+    let mut events = stmt.query_map(rusqlite::params_from_iter(ids), |r| {
+        Ok(WindowRow {
+            message_id: r.get::<_, Option<i64>>("message_id")?,
+            day: r.get::<_, Option<String>>("day")?.unwrap_or_default(),
+            // Python indexes `int(r["project_id"])` unconditionally — a NULL
+            // would raise. The column is NOT NULL.
+            project_id: r.get::<_, Option<i64>>("project_id")?.unwrap_or_default(),
+            session_id: r
+                .get::<_, Option<String>>("session_id")?
+                .unwrap_or_default(),
+            cost_usd: r.get::<_, Option<f64>>("cost_usd")?.unwrap_or(0.0),
+            input_tokens: r.get::<_, Option<i64>>("input_tokens")?.unwrap_or(0),
+            output_tokens: r.get::<_, Option<i64>>("output_tokens")?.unwrap_or(0),
+            session_fk: None,
+            event_seq: None,
+        })
+    })?;
+    loop {
+        let mut chunk = events
+            .by_ref()
+            .take(CHUNK)
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let positions = positions_by_id(conn, chunk.iter().filter_map(|r| r.message_id))?;
+        for mut row in chunk.drain(..) {
+            if let Some(&(fk, seq)) = row.message_id.and_then(|id| positions.get(&id)) {
+                row.session_fk = Some(fk);
+                row.event_seq = Some(seq);
+            }
+            visit(row)?;
         }
     }
-    Ok(rows)
 }
 
 /// `(session_fk, seq)` for each message id that has a row.
@@ -336,75 +380,24 @@ fn command_day_table_exists(conn: &Connection) -> Result<bool> {
 /// `command._refresh_command_day_mart` — replace-from-scratch per project.
 ///
 /// A "command" here is the SAME real user turn `project_mart.total_commands`
-/// counts, bucketed by the leading 10 characters of the message timestamp.
+/// counts, bucketed by the leading 10 characters of the message timestamp, so
+/// both come from the same [`dims::totals`].
 fn refresh_command_day_mart(conn: &Connection, project_ids: &[i64]) -> Result<()> {
-    let mut scan = conn.prepare(
-        "SELECT m.raw_json AS raw_json, \
-                substr(m.timestamp, 1, 10) AS day \
-         FROM messages m \
-         JOIN sessions s ON s.id = m.session_fk \
-         WHERE s.project_id = ?",
-    )?;
-    let mut del = conn.prepare("DELETE FROM command_day_mart WHERE project_id = ?")?;
-    let mut ins = conn.prepare(
-        "INSERT INTO command_day_mart (day, project_id, command_count) VALUES (?, ?, ?)",
-    )?;
-
     for pid in project_ids {
-        // Folded as the rows stream: collecting them first held every
-        // `raw_json` of the project in memory at once, per touched project,
-        // per refresh.
-        let mut day_order: Vec<String> = Vec::new();
-        let mut per_day: HashMap<String, i64> = HashMap::new();
-        let mut rows = scan.query([pid])?;
-        while let Some(r) = rows.next()? {
-            let raw_json = r.get::<_, Option<String>>("raw_json")?;
-            let day = r.get::<_, Option<String>>("day")?;
-            // `if not day: continue` — NULL and empty string both skip.
-            let Some(day) = day.filter(|d| !d.is_empty()) else {
-                continue;
-            };
-            if is_user_command(raw_json.as_deref()) {
-                if let Some(n) = per_day.get_mut(&day) {
-                    *n += 1;
-                } else {
-                    day_order.push(day.clone());
-                    per_day.insert(day, 1);
-                }
+        let days = dims::totals(conn, *pid)?.days;
+        in_one_commit(conn, || {
+            conn.prepare_cached("DELETE FROM command_day_mart WHERE project_id = ?")?
+                .execute([pid])?;
+            let mut insert = conn.prepare_cached(
+                "INSERT INTO command_day_mart (day, project_id, command_count) VALUES (?, ?, ?)",
+            )?;
+            for (day, count) in &days {
+                insert.execute(rusqlite::params![day, pid, count])?;
             }
-        }
-        drop(rows);
-
-        del.execute([pid])?;
-        for day in &day_order {
-            ins.execute(rusqlite::params![day, pid, per_day[day]])?;
-        }
+            Ok(())
+        })?;
     }
     Ok(())
-}
-
-/// `command._is_user_command` — a real user command turn.
-///
-/// Mirrors `project.py`'s `_count_message_dims` command rule exactly: kind
-/// `user`, no `tool_result` block, and text that does not open with an
-/// interruption marker. That equality is why `command_day_mart.command_count`
-/// summed over a project equals `project_mart.total_commands`.
-#[must_use]
-pub fn is_user_command(raw_json: Option<&str>) -> bool {
-    let Some(payload) = super::json::loads(raw_json) else {
-        return false;
-    };
-    if !payload.is_object() {
-        return false;
-    }
-    if determine_kind(&payload) != "user" {
-        return false;
-    }
-    if has_result_block_of(&payload) {
-        return false;
-    }
-    let text = text_from(&payload);
-    !(text.starts_with(INTERRUPT_PREFIX) || text.starts_with(INTERRUPT_API))
 }
 
 #[cfg(test)]
@@ -493,11 +486,12 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        let got: Vec<(Option<i64>, Option<i64>)> = fetch_window(&c, 0, 4)
-            .unwrap()
-            .iter()
-            .map(|r| (r.session_fk, r.event_seq))
-            .collect();
+        let mut got: Vec<(Option<i64>, Option<i64>)> = Vec::new();
+        each_event(&c, Rows::Since(0, 4), |r| {
+            got.push((r.session_fk, r.event_seq));
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(got, legacy);
 
         assert_eq!(find_command_for(&c, 1, 2).unwrap(), "/review");
@@ -893,14 +887,59 @@ mod tests {
     }
 
     #[test]
-    fn is_user_command_is_defensive_about_poison_rows() {
-        assert!(!is_user_command(None));
-        assert!(!is_user_command(Some("{not json")));
-        assert!(!is_user_command(Some("[1,2]")));
-        assert!(is_user_command(Some(
-            r#"{"type":"human","message":{"content":"hi"}}"#
-        )));
-        // DIV-002: no type, no role → "assistant" → not a command.
-        assert!(!is_user_command(Some(r#"{"message":{"content":"hi"}}"#)));
+    fn a_name_that_lost_its_events_goes() {
+        let c = testdb::conn();
+        seed(&c);
+        c.execute_batch(
+            "INSERT INTO command_mart (day, project_id, command_name, event_count)
+             VALUES ('2026-01-01', 1, '/gone', 4), ('2026-01-02', 1, '/kept', 4)",
+        )
+        .unwrap();
+        let day = "2026-01-01";
+        testdb::event(&c, 1, None, 1, "s1", "claude", "m", day, (1, 1, 0, 0), 0.0);
+        replace_days(&c, 0, 1).unwrap();
+        c.execute_batch(
+            "INSERT INTO command_mart (day, project_id, command_name, event_count)
+             VALUES ('2026-01-01', 1, '/gone', 4), ('2026-01-02', 1, '/kept', 4)",
+        )
+        .unwrap();
+        testdb::event(&c, 2, None, 1, "s1", "claude", "m", day, (1, 1, 0, 0), 0.0);
+        replace_days(&c, 1, 2).unwrap();
+        let names: String = c
+            .query_row(
+                "SELECT group_concat(command_name || event_count) FROM command_mart",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(names, "/kept4,__no_prompt__2");
+    }
+
+    /// Not a test: rebuild both tables on the COPY of a real store at
+    /// `STAX_DIMS_BENCH_STORE`, to compare with the ones it came with.
+    #[test]
+    #[ignore]
+    fn rebuild_on_a_real_store() {
+        let Ok(store) = std::env::var("STAX_DIMS_BENCH_STORE") else {
+            return;
+        };
+        let c = Connection::open(store).unwrap();
+        for pass in ["events", "events again"] {
+            let started = std::time::Instant::now();
+            replace_days(&c, 0, max_event_id(&c).unwrap()).unwrap();
+            eprintln!("{pass}: {:.1?}", started.elapsed());
+        }
+        let ids: Vec<i64> = c
+            .prepare("SELECT DISTINCT project_id FROM usage_events")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for pass in ["days", "days again"] {
+            let started = std::time::Instant::now();
+            refresh_command_day_mart(&c, &ids).unwrap();
+            eprintln!("{pass}, {} projects: {:.1?}", ids.len(), started.elapsed());
+        }
     }
 }
