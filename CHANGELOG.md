@@ -16,12 +16,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Costs are shown in US dollars.** The currency setting never worked in this engine: it made every cost page fail, Settings included. It has no exchange rates to convert with, so the choice is gone, and a settings file that asks for another currency gets dollars that say so.
+- **History plugins** are described by `staxtrace-history-plugin.json`. The earlier file name still works.
 
 ### Fixed
 
-- **The dashboard and the export no longer load a whole project into memory.** On a project of 290,000 messages the export passed 3 GB and the cost, tool and command pages 650 to 780 MB.
+- **The dashboard and the export no longer load a whole project into memory.** On a project of 290,000 messages the export passed 3 GB, a project's playback 1.5 GB, and the cost, tool and command pages 650 to 780 MB. Now the export stays under 40 MB and no page passes 450.
+- **The file panel in Playback opens at once.** It took 2 to 4 seconds at every step, and over 25 in a session that touched 170 files. The lookup behind it also runs before every edit, and in `stax memory file` and `stax risk`.
+- **`stax memory sessions` finds a folder with a dash, dot or underscore in its path.** It found nothing there, or listed the sessions of a folder above. Results show the real folder.
+- **`stax report --provider` filters.** It was accepted and did nothing.
 - **The export's tool and activity tables cover the period you asked for.** They counted the project's whole history.
-- **Messages of recent Claude Code versions are counted once.** Its logs repeat every message it sends in a second kind of line, and each was stored as a message of its own. That inflated message, command and tool counts and doubled search results. Costs were not affected. A store that has them is cleaned once, at the next `stax start`.
+- **Messages of recent Claude Code versions are counted once.** Its logs repeat every message it sends in a second kind of line, and each was stored as a message of its own. That inflated message, command and tool counts, and doubled search results and the calls in Playback. Costs were not affected. A store that has them is cleaned once, at the next `stax start`.
 - **The background watcher reads only what is new.** For each batch of changes it used to read every message of the projects involved.
 - **`stax status`, `today`, `report` and the other cost commands work when the dashboard is not running.** Six hours after the last session they refused to answer. They now read the new sessions first, on a new install too.
 - **Costs for the current models.** Claude Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.1/5.2, GPT-5.4 mini/nano, GPT-5.6 and GPT-6.x, and GLM-4.7 and 5.2–5.4 had no price, so their usage was reported at $0. Sonnet 5 stays at $2/$10; the increase the rate card expected was cancelled.
@@ -30,8 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`stax memory file` finds the file.** It looked for paths where the store keeps only tool names, so it never reported past edits or failures, and read the whole history to say so. It now uses the recorded path of each tool call.
 - **Memory commands and the Claude Code hooks no longer read the whole history** to answer about one file, project or session. On a 1.5M-message store `memory worked` went from 71 s to 1, `memory ask` from 35 to under 1, and the Stop hook from 33 to 0.01.
 - **The dashboard's status badge no longer counts every event each 10 seconds**, and the Benchmark tab loads (2 s instead of never finishing on a large store).
-- **The docs, README and `--help` describe staxtrace.** In places they still taught the Python tool it replaced: a pip install, a binary called `stackunderflow`, `~/.stackunderflow` paths and `STACKUNDERFLOW_*` variables, the last of which still work.
-- **`stax backup auto --enable` works.** It looked for a program called `stackunderflow`. The webhook receivers now also read their secrets as `STAXTRACE_*`.
+- **The docs, README and `--help` describe staxtrace**, not the Python tool it replaced.
+- **`stax backup auto --enable` works.** It looked for a program that no longer exists. The webhook receivers now also read their secrets as `STAXTRACE_*`.
 - **Memory search finds new sessions again.** Nothing had been adding to the index behind the `stax memory` commands since the Rust port. The watcher and `/api/refresh` now do.
 - **`stax start` picks up sessions written while it was not running**, and session logs over 128 MB are no longer skipped.
 - **The background watcher is much lighter.** It no longer copies the message history into temp files or holds a whole project in memory. It refreshes the summaries once per batch of changes and rests between batches, so a busy session cannot keep a core and the disk occupied.
