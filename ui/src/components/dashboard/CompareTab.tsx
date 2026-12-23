@@ -6,6 +6,7 @@ import type { ModelStats } from '../../types/api'
 import LoadingSpinner from '../common/LoadingSpinner'
 import EmptyState from '../common/EmptyState'
 import ProviderChip from '../common/ProviderChip'
+import ScopeToggle, { type Scope } from '../common/ScopeToggle'
 import { formatCost, formatNumber, formatModelName } from '../../services/format'
 import { useCurrency } from '../../services/currency'
 import { shortenModelId } from '../../services/providerStyle'
@@ -191,18 +192,17 @@ function GroupToggle({ mode, onChange }: GroupToggleProps) {
   )
 }
 
-export default function CompareTab() {
+export default function CompareTab({ projectName }: { projectName: string }) {
   const { currency } = useCurrency()
   const { filters, setProviders, setModels } = useFilters()
   const [period, setPeriod] = useState<ComparePeriod>('month')
   const [groupMode, setGroupMode] = useState<GroupMode>('agent_model')
+  const [scope, setScope] = useState<Scope>('project')
+  const project = scope === 'project' ? projectName : undefined
 
   const { data, isLoading, error } = useQuery({
-    queryKey: ['compare', period, filters.providers, filters.models],
-    queryFn: () => getCompare(period, {
-      providers: filters.providers,
-      models: filters.models,
-    }),
+    queryKey: ['compare', period, project, filters.providers],
+    queryFn: () => getCompare(period, { providers: filters.providers }, project),
     staleTime: 60_000,
   })
 
@@ -254,6 +254,7 @@ export default function CompareTab() {
           </span>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
+          <ScopeToggle scope={scope} onChange={setScope} />
           <GroupToggle mode={groupMode} onChange={setGroupMode} />
           <div
             className="inline-flex rounded-md border border-gray-200 dark:border-gray-700 overflow-hidden"

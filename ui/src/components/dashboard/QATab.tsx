@@ -249,7 +249,7 @@ export default function QATab({ projectName }: QATabProps) {
             description={
               search
                 ? `No pairs match "${search}". Try a different filter.`
-                : 'No Q&A pairs have been extracted for this project yet.'
+                : 'Questions are not collected on their own. Press Reindex to look for them in every session.'
             }
           />
         )}

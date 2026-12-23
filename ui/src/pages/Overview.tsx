@@ -70,6 +70,8 @@ function formatDate(ts: number): string {
 // this page used to carry its own uppercase-`K` formatTokens clone.
 import { formatCost, formatModelName, formatTokens } from '../services/format'
 import FilterBar from '../components/common/FilterBar'
+import ReadingBanner from '../components/common/ReadingBanner'
+import { useEtlStatus } from '../hooks/useEtlStatus'
 import { useFilters } from '../services/filters'
 import { useCurrency } from '../services/currency'
 
@@ -132,6 +134,10 @@ export default function Overview() {
   // charts on every keystroke.
   const debouncedSearch = useDebounce(search, 200)
 
+  // While older sessions are read, what the page asked for goes out of date.
+  const reading = useEtlStatus().data?.watcher.doing === 'reading'
+  const refetchInterval = reading ? 5_000 : false
+
   const {
     data: projectsPages,
     isLoading: projectsLoading,
@@ -142,6 +148,7 @@ export default function Overview() {
     isFetchingNextPage,
   } = useInfiniteQuery({
     queryKey: ['projects', true],
+    refetchInterval,
     queryFn: ({ pageParam }) =>
       getProjects(true, undefined, { limit: PROJECTS_PAGE_SIZE, offset: pageParam }),
     initialPageParam: 0,
@@ -183,6 +190,7 @@ export default function Overview() {
   } = useQuery({
     queryKey: ['globalStats'],
     queryFn: getGlobalStats,
+    refetchInterval,
   })
 
   // #25: per-day user-command counts so the Commands KPI windows to the
@@ -192,6 +200,7 @@ export default function Overview() {
   const { data: commandDaily } = useQuery({
     queryKey: ['commandsDaily', 'global'],
     queryFn: () => getCommandsDaily(),
+    refetchInterval,
   })
 
   const isLoading = projectsLoading || statsLoading
@@ -411,10 +420,25 @@ export default function Overview() {
       </div>
     )
   }
-  if (projects.length === 0) return <EmptyState title="No projects found" description="Make sure you have Claude Code sessions in ~/.claude/projects/" />
+  if (projects.length === 0) {
+    return (
+      <div className="max-w-7xl mx-auto p-6 space-y-6">
+        <ReadingBanner />
+        {reading ? (
+          <EmptyState title="No sessions yet" description="Projects appear here as their sessions are read." />
+        ) : (
+          <EmptyState
+            title="No sessions found"
+            description="staxtrace reads the logs that Claude Code, Codex, Cursor, Gemini CLI and other coding agents keep on this computer. Work with one of them and it appears here."
+          />
+        )}
+      </div>
+    )
+  }
 
   return (
     <div className="max-w-7xl mx-auto p-6 space-y-6">
+      <ReadingBanner />
       {/* Provider/model FilterBar — scopes the entire Overview page to the
           selected providers/models, URL-synced via FiltersProvider so a
           shared link or refresh restores the filter set. Hidden when the

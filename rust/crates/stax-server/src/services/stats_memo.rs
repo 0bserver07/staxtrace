@@ -68,10 +68,12 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::Connection;
 use serde_json::{Map, Value};
+
+use crate::routes::commands::CommandRow;
 
 /// `_STATS_CACHE_MAX`.
 const STATS_CACHE_MAX: usize = 8;
@@ -113,6 +115,21 @@ struct Entry {
 #[derive(Debug, Default)]
 pub struct StatsMemo {
     entries: Mutex<VecDeque<Entry>>,
+    /// Held while the statistics of a project are computed.
+    ///
+    /// A page asks for them from several places at once; the first request does
+    /// the work and the others wait for it. It also means that one project's
+    /// messages are read at a time, which is what bounds the memory.
+    computing: Mutex<()>,
+    prompts: Mutex<Option<Prompts>>,
+}
+
+/// The prompts of the project last asked for.
+#[derive(Debug)]
+struct Prompts {
+    project_ids: Vec<i64>,
+    signature: Signature,
+    rows: Arc<Vec<CommandRow>>,
 }
 
 impl StatsMemo {
@@ -130,6 +147,9 @@ impl StatsMemo {
     /// thing that can drop them; before Python wired it up, editing an alias
     /// kept serving pre-alias aggregation until the next ingest.
     pub fn invalidate(&self, slug: Option<&str>) {
+        if let Ok(mut prompts) = self.prompts.lock() {
+            *prompts = None;
+        }
         let Ok(mut entries) = self.entries.lock() else {
             return;
         };
@@ -137,6 +157,41 @@ impl StatsMemo {
             None => entries.clear(),
             Some(slug) => entries.retain(|entry| entry.key.slug != slug),
         }
+    }
+
+    /// The prompts of a project: what `read` finds, or what it found last time if
+    /// nothing has been added to the project since.
+    ///
+    /// # Errors
+    /// The signature query's, or whatever `read` returns.
+    pub(crate) fn prompts<E>(
+        &self,
+        conn: &Connection,
+        project_ids: &[i64],
+        map_sql: impl Fn(rusqlite::Error) -> E,
+        read: impl FnOnce() -> Result<Vec<CommandRow>, E>,
+    ) -> Result<Arc<Vec<CommandRow>>, E> {
+        let _one_at_a_time = self
+            .computing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let signature = stats_signature(conn, project_ids).map_err(map_sql)?;
+        let mut last = self.prompts.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(last) = last.as_ref()
+            && last.project_ids == project_ids
+            && last.signature == signature
+        {
+            return Ok(Arc::clone(&last.rows));
+        }
+        // Let go of the old ones before reading the new.
+        *last = None;
+        let rows = Arc::new(read()?);
+        *last = Some(Prompts {
+            project_ids: project_ids.to_vec(),
+            signature,
+            rows: Arc::clone(&rows),
+        });
+        Ok(rows)
     }
 
     /// Number of live entries — for the tests, and for nothing else.
@@ -278,10 +333,10 @@ pub fn project_stats_cached<E, F, M>(
 ) -> Result<Value, E>
 where
     F: FnOnce(i64) -> Result<Value, E>,
-    M: FnOnce(rusqlite::Error) -> E,
+    M: Fn(rusqlite::Error) -> E,
 {
     let tz_offset = clamp_tz_offset(request.tz_offset);
-    let signature = stats_signature(conn, request.project_ids).map_err(map_sql)?;
+    let signature = stats_signature(conn, request.project_ids).map_err(&map_sql)?;
     let mut sorted_ids = request.project_ids.to_vec();
     sorted_ids.sort_unstable();
     let key = Key {
@@ -299,6 +354,15 @@ where
         return Ok(copy_stats_subset(&hit, request.keys));
     }
 
+    let _one_at_a_time = memo
+        .computing
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    // Whoever held it may just have answered this, or messages may have come in.
+    let signature = stats_signature(conn, request.project_ids).map_err(&map_sql)?;
+    if let Some(hit) = memo.get(&key, &signature) {
+        return Ok(copy_stats_subset(&hit, request.keys));
+    }
     let stats = compute(tz_offset)?;
     memo.put(key, signature, &stats);
     Ok(copy_stats_subset(&stats, request.keys))
@@ -484,6 +548,75 @@ mod tests {
             assert_eq!(stats, json!({"total": 1}));
         }
         assert_eq!(runs, 1, "two warm reads recomputed nothing");
+    }
+
+    /// The Overview asks three questions at once that one reading answers.
+    #[test]
+    fn requests_that_arrive_together_share_one_computation() {
+        let memo = StatsMemo::new();
+        let runs = std::sync::atomic::AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let conn = Connection::open_in_memory().expect("memory db");
+                    let stats = project_stats_cached::<rusqlite::Error, _, _>(
+                        &memo,
+                        &conn,
+                        &StatsRequest {
+                            store_path: Path::new("/store.db"),
+                            slug: "slug",
+                            project_ids: &[],
+                            tz_offset: 0,
+                            keys: None,
+                        },
+                        |err| err,
+                        |_| {
+                            runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            Ok(json!({"total": 1}))
+                        },
+                    )
+                    .expect("stats");
+                    assert_eq!(stats, json!({"total": 1}));
+                });
+            }
+        });
+        assert_eq!(runs.into_inner(), 1);
+    }
+
+    #[test]
+    fn prompts_are_read_again_only_when_the_project_or_its_messages_change() {
+        let conn = Connection::open_in_memory().expect("memory db");
+        conn.execute_batch(
+            "CREATE TABLE sessions (project_id INTEGER, last_ts TEXT, message_count INTEGER); \
+             INSERT INTO sessions VALUES (1, '2026-01-01', 3), (2, '2026-01-01', 3);",
+        )
+        .expect("sessions");
+        let memo = StatsMemo::new();
+        let mut reads = 0;
+        let mut ask = |ids: &[i64]| {
+            memo.prompts::<rusqlite::Error>(
+                &conn,
+                ids,
+                |err| err,
+                || {
+                    reads += 1;
+                    Ok(Vec::new())
+                },
+            )
+            .expect("prompts");
+            reads
+        };
+        assert_eq!((ask(&[1]), ask(&[1])), (1, 1));
+        assert_eq!((ask(&[2]), ask(&[1])), (2, 3));
+        conn.execute(
+            "UPDATE sessions SET message_count = 4 WHERE project_id = 1",
+            [],
+        )
+        .expect("a new message");
+        assert_eq!((ask(&[1]), ask(&[1])), (4, 4));
+        memo.invalidate(None);
+        assert_eq!(ask(&[1]), 5, "an alias changes the prices");
     }
 
     #[test]

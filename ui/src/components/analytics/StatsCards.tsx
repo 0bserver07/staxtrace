@@ -8,12 +8,16 @@ import {
   IconTool,
   IconDatabase,
 } from '@tabler/icons-react'
-import type { DashboardStats } from '../../types/api'
-import { formatCost, formatNumber, formatModelName } from '../../services/format'
+import type { DashboardStats, ToolUseStats } from '../../types/api'
+import { formatCost, formatDateRange, formatNumber, formatModelName } from '../../services/format'
 import { useCurrency } from '../../services/currency'
 
 interface StatsCardsProps {
   stats: DashboardStats
+  /** Takes a reading of the whole project, so it comes later. */
+  toolUse?: ToolUseStats
+  /** Said while `toolUse` isn't there. */
+  toolUseMessage?: string
 }
 
 function formatPercent(value: number | null | undefined): string {
@@ -41,31 +45,17 @@ function StatCard({ icon, label, value, sublabel }: StatCardProps) {
   )
 }
 
-export default function StatsCards({ stats }: StatsCardsProps) {
+export default function StatsCards({ stats, toolUse, toolUseMessage }: StatsCardsProps) {
   const { currency } = useCurrency()
   if (!stats?.overview) return null
 
   const tokens = stats.overview.total_tokens ?? { input: 0, output: 0, cache_read: 0, cache_creation: 0 }
   const totalTokens = tokens.input + tokens.output + tokens.cache_read + tokens.cache_creation
-  const interactions = stats.user_interactions ?? {
-    user_commands_analyzed: 0,
-    avg_tools_per_command: 0,
-    total_assistant_steps: 0,
-    percentage_requiring_tools: 0,
-  }
+  const interactions = stats.user_interactions
+  const commands = interactions?.user_commands_analyzed ?? 0
+  const steps = interactions?.total_assistant_steps ?? 0
   const dateRange = stats.overview.date_range ?? { start: '', end: '' }
   const modelsCount = stats.models ? Object.keys(stats.models).length : 0
-
-  // Compute interruption rate from daily stats
-  const dailyEntries = stats.daily_stats ? Object.values(stats.daily_stats) : []
-  const totalCommands = dailyEntries.reduce((sum, d) => sum + (d.user_commands ?? 0), 0)
-  const totalInterrupted = dailyEntries.reduce((sum, d) => sum + (d.interrupted_commands ?? 0), 0)
-  const interruptionRate = totalCommands > 0 ? (totalInterrupted / totalCommands) * 100 : 0
-
-  // Steps per command
-  const stepsPerCommand = interactions.user_commands_analyzed > 0
-    ? interactions.total_assistant_steps / interactions.user_commands_analyzed
-    : 0
 
   // Cache and error stats
   const cache = stats.cache ?? { hit_rate: 0 }
@@ -84,13 +74,13 @@ export default function StatsCards({ stats }: StatsCardsProps) {
         icon={<IconCurrencyDollar size={18} />}
         label="Total Cost"
         value={formatCost(stats.overview.total_cost ?? 0, currency)}
-        sublabel={`${dateRange.start} - ${dateRange.end}`}
+        sublabel={formatDateRange(dateRange.start, dateRange.end)}
       />
       <StatCard
         icon={<IconTerminal2 size={18} />}
         label="Commands"
-        value={formatNumber(interactions.user_commands_analyzed)}
-        sublabel={`Avg ${(interactions.avg_tools_per_command ?? 0).toFixed(1)} tools/cmd`}
+        value={formatNumber(commands)}
+        sublabel={`Avg ${(interactions?.avg_tools_per_command ?? 0).toFixed(1)} tools/cmd`}
       />
       <StatCard
         icon={<IconMessageCircle size={18} />}
@@ -103,30 +93,30 @@ export default function StatsCards({ stats }: StatsCardsProps) {
       <StatCard
         icon={<IconHandStop size={18} />}
         label="Interruption Rate"
-        value={formatPercent(interruptionRate)}
-        sublabel={`${totalInterrupted} of ${totalCommands} commands`}
+        value={formatPercent(interactions?.interruption_rate)}
+        sublabel={`${formatNumber(interactions?.commands_followed_by_interruption ?? 0)} of ${formatNumber(commands)} commands`}
       />
       <StatCard
         icon={<IconRoute size={18} />}
         label="Steps / Command"
-        value={stepsPerCommand.toFixed(1)}
-        sublabel={`${formatNumber(interactions.total_assistant_steps)} total steps`}
+        value={(commands > 0 ? steps / commands : 0).toFixed(1)}
+        sublabel={`${formatNumber(steps)} total steps`}
       />
       <StatCard
         icon={<IconTool size={18} />}
         label="Tool Use Rate"
-        value={formatPercent(interactions.percentage_requiring_tools ?? 0)}
-        sublabel={`${formatNumber(interactions.commands_requiring_tools ?? 0)} cmds with tools`}
+        value={toolUse ? formatPercent(toolUse.percentage_requiring_tools) : '–'}
+        sublabel={
+          toolUse
+            ? `${formatNumber(toolUse.commands_requiring_tools)} cmds with tools`
+            : toolUseMessage
+        }
       />
       <StatCard
         icon={<IconDatabase size={18} />}
         label="Cache Hit Rate"
         value={formatPercent(cache.hit_rate ?? 0)}
-        sublabel={
-          errors.rate != null
-            ? `Error rate: ${formatPercent(errors.rate)}`
-            : undefined
-        }
+        sublabel={`Error rate: ${formatPercent((errors.rate ?? 0) * 100)}`}
       />
     </div>
   )

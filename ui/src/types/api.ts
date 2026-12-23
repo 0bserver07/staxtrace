@@ -148,7 +148,7 @@ export interface JsonlContentResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Message (from /api/messages and messages_page in /api/dashboard-data)
+// Message (from /api/messages)
 // ---------------------------------------------------------------------------
 
 export interface MessageTokens {
@@ -183,7 +183,7 @@ export interface Message {
 }
 
 // ---------------------------------------------------------------------------
-// Paginated messages returned inside DashboardData
+// Paginated messages (GET /api/messages)
 // ---------------------------------------------------------------------------
 
 export interface MessagesPage {
@@ -202,8 +202,10 @@ export interface MessagesPage {
 
 export interface DashboardData {
   statistics: DashboardStats
-  messages_page: MessagesPage
-  message_count: number
+  /** None of the project's agents is among the chosen ones; no statistics then. */
+  filtered?: boolean
+  /** The agents that worked in the project, whatever the filter. */
+  providers: string[]
   is_reindexing: boolean
   config: {
     messages_initial_load: number
@@ -219,26 +221,27 @@ export interface DashboardData {
 // statistics sub-objects
 // ---------------------------------------------------------------------------
 
+/** What the stored summaries know of a project, so it comes at once. */
 export interface DashboardStats {
   overview: OverviewStats
   tools: ToolStats
   sessions: SessionStats
   daily_stats: Record<string, DailyData>
-  hourly_pattern: HourlyPattern
   errors: ErrorStats
   models: Record<string, ModelData>
   user_interactions: UserInteractionStats
   cache: CacheStats
-  // Analytics expansion — optional during rollout (spec §1)
-  session_costs?: SessionCost[]
-  command_costs?: CommandCost[]
-  tool_costs?: Record<string, ToolCost>
-  token_composition?: TokenComposition
-  outliers?: Outliers
-  retry_signals?: RetrySignal[]
-  session_efficiency?: SessionEfficiency[]
-  error_cost?: ErrorCost
-  trends?: Trends
+}
+
+/**
+ * What only a reading of the project's messages tells (GET /api/stats). On a
+ * large project it takes seconds the first time.
+ */
+export interface ProjectStats {
+  daily_stats: Record<string, FullDailyData>
+  hourly_pattern: HourlyPattern
+  user_interactions: UserInteractionStats & ToolUseStats
+  trends: Trends
 }
 
 export interface OverviewStats {
@@ -250,7 +253,7 @@ export interface OverviewStats {
     start: string
     end: string
   }
-  sessions: number
+  total_sessions: number
   message_types: Record<string, number>
   total_tokens: {
     input: number
@@ -263,15 +266,10 @@ export interface OverviewStats {
 
 export interface ToolStats {
   usage_counts: Record<string, number>
-  error_counts: Record<string, number>
-  error_rates: Record<string, number>
 }
 
 export interface SessionStats {
   count: number
-  average_duration_seconds: number
-  average_messages: number
-  sessions_with_errors: number
 }
 
 export interface DailyModelCost {
@@ -295,6 +293,9 @@ export interface DailyData {
     total: number
     by_model: Record<string, DailyModelCost>
   }
+}
+
+export interface FullDailyData extends DailyData {
   user_commands: number
   interrupted_commands: number
   interruption_rate: number
@@ -315,11 +316,9 @@ export interface HourlyPattern {
 
 export interface ErrorStats {
   total: number
+  /** Share of all messages, 0..1. */
   rate: number
-  by_type: Record<string, number>
   by_category: Record<string, number>
-  error_details: unknown[]
-  assistant_details: unknown[]
 }
 
 export interface ModelData {
@@ -330,38 +329,43 @@ export interface ModelData {
   cache_read_tokens: number
 }
 
-export interface CommandDetail {
-  user_message: string
-  user_message_truncated: string
-  timestamp: string
-  session_id: string
-  tools_used: number
-  tool_names: string[]
-  has_tools: boolean
-  assistant_steps: number
-  model: string
-  is_interruption: boolean
-  followed_by_interruption: boolean
-  estimated_tokens: number
-  search_tools_used: number
-}
-
 export interface UserInteractionStats {
-  real_user_messages: number
   user_commands_analyzed: number
-  commands_requiring_tools: number
-  commands_without_tools: number
-  percentage_requiring_tools: number
+  commands_followed_by_interruption: number
+  /** 0..100 */
+  interruption_rate: number
   total_tools_used: number
-  total_search_tools: number
-  search_tool_percentage: number
   total_assistant_steps: number
   avg_tools_per_command: number
-  avg_tools_when_used: number
   avg_steps_per_command: number
-  avg_tokens_per_command: number
-  percentage_steps_with_tools: number
-  command_details: CommandDetail[]
+}
+
+export interface ToolUseStats {
+  commands_requiring_tools: number
+  /** 0..100 */
+  percentage_requiring_tools: number
+}
+
+/** One prompt and what was done for it (GET /api/commands). */
+export interface CommandRow {
+  interaction_id: string
+  session_id: string
+  timestamp: string
+  /** The first 200 characters. */
+  prompt_preview: string
+  cost: number
+  tokens: Partial<MessageTokens>
+  tools_used: number
+  steps: number
+  models_used: string[]
+  had_error: boolean
+}
+
+export interface CommandsPage {
+  commands: CommandRow[]
+  total: number
+  offset: number
+  limit: number
 }
 
 // §D2: shape of /api/tool-distribution — split off /api/dashboard-data so the
@@ -512,8 +516,6 @@ export interface BookmarkListResponse {
 
 // ---------------------------------------------------------------------------
 // v0.6.0 follow-up surfaces — Compare, Yield, Plan, Optimize, Context-budget.
-// These shapes mirror the Python dataclasses returned by the matching routes
-// (`stackunderflow/routes/{compare,yield_route,plan,optimize,context_budget}.py`).
 // Keep them in lockstep with the route response bodies; missing/optional
 // fields are noted inline.
 // ---------------------------------------------------------------------------
@@ -946,29 +948,27 @@ export interface ContextBudget {
 }
 
 // ---------------------------------------------------------------------------
-// Wave 4F — ETL pipeline status (powering the dashboard header badge + the
-// Settings backfill section). Mirrors the response body of `GET /api/etl/status`
-// shipped by Wave 4C.
+// GET /api/etl/status: is everything read, and is somebody reading?
 //
-// Health states:
-//   - live    → caught up; dashboard data reflects the latest events
-//   - syncing → watcher is actively chewing through a backlog
-//   - stale   → no refresh in a while (likely watcher down or no events)
-//   - error   → ETL is in a failure state; user must investigate
-//
-// The badge polls this endpoint every 10s. When the route is missing (Wave 4C
-// hasn't merged), the fetcher surfaces a 404 and the badge renders a disabled
-// "ETL pipeline not ready" state rather than crashing the dashboard.
+//   - live    → every session is in, and new ones are read as they are written
+//   - syncing → sessions are being read, or totals corrected
+//   - stale   → nobody reads new sessions
+//   - error   → the last backfill failed
 // ---------------------------------------------------------------------------
 
 export type EtlHealth = 'live' | 'syncing' | 'stale' | 'error'
 
 export interface EtlWatcherStatus {
-  enabled: boolean
   running: boolean
+  doing: 'reading' | 'correcting' | 'watching' | null
+  // How many of the logs have been looked at, while `doing` is 'reading'.
+  files_read: number | null
+  files: number | null
+  // When the summaries last gained something.
   last_refresh_ts: string | null
   seconds_since_refresh: number | null
-  events_in_last_cycle: number | null
+  // The process that reads.
+  lock_held_by: number | null
 }
 
 export interface EtlMartStatus {
@@ -984,9 +984,7 @@ export interface EtlEventsStatus {
   by_cost_source: Record<string, number>
 }
 
-// Live backfill job — populated by the route module's process-local
-// slot from `stackunderflow.etl.backfill_jobs` while a POST /api/etl/backfill
-// run is in flight, and `null` otherwise.
+// The run that a POST /api/etl/backfill started, while it is under way.
 export interface EtlBackfillJob {
   job_id: string
   started_at: string
@@ -1029,7 +1027,8 @@ export interface EtlStatusResponse {
   marts: Record<string, EtlMartStatus>
   events: EtlEventsStatus
   coverage?: EtlCoverageStatus
-  lag_seconds: number
+  // Events some summary doesn't have yet.
+  events_behind: number
   health: EtlHealth
   current_job: EtlBackfillJob | null
   last_job: EtlCompletedJob | null
@@ -1274,11 +1273,8 @@ export interface LiveWatermarks {
   tool_call_id: number
 }
 
-/** "running" mirrors the etl/status assembler: true / false / "unknown". */
-export type LiveWatcherRunning = boolean | 'unknown'
-
 export interface LiveWatcherStatus {
-  running: LiveWatcherRunning
+  running: boolean
 }
 
 export interface LiveStatsResponse {

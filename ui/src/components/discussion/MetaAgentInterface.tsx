@@ -105,11 +105,12 @@ export default function MetaAgentInterface({
     try {
       const modelList = await ollamaApi.listModels()
       setModels(modelList)
-      setModelsLoaded(true)
       if (modelList.length > 0 && !currentModel && modelList[0]) {
         setCurrentModel(modelList[0].name)
       }
     } catch {
+      setModels([])
+    } finally {
       setModelsLoaded(true)
     }
   }, [currentModel])
@@ -310,6 +311,19 @@ export default function MetaAgentInterface({
       {error && (
         <div className="mx-3 mt-2 px-3 py-2 bg-red-100 dark:bg-red-900/20 border border-red-300 dark:border-red-800 rounded text-xs text-red-700 dark:text-red-400">
           {error}
+        </div>
+      )}
+      {modelsLoaded && models.length === 0 && (
+        <div
+          data-testid="meta-agent-no-models"
+          className="mx-3 mt-2 px-3 py-2 bg-amber-50 dark:bg-amber-900/20 border border-amber-300 dark:border-amber-800 rounded text-xs text-amber-800 dark:text-amber-300"
+        >
+          The chat answers with a model on this computer, through Ollama, and none was found at{' '}
+          <span className="font-mono">localhost:11434</span>. Start Ollama, get a model that can
+          call tools (<span className="font-mono">ollama pull qwen2.5-coder</span>), then press the
+          button above. Ollama runs elsewhere? Set{' '}
+          <span className="font-mono">STAXTRACE_OLLAMA_URL</span> before{' '}
+          <span className="font-mono">stax start</span>.
         </div>
       )}
       <MetaAgentMessageList messages={messages} />

@@ -24,8 +24,12 @@ import type {
   OptimizeResponse,
   ContextBudget,
   EtlStatusResponse,
+  EtlWatcherStatus,
   EtlBackfillResponse,
   EtlHealth,
+  CommandsPage,
+  ProjectStats,
+  ToolDistributionResponse,
   AgentTeamListResponse,
   AgentTeamGraph,
   AgentTeamTranscriptResponse,
@@ -185,6 +189,45 @@ export async function getDashboardData(
   const params = new URLSearchParams({ timezone_offset: String(timezoneOffset) })
   buildFilterParams(params, filters)
   return fetchJson(`${BASE}/dashboard-data?${params}`)
+}
+
+/** The statistics that take a reading of the whole project. */
+export async function getProjectStats(filters?: FilterParams): Promise<ProjectStats> {
+  const params = new URLSearchParams({ timezone_offset: String(localTzOffset()), days: '0' })
+  for (const part of ['daily_stats', 'hourly_pattern', 'user_interactions', 'trends']) {
+    params.append('include', part)
+  }
+  buildFilterParams(params, { providers: filters?.providers })
+  return fetchJson(`${BASE}/stats?${params}`)
+}
+
+/** How many prompts used no tool, one tool, two… */
+export async function getToolDistribution(filters?: FilterParams): Promise<ToolDistributionResponse> {
+  const params = new URLSearchParams({ timezone_offset: String(localTzOffset()) })
+  buildFilterParams(params, filters)
+  return fetchJson(`${BASE}/tool-distribution?${params}`)
+}
+
+/** `/api/cost-data`: what the Cost tab shows, and the sessions' efficiency. */
+export async function getCostData<T>(models: string[], range?: '7d' | '30d' | 'all'): Promise<T> {
+  return fetchJson(`${BASE}/cost-data${buildCostDataQuery(models, range, localTzOffset())}`)
+}
+
+export type CommandSort = 'time' | 'cost' | 'tokens' | 'tools' | 'steps'
+
+/** The project's prompts, sorted and paged by the server. */
+export async function getCommands(
+  query: { sort: CommandSort; order: 'asc' | 'desc'; offset: number; limit: number },
+  filters?: FilterParams,
+): Promise<CommandsPage> {
+  const params = new URLSearchParams({
+    sort: query.sort,
+    order: query.order,
+    offset: String(query.offset),
+    limit: String(query.limit),
+  })
+  buildFilterParams(params, filters)
+  return fetchJson(`${BASE}/commands?${params}`)
 }
 
 // Messages
@@ -347,8 +390,15 @@ export async function getCommandsDaily(logPath?: string): Promise<CommandDailyRe
 //  * #24 — a windowed range ('7d' | '30d') becomes `range=`, letting the
 //    server window the tool_costs block off tool_mart; 'all' is the default
 //    and is omitted, keeping cache keys/URLs stable for the common case.
-export function buildCostDataQuery(models: string[], range?: '7d' | '30d' | 'all'): string {
+//  * the offset from UTC goes along when there is one, the same for every
+//    question about a project, so that one reading of it answers them all.
+export function buildCostDataQuery(
+  models: string[],
+  range?: '7d' | '30d' | 'all',
+  tzOffsetMinutes = 0,
+): string {
   const params = new URLSearchParams()
+  if (tzOffsetMinutes) params.set('timezone_offset', String(tzOffsetMinutes))
   for (const m of models) {
     if (m && m.trim()) params.append('model', m.toLowerCase().trim())
   }
@@ -425,8 +475,10 @@ export type OptimizePeriod = 'today' | '7days' | '30days' | 'month' | 'all'
 export async function getCompare(
   period: ComparePeriod = 'month',
   filters?: FilterParams,
+  project?: string,
 ): Promise<CompareResponse> {
   const params = new URLSearchParams({ period })
+  if (project) params.set('project', project)
   // /api/compare accepts a single `provider` (not list) — pick the first
   // active filter value. Multi-provider filtering is done client-side on
   // the resulting rows so the user can still narrow Compare to "claude +
@@ -454,15 +506,10 @@ export async function getCostByProvider(
 
 export async function getYield(
   period: YieldPeriod = 'week',
-  filters?: FilterParams,
+  project?: string,
 ): Promise<YieldResponse> {
   const params = new URLSearchParams({ period })
-  // /api/yield accepts repeated `?project=` — provider isn't on the route
-  // contract, but project filter would be redundant since the dashboard
-  // already scopes to one project. We pass providers via a custom param the
-  // route doesn't read, which is harmless; client-side row filter does the
-  // narrow.
-  buildFilterParams(params, filters)
+  if (project) params.set('project', project)
   return fetchJson(`${BASE}/yield?${params}`)
 }
 
@@ -683,38 +730,30 @@ export function etlHealthColor(health: EtlHealth): {
   }
 }
 
-/**
- * Compact secondary text for the badge — hidden under 600px (CSS); always
- * rendered for screen readers via aria-label.
- */
+/** What the status chip says. */
 export function formatEtlBadgeText(status: EtlStatusResponse): string {
-  const { health, lag_seconds, watcher, events, last_job } = status
+  const { health, events_behind, watcher, last_job } = status
   switch (health) {
     case 'live':
-      return `Live (synced ${formatLagDuration(watcher.seconds_since_refresh ?? lag_seconds)} ago)`
-    case 'syncing': {
-      // backlog estimate: events in last cycle + max_id - sum of watermarks?
-      // The route ships `events_in_last_cycle` directly; that's the friendliest
-      // number to surface.
-      const behind = watcher.events_in_last_cycle
-      return `Syncing (${behind} event${behind === 1 ? '' : 's'} behind)`
-    }
+      return watcher.seconds_since_refresh == null
+        ? 'Live'
+        : `Live · updated ${formatLagDuration(watcher.seconds_since_refresh)} ago`
+    case 'syncing':
+      if (watcher.doing === 'reading') return `Reading sessions: ${filesRead(watcher)}`
+      if (watcher.doing === 'correcting') return 'Checking stored totals'
+      return `Adding up ${events_behind.toLocaleString()} replies`
     case 'stale':
-      return `Stale by ${formatLagDuration(lag_seconds)}`
+      return 'New sessions are not being read'
     case 'error':
-      // A recent backfill failure is a more specific (and more
-      // actionable) message than the generic ETL error. The assembler
-      // escalates ``health`` to ``error`` while the failed last_job
-      // is inside its TTL window, so this branch handles both the
-      // dead-watcher case and the failed-backfill case.
-      if (last_job?.status === 'failed') {
-        return `Backfill failed (job ${last_job.job_id.slice(0, 8)}…)`
-      }
-      return 'ETL error — see /etl/status'
+      return last_job
+        ? `Checking the totals failed (job ${last_job.job_id.slice(0, 8)}…)`
+        : 'Checking the totals failed'
   }
-  // Defensive — TS exhaustiveness already catches missing branches above, but
-  // an unexpected runtime value should not crash the badge.
-  return `Unknown (${events.total} events)`
+}
+
+/** "1,234 of 9,368 files" */
+export function filesRead(watcher: EtlWatcherStatus): string {
+  return `${(watcher.files_read ?? 0).toLocaleString()} of ${(watcher.files ?? 0).toLocaleString()} files`
 }
 
 // ---------------------------------------------------------------------------

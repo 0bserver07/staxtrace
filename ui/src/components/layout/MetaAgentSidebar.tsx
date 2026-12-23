@@ -56,7 +56,7 @@ export default function MetaAgentSidebar({
       const w = window.innerWidth
       if (w < 768) setState(HIDDEN)
       else if (state === HIDDEN) {
-        setState(_readPersisted() || (w >= 1280 ? EXPANDED : COLLAPSED))
+        setState(_readPersisted() || COLLAPSED)
       } else {
         // Pick up persisted-state changes triggered by the header toggle.
         const persisted = _readPersisted()

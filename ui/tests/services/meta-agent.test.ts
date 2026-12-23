@@ -317,11 +317,8 @@ test('buildToolSummary: returns empty when result is pending or unmappable', () 
 // MetaAgentSidebar — _resolveInitialState
 // ---------------------------------------------------------------------------
 
-test('sidebar state: large viewport defaults to expanded', () => {
-  assert.equal(_resolveInitialState(null, 1440), 'expanded')
-})
-
-test('sidebar state: medium viewport defaults to collapsed', () => {
+test('sidebar state: folded until it is opened', () => {
+  assert.equal(_resolveInitialState(null, 1440), 'collapsed')
   assert.equal(_resolveInitialState(null, 1024), 'collapsed')
 })
 

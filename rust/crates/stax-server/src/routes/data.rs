@@ -38,14 +38,6 @@
 //! and all of it is in-place mutation of the payload, so the order is the
 //! contract: cap `daily_stats` → strip the heavy blocks → currency → `include`
 //! filter. `currency` is stamped **before** the filter and always survives it.
-//!
-//! The memo (`routes/cost.py::_project_stats_cached`, an LRU keyed on
-//! `(store, slug, tz, ids)` with an ingest signature) is **not** ported. It is a
-//! pure latency device: it returns a deep copy of the same payload the pipeline
-//! produces, and its signature moves the moment ingest writes, so it can never
-//! serve a different answer. Recorded as DIV-055 rather than reproduced,
-//! because reproducing it would mean holding multi-megabyte payloads in a
-//! process the campaign has not yet measured for memory.
 
 use std::collections::BTreeSet;
 
@@ -57,7 +49,7 @@ use rusqlite::Connection;
 use serde_json::{Map, Value};
 use stax_etl::pricing::Tokens;
 use stax_etl::pricing::costs::PricingEngine;
-use stax_etl::stats::aggregator::{Neumaier, PyNum, round_py};
+use stax_etl::stats::aggregator::{PyNum, round_py};
 
 use crate::currency::active_currency_payload;
 use crate::json::{HandlerResult, HttpError, JsonBody, join_failure, validation_422};
@@ -135,6 +127,7 @@ async fn get_stats(State(state): State<AppState>, RawQuery(raw): RawQuery) -> Ha
         Err(err) => return Ok(validation_422(&err)),
     };
     let include = query.opt_list("include");
+    let provider_filter = normalise_filter(query.opt_list("provider"));
 
     // `_require_project()` — note the truthiness: an EMPTY log path is falsy in
     // Python and 400s exactly like an unset one.
@@ -144,10 +137,16 @@ async fn get_stats(State(state): State<AppState>, RawQuery(raw): RawQuery) -> Ha
     };
 
     let worker = state.clone();
-    let payload =
-        tokio::task::spawn_blocking(move || compute_stats(&worker, &log_path, timezone_offset))
-            .await
-            .map_err(|err| join_failure(&err))??;
+    let payload = tokio::task::spawn_blocking(move || {
+        let conn = worker.connect().map_err(|err| any_500(&err))?;
+        let project_ids = filtered_project_ids(&conn, &log_path, provider_filter.as_ref())?;
+        if project_ids.is_empty() {
+            return Ok(Value::Object(Map::new()));
+        }
+        project_statistics(&worker, &conn, &log_path, &project_ids, timezone_offset)
+    })
+    .await
+    .map_err(|err| join_failure(&err))??;
 
     let mut stats = payload;
 
@@ -190,52 +189,32 @@ async fn get_stats(State(state): State<AppState>, RawQuery(raw): RawQuery) -> Ha
     Ok(JsonBody::ok(stats))
 }
 
-/// The blocking body: resolve the slug, then run the pipeline.
-fn compute_stats(state: &AppState, log_path: &str, tz_offset: i64) -> Result<Value, HttpError> {
-    let conn = state
-        .connect()
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    let slug = std::path::Path::new(log_path)
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    let project_ids = project_ids_for_slug(&conn, &slug)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    if project_ids.is_empty() {
-        // `_get_project_rows` raises this exact string, em-dash included.
-        return Err(HttpError::not_found(format!(
-            "Project '{slug}' not found in store — try /api/refresh first"
-        )));
-    }
-    let engine = crate::pricing::engine(&conn, state.package_dir())
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    // `stats = _project_stats_cached(conn, project_ids=…, slug=slug,
-    //  tz_offset=timezone_offset)` — `data.py` line 245, with `keys=None`
-    // because `/api/stats` needs every top-level key. DIV-055: this is the one
-    // endpoint where the reference was faster, and the memo is why. The clamp
-    // lives inside `project_stats_cached`, exactly as `_clamp_tz_offset` lives
-    // inside `_project_stats_cached`, so it reaches the key AND the call.
+/// The full statistics of a project: every message of it read, unless the same
+/// question was answered before and nothing has been added since.
+fn project_statistics(
+    state: &AppState,
+    conn: &Connection,
+    log_path: &str,
+    project_ids: &[i64],
+    tz_offset: i64,
+) -> Result<Value, HttpError> {
+    let engine = crate::pricing::engine(conn, state.package_dir()).map_err(|err| any_500(&err))?;
     stats_memo::project_stats_cached(
         state.stats_memo(),
-        &conn,
+        conn,
         &stats_memo::StatsRequest {
             store_path: state.store_path(),
-            slug: &slug,
-            project_ids: &project_ids,
+            slug: &slug_of(log_path),
+            project_ids,
             tz_offset,
             keys: None,
         },
-        |err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        sql_500,
         |tz_offset| {
-            stax_etl::stats::dataset::project_stats(&conn, &project_ids, tz_offset, &engine)
-                .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+            stax_etl::stats::dataset::project_stats(conn, project_ids, tz_offset, &engine)
+                .map_err(|err| any_500(&err))
         },
     )
-}
-
-/// `queries.get_projects_by_slug` → the id list, in row order.
-fn project_ids_for_slug(conn: &Connection, slug: &str) -> rusqlite::Result<Vec<i64>> {
-    let mut stmt = conn.prepare("SELECT id FROM projects WHERE slug = ?")?;
-    stmt.query_map([slug], |row| row.get(0))?.collect()
 }
 
 /// `_cap_daily_stats` — keep the most recent `days` date keys.
@@ -369,14 +348,19 @@ struct ProjectRow {
     provider: Option<String>,
 }
 
+/// The project a log path names: its last part.
+fn slug_of(log_path: &str) -> String {
+    std::path::Path::new(log_path)
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+}
+
 /// `_get_project_rows` — `queries.get_projects_by_slug`, 404 when empty.
 ///
 /// The 404 string carries an em-dash, and the HTTP writer is
 /// `ensure_ascii=False`, so it reaches the wire as three raw UTF-8 bytes.
 fn project_rows(conn: &Connection, log_path: &str) -> Result<Vec<ProjectRow>, HttpError> {
-    let slug = std::path::Path::new(log_path)
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let slug = slug_of(log_path);
     let mut stmt = conn
         .prepare("SELECT id, provider FROM projects WHERE slug = ?")
         .map_err(sql_500)?;
@@ -666,48 +650,6 @@ fn tool_mart_calls_for_project(
         .collect())
 }
 
-/// `mart_queries.mart_has_command_day_rows`.
-fn mart_has_command_day_rows(conn: &Connection) -> rusqlite::Result<bool> {
-    if !table_exists(conn, "command_day_mart")? {
-        return Ok(false);
-    }
-    let mut stmt = conn.prepare("SELECT 1 FROM command_day_mart LIMIT 1")?;
-    let mut rows = stmt.query([])?;
-    Ok(rows.next()?.is_some())
-}
-
-/// `mart_queries.command_count_in_window`.
-fn command_count_in_window(
-    conn: &Connection,
-    project_ids: &[i64],
-    day_from: Option<&str>,
-    day_to: Option<&str>,
-) -> rusqlite::Result<i64> {
-    if project_ids.is_empty() || !table_exists(conn, "command_day_mart")? {
-        return Ok(0);
-    }
-    let mut sql = format!(
-        "SELECT COALESCE(SUM(command_count), 0) AS c FROM command_day_mart WHERE project_id IN ({})",
-        std::iter::repeat_n("?", project_ids.len())
-            .collect::<Vec<_>>()
-            .join(",")
-    );
-    let mut params: Vec<rusqlite::types::Value> =
-        project_ids.iter().map(|id| (*id).into()).collect();
-    if let Some(day) = day_from.filter(|d| !d.is_empty()) {
-        sql.push_str(" AND day >= ?");
-        params.push(day.to_owned().into());
-    }
-    if let Some(day) = day_to.filter(|d| !d.is_empty()) {
-        sql.push_str(" AND day <= ?");
-        params.push(day.to_owned().into());
-    }
-    let mut stmt = conn.prepare(&sql)?;
-    stmt.query_row(rusqlite::params_from_iter(params), |row| {
-        Ok(row.get::<_, Option<i64>>(0)?.unwrap_or(0))
-    })
-}
-
 // ── GET /api/dashboard-data ──────────────────────────────────────────────────
 
 async fn get_dashboard_data(
@@ -725,7 +667,7 @@ async fn get_dashboard_data(
     let log_path = require_project(&state)?;
 
     let worker = state.clone();
-    let outcome = tokio::task::spawn_blocking(move || {
+    let (providers, statistics) = tokio::task::spawn_blocking(move || {
         dashboard_statistics(
             &worker,
             &log_path,
@@ -737,166 +679,80 @@ async fn get_dashboard_data(
     .await
     .map_err(|err| join_failure(&err))??;
 
-    let currency = active_currency_payload(&state.config().currency);
-
-    // The provider-excluded early return is a DIFFERENT literal from the normal
-    // body: its `messages_page` is a four-key dict (no `total_pages` /
-    // `start_index` / `end_index`), it carries `"filtered": true`, and its key
-    // order puts `currency` before `filtered`. Reproduced literally.
-    let Dashboard::Payload {
-        messages,
-        statistics,
-    } = outcome
-    else {
-        let mut page = Map::new();
-        page.insert("messages".to_owned(), Value::Array(Vec::new()));
-        page.insert("page".to_owned(), Value::from(1));
-        page.insert("per_page".to_owned(), Value::from(50));
-        page.insert("total".to_owned(), Value::from(0));
-
-        let mut body = Map::new();
-        body.insert("statistics".to_owned(), Value::Object(Map::new()));
-        body.insert("messages_page".to_owned(), Value::Object(page));
-        body.insert("message_count".to_owned(), Value::from(0));
-        body.insert(
-            "is_reindexing".to_owned(),
-            Value::Bool(state.is_reindexing()),
-        );
-        body.insert("config".to_owned(), config_block(&state));
-        body.insert("currency".to_owned(), currency);
-        body.insert("filtered".to_owned(), Value::Bool(true));
-        return Ok(JsonBody::ok(Value::Object(body)));
-    };
-
-    // `first_page = get_paginated_messages(messages, page=1, per_page=50)`.
-    // On the mart path `messages` is `[]` by construction (§A3: dashboard-data
-    // only ever exposed the first 50 and the marts do not carry message rows),
-    // so this is the empty envelope — including the page-0 / negative
-    // start_index shape `services::messages` documents.
-    let message_count = i64::try_from(messages.len()).unwrap_or(i64::MAX);
-    let first_page = messages_api::get_paginated_messages(messages, 1, 50);
-
     let mut body = Map::new();
-    body.insert("statistics".to_owned(), statistics);
-    body.insert("messages_page".to_owned(), first_page);
-    body.insert("message_count".to_owned(), Value::from(message_count));
+    if statistics.is_none() {
+        body.insert("filtered".to_owned(), Value::Bool(true));
+    }
+    body.insert(
+        "statistics".to_owned(),
+        Value::Object(statistics.unwrap_or_default()),
+    );
+    body.insert("providers".to_owned(), Value::from(providers));
     body.insert(
         "is_reindexing".to_owned(),
         Value::Bool(state.is_reindexing()),
     );
     body.insert("config".to_owned(), config_block(&state));
-    // `_apply_currency_to_stats` returns the payload UNCHANGED at rate 1.0, and
-    // DIV-052 records that the non-USD branch is unreachable — so the deep-copy
-    // + `_convert_in_place` walk is recorded, not ported.
-    body.insert("currency".to_owned(), currency);
+    body.insert(
+        "currency".to_owned(),
+        active_currency_payload(&state.config().currency),
+    );
     Ok(JsonBody::ok(Value::Object(body)))
 }
 
-/// What the blocking body of `/api/dashboard-data` produced.
+/// The agents that worked in the project, all of them whatever the filter, and
+/// its statistics (`None` when the filter leaves no agent).
 ///
-/// The provider-excluded early return is a wholly different body shape — a
-/// four-key `messages_page`, an empty `statistics`, a `filtered` flag — so it is
-/// signalled as its own variant rather than smuggled through as an empty
-/// payload the caller has to detect.
-enum Dashboard {
-    /// The normal body's two moving parts.
-    Payload {
-        messages: Vec<Value>,
-        statistics: Value,
-    },
-    /// `if provider_filter is not None and not project_ids:`.
-    ProviderExcluded,
-}
-
-/// The blocking body of `/api/dashboard-data`.
+/// The statistics are what the stored summaries know, so they come at once on
+/// any project. What only a reading of the messages can tell (the hours of the
+/// day, errors and interruptions per day, how many prompts used a tool) is left
+/// out and is in `/api/stats`.
 fn dashboard_statistics(
     state: &AppState,
     log_path: &str,
     timezone_offset: i64,
     provider_filter: Option<&BTreeSet<String>>,
     model_filter: Option<&BTreeSet<String>>,
-) -> Result<Dashboard, HttpError> {
+) -> Result<(Vec<String>, Option<Map<String, Value>>), HttpError> {
     let conn = state.connect().map_err(|err| any_500(&err))?;
+    let mut providers: Vec<String> = project_rows(&conn, log_path)?
+        .into_iter()
+        .filter_map(|row| row.provider)
+        .collect();
+    providers.sort();
     let project_ids = filtered_project_ids(&conn, log_path, provider_filter)?;
-    if provider_filter.is_some() && project_ids.is_empty() {
-        return Ok(Dashboard::ProviderExcluded);
+    if project_ids.is_empty() {
+        return Ok((providers, None));
     }
 
-    // The memo (`_DASHBOARD_CACHE`, an 8-entry LRU keyed `(slug, tz)` against a
-    // `(MAX(last_ts), SUM(message_count))` sessions signature) is NOT ported —
-    // the same call DIV-055 recorded for `/api/stats`. It is a pure latency
-    // device: the hit path recomputes `is_reindexing`, `config`, the currency
-    // stamp and the model filter from scratch, so a hit and a miss produce the
-    // same bytes, and the signature moves the instant ingest writes. Recorded as
-    // DIV-122 rather than reproduced, because reproducing it means holding
-    // multi-megabyte payloads in a process nothing has measured for memory.
-    let mart_ready = !project_ids.is_empty()
-        && project_ids
-            .iter()
-            .try_fold(true, |acc, pid| {
-                mart_has_project_row(&conn, *pid).map(|ok| acc && ok)
-            })
-            .map_err(sql_500)?;
-
-    let engine = crate::pricing::engine(&conn, state.package_dir()).map_err(|err| any_500(&err))?;
-    let (messages, mut stats) = if mart_ready {
-        // `model_filter=None` — Python passes None here explicitly "for parity"
-        // and applies the model filter to the finished `models` map below, so a
-        // cached and an uncached payload filter identically.
-        let stats = stats_from_marts(&conn, &project_ids, provider_filter, None, None, &engine)
-            .map_err(sql_500)?;
-        // `messages = []` — §A3: dashboard-data only ever exposed the first 50,
-        // and the marts carry no message rows.
-        (Vec::new(), stats)
+    let mart_ready = project_ids
+        .iter()
+        .try_fold(true, |acc, pid| {
+            mart_has_project_row(&conn, *pid).map(|ok| acc && ok)
+        })
+        .map_err(sql_500)?;
+    let stats = if mart_ready {
+        let engine =
+            crate::pricing::engine(&conn, state.package_dir()).map_err(|err| any_500(&err))?;
+        stats_from_marts(&conn, &project_ids, provider_filter, &engine).map_err(sql_500)?
     } else {
-        // NOTE: `queries.get_project_stats` is called WITHOUT the tz clamp here
-        // — `_project_stats_cached` is not in this path, so a `timezone_offset`
-        // of 99999 reaches the aggregator raw. `/api/stats` and `/api/cost-data`
-        // both clamp. Bug-for-bug; filed as DIV-124.
-        stax_etl::stats::dataset::get_project_stats_with(
-            &conn,
-            &project_ids,
-            timezone_offset,
-            &engine,
-        )
-        .map_err(|err| any_500(&err))?
+        project_statistics(state, &conn, log_path, &project_ids, timezone_offset)?
     };
 
-    // §A3 + §D1 + §D2 — the lean-payload trims, in Python's order.
-    let mut lean = Map::new();
-    if let Value::Object(map) = &mut stats {
-        for (key, value) in std::mem::take(map) {
-            if COST_KEYS.contains(&key.as_str()) {
-                continue;
-            }
-            lean.insert(key, value);
-        }
-    }
-    if let Some(Value::Object(ui)) = lean.get("user_interactions") {
-        let trimmed: Map<String, Value> = ui
-            .iter()
-            .filter(|(key, _)| {
-                key.as_str() != "command_details" && key.as_str() != "tool_count_distribution"
-            })
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        lean.insert("user_interactions".to_owned(), Value::Object(trimmed));
+    let mut lean = match stats {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    lean.retain(|key, _| !COST_KEYS.contains(&key.as_str()));
+    if let Some(Value::Object(ui)) = lean.get_mut("user_interactions") {
+        ui.retain(|key, _| key != "command_details" && key != "tool_count_distribution");
     }
     if let Some(filter) = model_filter
-        && let Some(Value::Object(models)) = lean.get("models")
+        && let Some(Value::Object(models)) = lean.get_mut("models")
     {
-        let kept: Map<String, Value> = models
-            .iter()
-            .filter(|(key, _)| filter.contains(&key.to_lowercase()))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        lean.insert("models".to_owned(), Value::Object(kept));
+        models.retain(|key, _| filter.contains(&key.to_lowercase()));
     }
-
-    Ok(Dashboard::Payload {
-        messages,
-        statistics: Value::Object(lean),
-    })
+    Ok((providers, Some(lean)))
 }
 
 // ── the mart-backed statistics block ─────────────────────────────────────────
@@ -1114,24 +970,9 @@ fn errors_block_from_marts(rows: &[Option<Map<String, Value>>]) -> Value {
     Value::Object(block)
 }
 
-/// `_user_interactions_from_mart`.
-///
-/// The `if not merged_row:` branch is ONE key, and the value of that key depends
-/// on whether a window was active — `0 if windowed_commands is None else
-/// windowed_commands`. The rates all guard on `if commands`, and each guard's
-/// fallback is a float (`0.0`), while the counts stay ints.
-fn user_interactions_from_mart(
-    merged: Option<&Map<String, Value>>,
-    windowed_commands: Option<i64>,
-) -> Value {
+/// The prompts of a project, and what was done for them.
+fn user_interactions_from_mart(merged: Option<&Map<String, Value>>) -> Value {
     let mut block = Map::new();
-    if merged.is_none() {
-        block.insert(
-            "user_commands_analyzed".to_owned(),
-            Value::from(windowed_commands.unwrap_or(0)),
-        );
-        return Value::Object(block);
-    }
     let commands = mart_int(merged, "total_commands");
     let int_followed = mart_int(merged, "total_commands_followed_by_interruption");
     let cmd_tools = mart_int(merged, "total_command_tools");
@@ -1144,10 +985,7 @@ fn user_interactions_from_mart(
             round_py(numerator as f64 / commands as f64 * scale, digits)
         }
     };
-    block.insert(
-        "user_commands_analyzed".to_owned(),
-        Value::from(windowed_commands.unwrap_or(commands)),
-    );
+    block.insert("user_commands_analyzed".to_owned(), Value::from(commands));
     block.insert(
         "commands_followed_by_interruption".to_owned(),
         Value::from(int_followed),
@@ -1169,142 +1007,61 @@ fn user_interactions_from_mart(
     Value::Object(block)
 }
 
-/// `mart_queries.daily_mart_to_overview`.
-///
-/// Two branches. With a `project_mart` row the lifetime totals are trusted
-/// wholesale; without one, everything is summed off the daily rows — and there
-/// `cost = sum(float(...) for r in rows)` is a **`sum()`**, so it is
-/// Neumaier-compensated AND it returns the *int* `0` on an empty sequence
-/// (DIV-057). The `/api/dashboard-data` gate guarantees a mart row, so the
-/// fallback is unreachable from this route; it is ported because the function is
-/// shared in Python and a missing branch is a hole waiting for the next caller.
-fn daily_mart_to_overview(
-    rows: &[DailyRow],
-    project_mart_row: Option<&Map<String, Value>>,
-) -> Value {
+/// The lifetime totals of a project, from its summary row.
+fn overview_from_mart(row: Option<&Map<String, Value>>) -> Value {
+    let ints = |fields: &[(&str, &str)]| -> Value {
+        Value::Object(
+            fields
+                .iter()
+                .map(|(key, column)| ((*key).to_owned(), Value::from(mart_int(row, column))))
+                .collect(),
+        )
+    };
+    let text = |key: &str| row.and_then(|row| row.get(key)).cloned();
+    let cost = row
+        .and_then(|row| row.get("total_cost_usd"))
+        .and_then(Value::as_f64);
+    let mut range = Map::new();
+    range.insert("start".to_owned(), text("first_ts").unwrap_or_default());
+    range.insert("end".to_owned(), text("last_ts").unwrap_or_default());
+
     let mut out = Map::new();
-    if let Some(row) = project_mart_row {
-        let mut tokens = Map::new();
-        tokens.insert(
-            "input".to_owned(),
-            Value::from(mart_int(Some(row), "total_input_tokens")),
-        );
-        tokens.insert(
-            "output".to_owned(),
-            Value::from(mart_int(Some(row), "total_output_tokens")),
-        );
-        tokens.insert(
-            "cache_read".to_owned(),
-            Value::from(mart_int(Some(row), "total_cache_read")),
-        );
-        tokens.insert(
-            "cache_creation".to_owned(),
-            Value::from(mart_int(Some(row), "total_cache_create")),
-        );
-        let mut range = Map::new();
-        // `.get("first_ts")` with NO `or` — a NULL stays `None`, i.e. JSON null.
-        range.insert(
-            "start".to_owned(),
-            row.get("first_ts").cloned().unwrap_or(Value::Null),
-        );
-        range.insert(
-            "end".to_owned(),
-            row.get("last_ts").cloned().unwrap_or(Value::Null),
-        );
-        let mut types = Map::new();
-        for (json_key, column) in [
+    out.insert(
+        "total_tokens".to_owned(),
+        ints(&[
+            ("input", "total_input_tokens"),
+            ("output", "total_output_tokens"),
+            ("cache_read", "total_cache_read"),
+            ("cache_creation", "total_cache_create"),
+        ]),
+    );
+    out.insert("total_cost".to_owned(), Value::from(cost.unwrap_or(0.0)));
+    out.insert("date_range".to_owned(), Value::Object(range));
+    out.insert(
+        "total_messages".to_owned(),
+        Value::from(mart_int(row, "total_messages")),
+    );
+    out.insert(
+        "total_sessions".to_owned(),
+        Value::from(mart_int(row, "total_sessions")),
+    );
+    out.insert(
+        "message_types".to_owned(),
+        ints(&[
             ("user", "total_user_messages"),
             ("assistant", "total_assistant_messages"),
             ("tool_use", "total_tool_use_messages"),
             ("tool_result", "total_tool_result_messages"),
-        ] {
-            types.insert(
-                json_key.to_owned(),
-                Value::from(mart_int(Some(row), column)),
-            );
-        }
-        out.insert("total_tokens".to_owned(), Value::Object(tokens));
-        // `float(... or 0.0)` — always a float, even when the column is an int 0.
-        out.insert(
-            "total_cost".to_owned(),
-            Value::from(
-                row.get("total_cost_usd")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0),
-            ),
-        );
-        out.insert("date_range".to_owned(), Value::Object(range));
-        out.insert(
-            "total_messages".to_owned(),
-            Value::from(mart_int(Some(row), "total_messages")),
-        );
-        out.insert(
-            "total_sessions".to_owned(),
-            Value::from(mart_int(Some(row), "total_sessions")),
-        );
-        out.insert("message_types".to_owned(), Value::Object(types));
-        return Value::Object(out);
-    }
-
-    let mut tokens = Map::new();
-    tokens.insert(
-        "input".to_owned(),
-        Value::from(rows.iter().map(|r| r.input_tokens).sum::<i64>()),
+        ]),
     );
-    tokens.insert(
-        "output".to_owned(),
-        Value::from(rows.iter().map(|r| r.output_tokens).sum::<i64>()),
-    );
-    tokens.insert(
-        "cache_read".to_owned(),
-        Value::from(rows.iter().map(|r| r.cache_read).sum::<i64>()),
-    );
-    tokens.insert(
-        "cache_creation".to_owned(),
-        Value::from(rows.iter().map(|r| r.cache_create).sum::<i64>()),
-    );
-    let mut cost = Neumaier::default();
-    for row in rows {
-        cost.add(row.cost_usd);
-    }
-    // `sorted({r["day"] for r in rows if r.get("day")})` — a SET, so duplicate
-    // days collapse before the sort.
-    let days: BTreeSet<&str> = rows
-        .iter()
-        .filter_map(|r| r.day.as_deref())
-        .filter(|d| !d.is_empty())
-        .collect();
-    let mut range = Map::new();
-    range.insert(
-        "start".to_owned(),
-        days.iter().next().map_or(Value::Null, |d| Value::from(*d)),
-    );
-    range.insert(
-        "end".to_owned(),
-        days.iter()
-            .next_back()
-            .map_or(Value::Null, |d| Value::from(*d)),
-    );
-    out.insert("total_tokens".to_owned(), Value::Object(tokens));
-    // `sum()` over an EMPTY generator is the int 0, so this key is `0` and not
-    // `0.0` on a project with no daily rows. DIV-057, visible in the JSON.
-    out.insert("total_cost".to_owned(), cost.finish_pynum().to_json());
-    out.insert("date_range".to_owned(), Value::Object(range));
-    out.insert(
-        "total_messages".to_owned(),
-        Value::from(rows.iter().map(|r| r.message_count).sum::<i64>()),
-    );
-    out.insert("total_sessions".to_owned(), Value::from(0));
-    out.insert("message_types".to_owned(), Value::Object(Map::new()));
     Value::Object(out)
 }
 
-/// `mart_queries.daily_mart_by_day` — the date-keyed `daily_stats` block.
+/// The days of a project, each with its messages, tokens and cost, the cost by
+/// model split the way the full statistics split it.
 ///
-/// Every accumulation here is an explicit `+=`, not `sum()`, so none of it is
-/// compensated. Bucket insertion order is first-appearance across the
-/// concatenated per-project queries, each of which is `ORDER BY day`.
-fn daily_mart_by_day(rows: &[DailyRow]) -> Value {
+/// Days come in the order they first appear, which is the order of the rows.
+fn daily_mart_by_day(rows: &[DailyRow], engine: &PricingEngine) -> Value {
     let mut order: Vec<String> = Vec::new();
     let mut buckets: Vec<DayBucket> = Vec::new();
     for row in rows {
@@ -1327,13 +1084,36 @@ fn daily_mart_by_day(rows: &[DailyRow]) -> Value {
         bucket.cache_creation += row.cache_create;
         bucket.messages += row.message_count;
         bucket.sessions += row.session_count;
-        // `model = r.get("model") or ""` / `if model:` — a NULL model
-        // contributes to the day's TOTAL but not to its by_model breakdown.
-        if let Some(model) = row.model.as_deref().filter(|m| !m.is_empty()) {
-            match bucket.by_model.iter_mut().find(|(name, _)| name == model) {
-                Some(entry) => entry.1 += row.cost_usd,
-                None => bucket.by_model.push((model.to_owned(), row.cost_usd)),
+        // A row without a model counts in the day's total only.
+        let Some(model) = row.model.as_deref().filter(|m| !m.is_empty()) else {
+            continue;
+        };
+        let parts = engine.compute_cost(
+            &Tokens::new(
+                row.input_tokens,
+                row.output_tokens,
+                row.cache_create,
+                row.cache_read,
+            ),
+            model,
+            row.speed.as_deref().unwrap_or_default(),
+            day,
+        );
+        let costs = match bucket.by_model.iter_mut().find(|(name, _)| name == model) {
+            Some((_, costs)) => costs,
+            None => {
+                bucket.by_model.push((model.to_owned(), [0.0; 5]));
+                &mut bucket.by_model.last_mut().expect("just pushed").1
             }
+        };
+        for (sum, part) in costs.iter_mut().zip([
+            parts.input_cost,
+            parts.output_cost,
+            parts.cache_creation_cost,
+            parts.cache_read_cost,
+            row.cost_usd,
+        ]) {
+            *sum += part;
         }
     }
 
@@ -1344,7 +1124,7 @@ fn daily_mart_by_day(rows: &[DailyRow]) -> Value {
     Value::Object(out)
 }
 
-/// One `daily_stats` entry, in `daily_mart_by_day`'s literal key order.
+/// One day of a project.
 #[derive(Default)]
 struct DayBucket {
     messages: i64,
@@ -1354,7 +1134,8 @@ struct DayBucket {
     cache_creation: i64,
     cache_read: i64,
     cost_total: f64,
-    by_model: Vec<(String, f64)>,
+    /// Input, output, cache writes, cache reads and the total, by model.
+    by_model: Vec<(String, [f64; 5])>,
 }
 
 impl DayBucket {
@@ -1368,13 +1149,25 @@ impl DayBucket {
         );
         tokens.insert("cache_read".to_owned(), Value::from(self.cache_read));
 
-        let mut by_model = Map::new();
-        for (name, cost) in &self.by_model {
-            by_model.insert(name.clone(), Value::from(*cost));
-        }
+        let by_model: Map<String, Value> = self
+            .by_model
+            .iter()
+            .map(|(name, costs)| {
+                let split: Map<String, Value> = [
+                    "input_cost",
+                    "output_cost",
+                    "cache_creation_cost",
+                    "cache_read_cost",
+                    "total_cost",
+                ]
+                .into_iter()
+                .zip(costs)
+                .map(|(key, cost)| (key.to_owned(), Value::from(*cost)))
+                .collect();
+                (name.clone(), Value::Object(split))
+            })
+            .collect();
         let mut cost = Map::new();
-        // The seed is the FLOAT 0.0 in Python's `setdefault` literal, so a day
-        // whose rows all priced at zero still emits `0.0`, not `0`.
         cost.insert("total".to_owned(), Value::from(self.cost_total));
         cost.insert("by_model".to_owned(), Value::Object(by_model));
 
@@ -1383,19 +1176,11 @@ impl DayBucket {
         out.insert("sessions".to_owned(), Value::from(self.sessions));
         out.insert("tokens".to_owned(), Value::Object(tokens));
         out.insert("cost".to_owned(), Value::Object(cost));
-        // The remaining keys are seeded and never written by this path; they are
-        // part of the frontend's `Record<string, DailyData>` contract.
-        out.insert("user_commands".to_owned(), Value::from(0));
-        out.insert("interrupted_commands".to_owned(), Value::from(0));
-        out.insert("interruption_rate".to_owned(), Value::from(0.0));
-        out.insert("errors".to_owned(), Value::from(0));
-        out.insert("assistant_messages".to_owned(), Value::from(0));
-        out.insert("error_rate".to_owned(), Value::from(0.0));
         Value::Object(out)
     }
 }
 
-/// `mart_queries.daily_mart_by_model` — the `models` map.
+/// The models of a project: replies, cost and tokens of each.
 fn daily_mart_by_model(rows: &[DailyRow]) -> Value {
     let mut order: Vec<String> = Vec::new();
     let mut buckets: Vec<ModelBucket> = Vec::new();
@@ -1424,22 +1209,20 @@ fn daily_mart_by_model(rows: &[DailyRow]) -> Value {
         let mut entry = Map::new();
         entry.insert("count".to_owned(), Value::from(bucket.count));
         entry.insert("cost".to_owned(), Value::from(bucket.cost));
-        entry.insert("input_tokens".to_owned(), Value::from(bucket.input_tokens));
-        entry.insert(
-            "output_tokens".to_owned(),
-            Value::from(bucket.output_tokens),
-        );
-        entry.insert("cache_read".to_owned(), Value::from(bucket.cache_read));
-        entry.insert(
-            "cache_creation".to_owned(),
-            Value::from(bucket.cache_creation),
-        );
+        for (key, tokens) in [
+            ("input_tokens", bucket.input_tokens),
+            ("output_tokens", bucket.output_tokens),
+            ("cache_creation_tokens", bucket.cache_creation),
+            ("cache_read_tokens", bucket.cache_read),
+        ] {
+            entry.insert(key.to_owned(), Value::from(tokens));
+        }
         out.insert(model, Value::Object(entry));
     }
     Value::Object(out)
 }
 
-/// One `models` entry, in `daily_mart_by_model`'s literal key order.
+/// One model of a project.
 #[derive(Default)]
 struct ModelBucket {
     count: i64,
@@ -1450,24 +1233,11 @@ struct ModelBucket {
     cache_creation: i64,
 }
 
-/// `_stats_from_marts` — the whole `statistics` block from mart reads only.
-///
-/// `day_from` / `day_to` are Python parameters that `/api/dashboard-data` never
-/// passes, so the windowed-Commands branch below is unreachable from this route
-/// today. It is ported, and the two mart helpers it needs with it, because the
-/// function is shared and the branch is one `if` away from being live.
-///
-/// The keys that no mart carries — hour-of-day `hourly_pattern`, the per-tool
-/// error flags — are emitted shape-stable rather than omitted. `hourly_pattern`
-/// is specifically `{"messages": {}, "tokens": {}}` and NOT a bare `[]`: an
-/// empty list is truthy in JS, so it would dodge the frontend's
-/// `?? {messages, tokens}` fallback and render a blank chart.
+/// What the stored summaries know of a project.
 fn stats_from_marts(
     conn: &Connection,
     project_ids: &[i64],
     provider_filter: Option<&BTreeSet<String>>,
-    day_from: Option<&str>,
-    day_to: Option<&str>,
     engine: &PricingEngine,
 ) -> rusqlite::Result<Value> {
     let proj_rows: Vec<Option<Map<String, Value>>> = project_ids
@@ -1477,81 +1247,37 @@ fn stats_from_marts(
     let merged = merge_project_mart_rows(&proj_rows);
 
     let mut daily_rows: Vec<DailyRow> = Vec::new();
+    let mut usage_counts = Map::new();
     for pid in project_ids {
         daily_rows.extend(daily_for_project(conn, *pid, provider_filter, None)?);
-    }
-
-    let overview = daily_mart_to_overview(&daily_rows, merged.as_ref());
-    let daily_stats = daily_mart_by_day(&daily_rows);
-    let models = daily_mart_by_model(&daily_rows);
-
-    // `_tools_usage_from_marts` — summed across every provider id.
-    let mut tool_order: Vec<String> = Vec::new();
-    let mut tool_calls: Vec<i64> = Vec::new();
-    for pid in project_ids {
         for (name, calls) in tool_mart_calls_for_project(conn, *pid)? {
-            match tool_order.iter().position(|seen| *seen == name) {
-                Some(index) => tool_calls[index] += calls,
-                None => {
-                    tool_order.push(name);
-                    tool_calls.push(calls);
-                }
-            }
+            let before = usage_counts.get(&name).and_then(Value::as_i64).unwrap_or(0);
+            usage_counts.insert(name, Value::from(before + calls));
         }
     }
-    let usage_counts: Map<String, Value> = tool_order
-        .into_iter()
-        .zip(tool_calls)
-        .map(|(name, calls)| (name, Value::from(calls)))
-        .collect();
-
-    // `if (day_from or day_to) and mart_has_command_day_rows(conn)` — with no
-    // window this is `None`, which keeps the LIFETIME command count rather than
-    // dropping the KPI to zero.
-    let windowed = day_from.is_some_and(|d| !d.is_empty()) || day_to.is_some_and(|d| !d.is_empty());
-    let windowed_commands: Option<i64> = if windowed && mart_has_command_day_rows(conn)? {
-        Some(command_count_in_window(
-            conn,
-            project_ids,
-            day_from,
-            day_to,
-        )?)
-    } else {
-        None
-    };
 
     let mut tools = Map::new();
     tools.insert("usage_counts".to_owned(), Value::Object(usage_counts));
-    tools.insert("error_counts".to_owned(), Value::Object(Map::new()));
-    tools.insert("error_rates".to_owned(), Value::Object(Map::new()));
-
     let mut sessions = Map::new();
     sessions.insert(
         "count".to_owned(),
-        Value::from(
-            merged
-                .as_ref()
-                .map_or(0, |row| mart_int(Some(row), "total_sessions")),
-        ),
+        Value::from(mart_int(merged.as_ref(), "total_sessions")),
     );
-
-    let mut hourly = Map::new();
-    hourly.insert("messages".to_owned(), Value::Object(Map::new()));
-    hourly.insert("tokens".to_owned(), Value::Object(Map::new()));
-
     let cost_saved = cache_cost_saved_units_from_marts(conn, project_ids, engine)?;
 
     let mut out = Map::new();
-    out.insert("overview".to_owned(), overview);
+    out.insert("overview".to_owned(), overview_from_mart(merged.as_ref()));
     out.insert("tools".to_owned(), Value::Object(tools));
     out.insert("sessions".to_owned(), Value::Object(sessions));
-    out.insert("daily_stats".to_owned(), daily_stats);
-    out.insert("hourly_pattern".to_owned(), Value::Object(hourly));
+    out.insert(
+        "daily_stats".to_owned(),
+        daily_mart_by_day(&daily_rows, engine),
+    );
     out.insert("errors".to_owned(), errors_block_from_marts(&proj_rows));
-    out.insert("models".to_owned(), models);
+    out.insert("models".to_owned(), daily_mart_by_model(&daily_rows));
     out.insert(
         "user_interactions".to_owned(),
-        user_interactions_from_mart(merged.as_ref(), windowed_commands),
+        user_interactions_from_mart(merged.as_ref()),
     );
     out.insert(
         "cache".to_owned(),
@@ -2337,19 +2063,6 @@ mod tests_batch_c {
     }
 
     #[test]
-    fn no_mart_row_collapses_user_interactions_to_one_key() {
-        assert_eq!(
-            stax_memory::pyjson::dumps_http(&user_interactions_from_mart(None, None)),
-            r#"{"user_commands_analyzed":0}"#
-        );
-        // …and the windowed count wins even in the collapsed shape.
-        assert_eq!(
-            stax_memory::pyjson::dumps_http(&user_interactions_from_mart(None, Some(4))),
-            r#"{"user_commands_analyzed":4}"#
-        );
-    }
-
-    #[test]
     fn the_interaction_rates_round_at_their_own_precisions() {
         let row = mart_row(json!({
             "total_commands": 3,
@@ -2359,29 +2072,13 @@ mod tests_batch_c {
         }));
         // interruption_rate is 1 decimal, the two averages are 2.
         assert_eq!(
-            stax_memory::pyjson::dumps_http(&user_interactions_from_mart(Some(&row), None)),
+            stax_memory::pyjson::dumps_http(&user_interactions_from_mart(Some(&row))),
             r#"{"user_commands_analyzed":3,"commands_followed_by_interruption":1,"total_tools_used":7,"total_assistant_steps":10,"interruption_rate":33.3,"avg_tools_per_command":2.33,"avg_steps_per_command":3.33}"#
         );
     }
 
     #[test]
-    fn a_window_overrides_only_the_command_count_not_the_denominators() {
-        let row = mart_row(json!({
-            "total_commands": 4,
-            "total_commands_followed_by_interruption": 1,
-            "total_command_tools": 4,
-            "total_command_steps": 4,
-        }));
-        let block = user_interactions_from_mart(Some(&row), Some(1));
-        assert_eq!(block["user_commands_analyzed"], json!(1));
-        // The rates still divide by the LIFETIME 4, not by the windowed 1 —
-        // windowing only the numerator would skew them, so Python leaves them.
-        assert_eq!(block["interruption_rate"], json!(25.0));
-        assert_eq!(block["avg_tools_per_command"], json!(1.0));
-    }
-
-    #[test]
-    fn the_overview_trusts_the_project_mart_row_over_the_daily_rows() {
+    fn the_overview_is_the_projects_summary_row() {
         let row = mart_row(json!({
             "total_input_tokens": 100, "total_output_tokens": 50,
             "total_cache_read": 7, "total_cache_create": 2,
@@ -2390,37 +2087,10 @@ mod tests_batch_c {
             "total_user_messages": 4, "total_assistant_messages": 5,
             "total_tool_use_messages": 1, "total_tool_result_messages": 1,
         }));
-        // The daily rows say something completely different; they are ignored.
-        let rows = vec![daily_row("2026-05-05", Some("m"), 99.0, 999)];
         assert_eq!(
-            stax_memory::pyjson::dumps_http(&daily_mart_to_overview(&rows, Some(&row))),
+            stax_memory::pyjson::dumps_http(&overview_from_mart(Some(&row))),
             r#"{"total_tokens":{"input":100,"output":50,"cache_read":7,"cache_creation":2},"total_cost":1.25,"date_range":{"start":"2026-01-01","end":"2026-02-01"},"total_messages":9,"total_sessions":2,"message_types":{"user":4,"assistant":5,"tool_use":1,"tool_result":1}}"#
         );
-    }
-
-    #[test]
-    fn the_daily_only_overview_reports_an_int_zero_cost_on_no_rows() {
-        // DIV-057: `sum(<empty generator>)` is the int 0, so this key is `0`.
-        // The mart gate makes this branch unreachable from /api/dashboard-data;
-        // it is pinned so the next caller inherits Python's answer.
-        assert_eq!(
-            stax_memory::pyjson::dumps_http(&daily_mart_to_overview(&[], None)),
-            r#"{"total_tokens":{"input":0,"output":0,"cache_read":0,"cache_creation":0},"total_cost":0,"date_range":{"start":null,"end":null},"total_messages":0,"total_sessions":0,"message_types":{}}"#
-        );
-    }
-
-    #[test]
-    fn the_daily_only_overview_takes_its_range_from_a_sorted_day_set() {
-        let rows = vec![
-            daily_row("2026-03-01", Some("m"), 1.0, 2),
-            daily_row("2026-01-01", Some("m"), 2.0, 3),
-            daily_row("2026-03-01", Some("n"), 4.0, 1),
-        ];
-        let overview = daily_mart_to_overview(&rows, None);
-        assert_eq!(overview["date_range"]["start"], json!("2026-01-01"));
-        assert_eq!(overview["date_range"]["end"], json!("2026-03-01"));
-        assert_eq!(overview["total_messages"], json!(6));
-        assert_eq!(overview["total_cost"], json!(7.0));
     }
 
     #[test]
@@ -2430,7 +2100,7 @@ mod tests_batch_c {
             daily_row("2026-01-01", None, 0.5, 1),
             daily_row("2026-03-01", Some("m"), 2.0, 1),
         ];
-        let by_day = daily_mart_by_day(&rows);
+        let by_day = daily_mart_by_day(&rows, &PricingEngine::embedded());
         let obj = by_day.as_object().expect("object");
         // Insertion order is first appearance, NOT sorted — the caller's
         // `ORDER BY day` per project is what makes it deterministic.
@@ -2439,7 +2109,10 @@ mod tests_batch_c {
             vec!["2026-03-01", "2026-01-01"]
         );
         assert_eq!(obj["2026-03-01"]["cost"]["total"], json!(3.0));
-        assert_eq!(obj["2026-03-01"]["cost"]["by_model"]["m"], json!(3.0));
+        assert_eq!(
+            obj["2026-03-01"]["cost"]["by_model"]["m"]["total_cost"],
+            json!(3.0)
+        );
         // The model-less row contributes to the day total but NOT to by_model.
         assert_eq!(obj["2026-01-01"]["cost"]["total"], json!(0.5));
         assert_eq!(
@@ -2448,13 +2121,38 @@ mod tests_batch_c {
         );
     }
 
+    /// The daily cost chart adds up the four parts, so they have to be there and
+    /// to make up the day's cost.
     #[test]
-    fn a_daily_bucket_carries_every_key_the_frontend_contract_names() {
-        let by_day = daily_mart_by_day(&[daily_row("2026-03-01", Some("m"), 1.0, 2)]);
-        assert_eq!(
-            stax_memory::pyjson::dumps_http(&by_day["2026-03-01"]),
-            r#"{"messages":2,"sessions":1,"tokens":{"input":10,"output":5,"cache_creation":1,"cache_read":3},"cost":{"total":1.0,"by_model":{"m":1.0}},"user_commands":0,"interrupted_commands":0,"interruption_rate":0.0,"errors":0,"assistant_messages":0,"error_rate":0.0}"#
-        );
+    fn a_day_splits_its_cost_by_model_and_kind_of_token() {
+        let engine = PricingEngine::embedded();
+        let mut row = daily_row("2026-03-01", Some("claude-opus-4-6"), 0.0, 2);
+        (row.input_tokens, row.output_tokens) = (1_000, 2_000);
+        (row.cache_create, row.cache_read) = (3_000, 4_000);
+        row.cost_usd = engine
+            .compute_cost(
+                &Tokens::new(1_000, 2_000, 3_000, 4_000),
+                "claude-opus-4-6",
+                "standard",
+                "2026-03-01",
+            )
+            .total_cost;
+        let by_day = daily_mart_by_day(&[row.clone(), row], &engine);
+        let day = &by_day["2026-03-01"];
+        assert_eq!(day["messages"], json!(4));
+        assert_eq!(day["tokens"]["cache_read"], json!(8_000));
+        let costs = &day["cost"]["by_model"]["claude-opus-4-6"];
+        let of = |key: &str| costs[key].as_f64().expect(key);
+        let parts = of("input_cost")
+            + of("output_cost")
+            + of("cache_creation_cost")
+            + of("cache_read_cost");
+        assert!(parts > 0.0 && of("input_cost") > 0.0 && of("cache_read_cost") > 0.0);
+        assert!((parts - of("total_cost")).abs() < 1e-9);
+        assert_eq!(day["cost"]["total"], costs["total_cost"]);
+        // Not known here, so not said: /api/stats has them.
+        assert_eq!(day.get("errors"), None);
+        assert_eq!(day.get("interruption_rate"), None);
     }
 
     #[test]
@@ -2463,7 +2161,7 @@ mod tests_batch_c {
         orphan.day = None;
         let mut blank = daily_row("2026-03-01", Some("m"), 1.0, 2);
         blank.day = Some(String::new());
-        let by_day = daily_mart_by_day(&[orphan, blank]);
+        let by_day = daily_mart_by_day(&[orphan, blank], &PricingEngine::embedded());
         assert_eq!(stax_memory::pyjson::dumps_http(&by_day), "{}");
     }
 
@@ -2482,7 +2180,7 @@ mod tests_batch_c {
         assert_eq!(obj["z"]["cost"], json!(1.25));
         assert_eq!(
             stax_memory::pyjson::dumps_http(&obj["a"]),
-            r#"{"count":1,"cost":0.5,"input_tokens":10,"output_tokens":5,"cache_read":3,"cache_creation":1}"#
+            r#"{"count":1,"cost":0.5,"input_tokens":10,"output_tokens":5,"cache_creation_tokens":1,"cache_read_tokens":3}"#
         );
     }
 

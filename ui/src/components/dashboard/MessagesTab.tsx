@@ -1,29 +1,34 @@
 import { useState, useMemo, useEffect, useRef, useCallback } from 'react'
 import { useQuery, keepPreviousData } from '@tanstack/react-query'
 import { IconLoader2, IconX, IconChevronLeft, IconChevronRight } from '@tabler/icons-react'
-import type { DashboardData, Message } from '../../types/api'
+import type { Message } from '../../types/api'
 import type { Column } from '../common/DataTable'
 import DataTable from '../common/DataTable'
 import Badge from '../common/Badge'
 import Modal from '../common/Modal'
 import Markdown from '../common/Markdown'
+import InteractionView, {
+  fetchInteraction,
+  formatTimestamp,
+  truncateSessionId,
+  type InteractionResponse,
+} from '../common/InteractionView'
 import ProviderChip from '../common/ProviderChip'
-import { getMessages, getProjects } from '../../services/api'
+import { getMessages } from '../../services/api'
 import { useFilters } from '../../services/filters'
-import { shortenModelId } from '../../services/providerStyle'
 import { getParam, NAV_EVENT, type NavDetail } from '../../services/navigation'
 import { formatModelName } from '../../services/format'
 import { csvField } from '../../services/csv'
 
 interface MessagesTabProps {
-  data: DashboardData
   projectName: string
+  /** The agents that worked in the project. */
+  providers: string[]
 }
-
-type MessageType = 'all' | 'user' | 'assistant' | 'tool_use' | 'tool_result'
 
 const TYPE_COLORS: Record<string, 'blue' | 'green' | 'purple' | 'yellow' | 'gray' | 'red'> = {
   user: 'blue',
+  task: 'blue',
   assistant: 'green',
   tool_use: 'purple',
   tool_result: 'yellow',
@@ -35,26 +40,6 @@ function getTypeColor(type: string): 'blue' | 'green' | 'purple' | 'yellow' | 'g
   return TYPE_COLORS[type] ?? 'gray'
 }
 
-function formatTimestamp(ts: string): string {
-  try {
-    const d = new Date(ts)
-    return d.toLocaleString(undefined, {
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    })
-  } catch {
-    return ts
-  }
-}
-
-function truncateSessionId(id: string): string {
-  if (id.length <= 12) return id
-  return id.slice(0, 8) + '...'
-}
-
 // #45: rely on the structured error signal the backend already stamps onto
 // each message (`error` mirrors the tool_result `is_error` flag — see
 // stats/formatter.py) plus an explicit `error` type. The old substring scan
@@ -62,39 +47,6 @@ function truncateSessionId(id: string): string {
 // mentioned the words (e.g. "no errors found"), massively over-counting.
 function isErrorMessage(msg: Message): boolean {
   return msg.error === true || msg.type === 'error'
-}
-
-// ---------------------------------------------------------------------------
-// Deep-link (?interaction=ID) types & helpers — spec §C24
-// ---------------------------------------------------------------------------
-
-/** Subset of one Record returned by GET /api/interaction/{id}. */
-interface InteractionRecord {
-  session_id: string
-  kind: string
-  timestamp: string
-  model: string | null
-  content: string
-  tokens: Record<string, number>
-  tools: unknown[]
-  is_error: boolean
-  message_id: string
-  uuid: string
-}
-
-/** Shape of the GET /api/interaction/{interactionId} response. */
-interface InteractionResponse {
-  interaction_id: string
-  session_id: string
-  start_time: string
-  end_time: string
-  model: string | null
-  tool_count: number
-  assistant_steps: number
-  tools_used: unknown[]
-  command: InteractionRecord
-  responses: InteractionRecord[]
-  tool_results: InteractionRecord[]
 }
 
 type InteractionPanel =
@@ -118,18 +70,16 @@ function findInteractionInMessages(messages: Message[], id: string): Message | n
   return null
 }
 
-/** Inline fetch — keeps the change scoped to MessagesTab.tsx only. */
-async function fetchInteractionById(id: string): Promise<InteractionResponse> {
-  const res = await fetch(`/api/interaction/${encodeURIComponent(id)}`)
-  if (!res.ok) {
-    const text = await res.text().catch(() => '')
-    throw new Error(`${res.status} ${res.statusText}${text ? `: ${text}` : ''}`)
-  }
-  return res.json()
+const NO_MESSAGES: Message[] = []
+const USUAL_TYPES = ['user', 'assistant', 'tool_use', 'tool_result']
+
+/** Only replies have a model; the server writes "N/A" on the others. */
+function hasModel(message: Message): boolean {
+  return !!message.model && message.model !== 'N/A'
 }
 
-export default function MessagesTab({ data, projectName }: MessagesTabProps) {
-  const [typeFilter, setTypeFilter] = useState<MessageType>('all')
+export default function MessagesTab({ projectName, providers }: MessagesTabProps) {
+  const [typeFilter, setTypeFilter] = useState('all')
   const [errorsOnly, setErrorsOnly] = useState(false)
   const [selectedMessage, setSelectedMessage] = useState<Message | null>(null)
 
@@ -139,20 +89,9 @@ export default function MessagesTab({ data, projectName }: MessagesTabProps) {
   const panelRef = useRef<HTMLDivElement | null>(null)
   const pulseTimerRef = useRef<number | null>(null)
 
-  // Resolve the active project's provider so we can render a chip alongside
-  // every model id. The project list is small + cached via react-query, so
-  // a separate fetch here adds negligible cost. v0.6.1 multi-provider polish.
-  const projectsQuery = useQuery({
-    queryKey: ['projectsList'],
-    queryFn: () => getProjects(false),
-    staleTime: 60_000,
-  })
-  const activeProvider: string | undefined = projectsQuery.data?.projects.find(
-    (p) => p.dir_name === projectName || p.url_slug === projectName,
-  )?.provider
-
-  // Initial messages from dashboard data
-  const initialMessages = data.messages_page?.messages ?? []
+  // A message doesn't say which agent it is from, so name one only where there
+  // is no choice.
+  const activeProvider = providers.length === 1 ? providers[0] : undefined
 
   const { filters } = useFilters()
 
@@ -181,8 +120,8 @@ export default function MessagesTab({ data, projectName }: MessagesTabProps) {
     placeholderData: keepPreviousData,
   })
 
-  const messages = pageData?.messages ?? initialMessages
-  const totalMessages = pageData?.total ?? initialMessages.length
+  const messages = pageData?.messages ?? NO_MESSAGES
+  const totalMessages = pageData?.total ?? 0
   const totalServerPages = pageData?.total_pages ?? 1
 
   // Apply filters
@@ -210,7 +149,7 @@ export default function MessagesTab({ data, projectName }: MessagesTabProps) {
     } else {
       setPanel({ kind: 'loading', interactionId })
       try {
-        const fetched = await fetchInteractionById(interactionId)
+        const fetched = await fetchInteraction(interactionId)
         setPanel({ kind: 'fetched', interactionId, data: fetched })
       } catch (e) {
         setPanel({
@@ -315,14 +254,14 @@ export default function MessagesTab({ data, projectName }: MessagesTabProps) {
       // full id on hover so nothing is lost.
       width: '200px',
       render: (row) => (
-        row.model ? (
+        hasModel(row) ? (
           <span className="inline-flex items-center gap-1.5 min-w-0">
-            <ProviderChip provider={activeProvider} />
+            {activeProvider && <ProviderChip provider={activeProvider} />}
             <span
               className="text-gray-600 dark:text-gray-400 text-xs truncate"
-              title={row.model}
+              title={row.model ?? undefined}
             >
-              {formatModelName(row.model)}
+              {formatModelName(row.model ?? '')}
             </span>
           </span>
         ) : (
@@ -390,6 +329,13 @@ export default function MessagesTab({ data, projectName }: MessagesTabProps) {
     }
     return counts
   }, [messages])
+  // The usual ones first, then whatever else is on the page; the chosen one
+  // stays in the list on a page without it.
+  const types = useMemo(() => {
+    const seen = new Set([...USUAL_TYPES, ...Object.keys(typeCounts).sort()])
+    if (typeFilter !== 'all') seen.add(typeFilter)
+    return [...seen]
+  }, [typeCounts, typeFilter])
 
   return (
     <div className="space-y-3">
@@ -423,9 +369,9 @@ export default function MessagesTab({ data, projectName }: MessagesTabProps) {
               <IconLoader2 size={12} className="inline animate-spin" />
             ) : (
               <>
-                {filteredMessages.length.toLocaleString()} of {messages.length.toLocaleString()} on this page
-                {totalMessages > messages.length && (
-                  <> · {totalMessages.toLocaleString()} total</>
+                {totalMessages.toLocaleString()}
+                {filteredMessages.length < messages.length && (
+                  <> · {filteredMessages.length.toLocaleString()} of {messages.length.toLocaleString()} shown</>
                 )}
               </>
             )}
@@ -442,19 +388,21 @@ export default function MessagesTab({ data, projectName }: MessagesTabProps) {
               onClick={() => setServerPage(p => Math.max(1, p - 1))}
               disabled={serverPage <= 1 || isLoading}
               className="inline-flex items-center gap-1 px-2 py-1 bg-white dark:bg-gray-800 rounded border border-gray-300 dark:border-gray-700 disabled:opacity-50"
-              aria-label="Previous server page"
+              aria-label="Earlier in the list"
             >
               <IconChevronLeft size={12} /> Prev
             </button>
             <span className="tabular-nums">
-              Server page {serverPage} of {totalServerPages}
+              {((serverPage - 1) * SERVER_PAGE_SIZE + 1).toLocaleString()}–
+              {Math.min(serverPage * SERVER_PAGE_SIZE, totalMessages).toLocaleString()} of{' '}
+              {totalMessages.toLocaleString()}
             </span>
             <button
               type="button"
               onClick={() => setServerPage(p => Math.min(totalServerPages, p + 1))}
               disabled={serverPage >= totalServerPages || isLoading}
               className="inline-flex items-center gap-1 px-2 py-1 bg-white dark:bg-gray-800 rounded border border-gray-300 dark:border-gray-700 disabled:opacity-50"
-              aria-label="Next server page"
+              aria-label="Later in the list"
             >
               Next <IconChevronRight size={12} />
             </button>
@@ -468,14 +416,13 @@ export default function MessagesTab({ data, projectName }: MessagesTabProps) {
           <label className="text-xs text-gray-600 dark:text-gray-400">Type:</label>
           <select
             value={typeFilter}
-            onChange={e => setTypeFilter(e.target.value as MessageType)}
+            onChange={e => setTypeFilter(e.target.value)}
             className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1.5 text-xs text-gray-700 dark:text-gray-300 focus:outline-none focus:border-indigo-500"
           >
             <option value="all">All ({messages.length})</option>
-            <option value="user">user ({typeCounts.user ?? 0})</option>
-            <option value="assistant">assistant ({typeCounts.assistant ?? 0})</option>
-            <option value="tool_use">tool_use ({typeCounts.tool_use ?? 0})</option>
-            <option value="tool_result">tool_result ({typeCounts.tool_result ?? 0})</option>
+            {types.map(type => (
+              <option key={type} value={type}>{type} ({typeCounts[type] ?? 0})</option>
+            ))}
           </select>
         </div>
 
@@ -492,27 +439,24 @@ export default function MessagesTab({ data, projectName }: MessagesTabProps) {
         {/* #36: Type, Errors-only and the table search all run against the
             current server page (≤500 messages), not the whole project. Make
             that explicit when the project spans more than one server page so
-            the counts above aren't read as project-wide.
-            FLAG (backend + services/api.ts): to filter across all pages, push
-            `q` / `type` / `errors` to /api/messages (routes/data.py) and apply
-            them before pagination, then add the params to getMessages(). */}
+            the counts above aren't read as project-wide. */}
         {totalServerPages > 1 && (
           <span className="text-[11px] text-gray-400 dark:text-gray-500 italic">
-            filters apply to this page only
+            filters look at these {messages.length} messages only
           </span>
         )}
       </div>
 
       {error && (
         <div className="bg-red-100 dark:bg-red-900/20 border border-red-300 dark:border-red-800 rounded-lg p-3 text-red-700 dark:text-red-400 text-xs">
-          Failed to load all messages: {error instanceof Error ? error.message : 'Unknown error'}. Showing initial batch.
+          Failed to load the messages: {error instanceof Error ? error.message : 'Unknown error'}
         </div>
       )}
 
       <DataTable
         columns={columns}
         data={filteredMessages}
-        keyFn={(row) => row.message_id || (row.session_id + '_' + row.timestamp + '_' + row.type)}
+        keyFn={(row, index) => `${row.session_id}_${row.uuid || `${row.timestamp}_${index}`}`}
         searchable
         searchPlaceholder="Search this page…"
         searchFn={(row, query) =>
@@ -542,14 +486,14 @@ export default function MessagesTab({ data, projectName }: MessagesTabProps) {
               <Badge color={getTypeColor(selectedMessage.type)} size="md">
                 {selectedMessage.type}
               </Badge>
-              {selectedMessage.model && (
+              {hasModel(selectedMessage) && (
                 <span className="inline-flex items-center gap-1.5">
-                  <ProviderChip provider={activeProvider} />
+                  {activeProvider && <ProviderChip provider={activeProvider} />}
                   <span
                     className="text-xs text-gray-600 dark:text-gray-400 bg-white dark:bg-gray-800 px-2 py-0.5 rounded"
-                    title={selectedMessage.model}
+                    title={selectedMessage.model ?? undefined}
                   >
-                    {formatModelName(selectedMessage.model)}
+                    {formatModelName(selectedMessage.model ?? '')}
                   </span>
                 </span>
               )}
@@ -563,8 +507,8 @@ export default function MessagesTab({ data, projectName }: MessagesTabProps) {
               Session: <span className="font-mono text-gray-600 dark:text-gray-400">{selectedMessage.session_id}</span>
             </div>
 
-            {/* Tokens */}
-            {selectedMessage.tokens && (
+            {/* Tokens. A reply logged on several lines counts them on the first. */}
+            {selectedMessage.tokens && Object.values(selectedMessage.tokens).some((n) => n > 0) && (
               <div className="text-xs text-gray-500">
                 Tokens: in={selectedMessage.tokens.input} out={selectedMessage.tokens.output} cache_read={selectedMessage.tokens.cache_read} cache_create={selectedMessage.tokens.cache_creation}
               </div>
@@ -622,7 +566,7 @@ function InteractionPanelView({ panel, pulse, onClose, panelRef }: InteractionPa
     >
       <div className="flex items-start justify-between gap-2">
         <div className="flex items-center gap-2 flex-wrap">
-          <Badge color="purple" size="sm">interaction</Badge>
+          <Badge color="purple" size="sm">prompt</Badge>
           <code className="text-[10px] text-indigo-300 font-mono">{panel.interactionId}</code>
           {panel.kind === 'loading' && (
             <span className="text-xs text-gray-600 dark:text-gray-400 inline-flex items-center gap-1">
@@ -661,7 +605,7 @@ function InteractionPanelView({ panel, pulse, onClose, panelRef }: InteractionPa
       )}
 
       {panel.kind === 'fetched' && (
-        <FetchedInteractionView ix={panel.data} />
+        <InteractionView ix={panel.data} />
       )}
     </div>
   )
@@ -672,12 +616,12 @@ function LoadedMessageView({ message }: { message: Message }) {
     <div className="space-y-1.5">
       <div className="flex items-center gap-2 flex-wrap">
         <Badge color={getTypeColor(message.type)} size="sm">{message.type}</Badge>
-        {message.model && (
+        {hasModel(message) && (
           <span
             className="text-[10px] text-gray-600 dark:text-gray-400 bg-white dark:bg-gray-800 px-1.5 py-0.5 rounded"
-            title={message.model}
+            title={message.model ?? undefined}
           >
-            {formatModelName(message.model)}
+            {formatModelName(message.model ?? '')}
           </span>
         )}
         <span className="text-[10px] text-gray-500">{formatTimestamp(message.timestamp)}</span>
@@ -688,60 +632,6 @@ function LoadedMessageView({ message }: { message: Message }) {
       <pre className="text-gray-700 dark:text-gray-300 whitespace-pre-wrap break-words font-mono text-xs leading-relaxed max-h-60 overflow-y-auto">
         {message.content}
       </pre>
-    </div>
-  )
-}
-
-function FetchedInteractionView({ ix }: { ix: InteractionResponse }) {
-  return (
-    <div className="space-y-2">
-      <div className="flex items-center gap-2 flex-wrap text-[10px] text-gray-600 dark:text-gray-400">
-        <span className="font-mono" title={ix.session_id}>session {truncateSessionId(ix.session_id)}</span>
-        <span>•</span>
-        <span>{formatTimestamp(ix.start_time)}</span>
-        <span>•</span>
-        <span>{ix.assistant_steps} step{ix.assistant_steps === 1 ? '' : 's'}</span>
-        <span>•</span>
-        <span>{ix.tool_count} tool{ix.tool_count === 1 ? '' : 's'}</span>
-        {ix.model && (
-          <>
-            <span>•</span>
-            <span title={ix.model}>{formatModelName(ix.model)}</span>
-          </>
-        )}
-      </div>
-
-      {/* Command (the user prompt) */}
-      <div className="border-l-2 border-indigo-700 pl-2">
-        <div className="text-[10px] uppercase tracking-wider text-indigo-300 mb-0.5">command</div>
-        <pre className="text-gray-700 dark:text-gray-300 whitespace-pre-wrap break-words font-mono text-xs leading-relaxed max-h-40 overflow-y-auto">
-          {ix.command.content}
-        </pre>
-      </div>
-
-      {/* Assistant responses (collapsed by count when long). */}
-      {ix.responses.length > 0 && (
-        <div className="border-l-2 border-green-800 pl-2">
-          <div className="text-[10px] uppercase tracking-wider text-green-300 mb-0.5">
-            responses ({ix.responses.length})
-          </div>
-          <pre className="text-gray-700 dark:text-gray-300 whitespace-pre-wrap break-words font-mono text-xs leading-relaxed max-h-60 overflow-y-auto">
-            {ix.responses.map(r => r.content).join('\n\n— —\n\n')}
-          </pre>
-        </div>
-      )}
-
-      {/* Tool results — only render when non-empty. */}
-      {ix.tool_results.length > 0 && (
-        <div className="border-l-2 border-yellow-800 pl-2">
-          <div className="text-[10px] uppercase tracking-wider text-yellow-300 mb-0.5">
-            tool_results ({ix.tool_results.length})
-          </div>
-          <pre className="text-gray-600 dark:text-gray-400 whitespace-pre-wrap break-words font-mono text-xs leading-relaxed max-h-40 overflow-y-auto">
-            {ix.tool_results.map(r => r.content).join('\n\n— —\n\n')}
-          </pre>
-        </div>
-      )}
     </div>
   )
 }

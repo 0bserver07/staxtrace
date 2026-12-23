@@ -12,12 +12,11 @@
 //! answered costs `0`, an integer, where every other cost is a float; and its
 //! `tokens` are `{}`, not four zeros.
 //!
-//! The `_STATS_CACHE` / `_DATASET_CACHE` memos are not ported, for the reason
-//! DIV-055 already records for `routes/data.py`: they are latency devices whose
-//! signature moves the instant ingest writes, so they cannot serve a different
-//! answer — only a faster one.
+//! The prompts of a project are read once and kept, so turning a page or
+//! sorting by another column does not read its messages again.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{RawQuery, State};
@@ -113,8 +112,9 @@ fn normalise_filter(raw: Option<&[String]>) -> Option<HashSet<String>> {
 
 // ── GET /api/commands ────────────────────────────────────────────────────────
 
-/// One assembled command row, pre-JSON.
-struct CommandRow {
+/// One prompt and what was done for it, pre-JSON.
+#[derive(Debug, Clone)]
+pub(crate) struct CommandRow {
     interaction_id: String,
     session_id: String,
     timestamp: String,
@@ -140,6 +140,8 @@ async fn get_commands(State(state): State<AppState>, RawQuery(raw): RawQuery) ->
         .map_err(unprocessable)?;
     let sort = query.str_or("sort", "cost").to_owned();
     let order = query.str_or("order", "desc").to_owned();
+    let provider_filter = normalise_filter(query.opt_list("provider").as_deref());
+    let model_filter = normalise_filter(query.opt_list("model").as_deref());
 
     // "Clamp pagination inputs defensively" — note the asymmetry: a too-small
     // limit becomes the DEFAULT (50), not 1.
@@ -156,20 +158,20 @@ async fn get_commands(State(state): State<AppState>, RawQuery(raw): RawQuery) ->
     let reverse = order != "asc";
 
     let worker = state.clone();
-    let built = tokio::task::spawn_blocking(move || build_command_rows(&worker, &path))
-        .await
-        .map_err(|err| join_failure(&err))??;
-
-    let Some(mut commands) = built else {
-        // `if dataset is None:` — the early return has NO `currency` key.
-        let mut obj = Map::new();
-        obj.insert("commands".to_owned(), Value::Array(Vec::new()));
-        obj.insert("total".to_owned(), Value::from(0));
-        obj.insert("offset".to_owned(), Value::from(offset));
-        obj.insert("limit".to_owned(), Value::from(limit));
-        return Ok(JsonBody::ok(Value::Object(obj)));
-    };
-
+    let rows =
+        tokio::task::spawn_blocking(move || command_rows(&worker, &path, provider_filter.as_ref()))
+            .await
+            .map_err(|err| join_failure(&err))??;
+    let mut commands: Vec<&CommandRow> = rows
+        .iter()
+        .filter(|row| {
+            model_filter.as_ref().is_none_or(|wanted| {
+                row.models_used
+                    .iter()
+                    .any(|model| wanted.contains(&model.to_lowercase()))
+            })
+        })
+        .collect();
     sort_commands(&mut commands, &sort, reverse);
 
     let total = commands.len();
@@ -190,7 +192,7 @@ async fn get_commands(State(state): State<AppState>, RawQuery(raw): RawQuery) ->
     let mut obj = Map::new();
     obj.insert(
         "commands".to_owned(),
-        Value::Array(page.iter().map(command_to_json).collect()),
+        Value::Array(page.iter().map(|row| command_to_json(row)).collect()),
     );
     obj.insert("total".to_owned(), Value::from(total));
     obj.insert("offset".to_owned(), Value::from(offset));
@@ -199,28 +201,45 @@ async fn get_commands(State(state): State<AppState>, RawQuery(raw): RawQuery) ->
     Ok(JsonBody::ok(Value::Object(obj)))
 }
 
-/// The blocking body: open, resolve, rebuild the dataset, flatten.
-///
-/// `Ok(None)` is Python's `dataset is None`.
-fn build_command_rows(state: &AppState, path: &str) -> Result<Option<Vec<CommandRow>>, HttpError> {
-    let conn = state
-        .connect()
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    let project_ids = project_ids_for(&conn, path)?;
-    let engine = crate::pricing::engine(&conn, state.package_dir())
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    if project_ids.is_empty() {
-        return Ok(None);
+/// The prompts of a project, of the agents in `provider_filter` only.
+fn command_rows(
+    state: &AppState,
+    path: &str,
+    provider_filter: Option<&HashSet<String>>,
+) -> Result<Arc<Vec<CommandRow>>, HttpError> {
+    let failed = |err: &dyn std::fmt::Display| {
+        HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+    };
+    let conn = state.connect().map_err(|err| failed(&err))?;
+    let slug = path_name(path);
+    let projects = projects_by_slug(&conn, &slug).map_err(|err| failed(&err))?;
+    if projects.is_empty() {
+        return Err(HttpError::not_found(format!(
+            "Project '{slug}' not found in store — try /api/refresh first"
+        )));
     }
-    let dataset = load(&conn, &project_ids, Detail::Stats, Window::default())
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    Ok(Some(
-        dataset
-            .interactions
-            .iter()
-            .map(|ix| interaction_to_command(&dataset, ix, &engine))
-            .collect(),
-    ))
+    let project_ids: Vec<i64> = projects
+        .into_iter()
+        .filter(|(_, provider)| {
+            provider_filter.is_none_or(|wanted| wanted.contains(&provider.to_lowercase()))
+        })
+        .map(|(id, _)| id)
+        .collect();
+    let engine = crate::pricing::engine(&conn, state.package_dir()).map_err(|err| failed(&err))?;
+    state.stats_memo().prompts(
+        &conn,
+        &project_ids,
+        |err| failed(&err),
+        || {
+            let dataset = load(&conn, &project_ids, Detail::Stats, Window::default())
+                .map_err(|err| failed(&err))?;
+            Ok(dataset
+                .interactions
+                .iter()
+                .map(|ix| interaction_to_command(&dataset, ix, &engine))
+                .collect())
+        },
+    )
 }
 
 /// `_interaction_to_command`.
@@ -321,7 +340,7 @@ fn command_to_json(row: &CommandRow) -> Value {
 /// An unknown `sort` falls back to `cost` rather than erroring, and Python's
 /// `reverse=True` keeps the sort STABLE (it does not reverse ties), so the
 /// comparator is inverted rather than the list.
-fn sort_commands(commands: &mut [CommandRow], sort: &str, reverse: bool) {
+fn sort_commands(commands: &mut [&CommandRow], sort: &str, reverse: bool) {
     // `tokens` sums `c["tokens"].values()` — the SERIALISED dict, so a present
     // `reasoning` key is counted too and an untouched bag sums to 0.
     fn token_total(bag: TokenBag) -> i64 {
@@ -348,7 +367,7 @@ fn sort_commands(commands: &mut [CommandRow], sort: &str, reverse: bool) {
     if reverse {
         commands.sort_by(|a, b| compare(b, a));
     } else {
-        commands.sort_by(compare);
+        commands.sort_by(|a, b| compare(a, b));
     }
 }
 
@@ -648,7 +667,8 @@ mod tests {
     fn a_descending_sort_stays_stable_across_ties() {
         // Python's `reverse=True` does NOT reverse equal elements; the two
         // $1.00 rows must come out in their original order.
-        let mut rows = vec![row(1.0, 0, "a"), row(2.0, 0, "b"), row(1.0, 0, "c")];
+        let rows = [row(1.0, 0, "a"), row(2.0, 0, "b"), row(1.0, 0, "c")];
+        let mut rows: Vec<&CommandRow> = rows.iter().collect();
         sort_commands(&mut rows, "cost", true);
         let ids: Vec<&str> = rows.iter().map(|r| r.timestamp.as_str()).collect();
         assert_eq!(ids, vec!["b", "a", "c"]);
@@ -656,7 +676,8 @@ mod tests {
 
     #[test]
     fn an_unknown_sort_key_falls_back_to_cost() {
-        let mut rows = vec![row(1.0, 9, "a"), row(2.0, 1, "b")];
+        let rows = [row(1.0, 9, "a"), row(2.0, 1, "b")];
+        let mut rows: Vec<&CommandRow> = rows.iter().collect();
         sort_commands(&mut rows, "nonsense", true);
         assert_eq!(rows[0].timestamp, "b");
     }

@@ -15,7 +15,7 @@ import {
   IconChevronLeft,
   IconChevronRight as IconChevronRightNav,
 } from '@tabler/icons-react'
-import { getJsonlFiles, getJsonlContent, setProjectByDir } from '../../services/api'
+import { getCostData, getJsonlFiles, getJsonlContent, setProjectByDir } from '../../services/api'
 import { useFilters } from '../../services/filters'
 import type { JsonlFile, JsonlContentResponse, SessionEfficiency } from '../../types/api'
 import LoadingSpinner from '../common/LoadingSpinner'
@@ -31,7 +31,6 @@ import { useIncrementalRender } from '../../hooks/useIncrementalRender'
 
 interface SessionsTabProps {
   projectName: string
-  sessionEfficiency?: SessionEfficiency[]
 }
 
 const PAGE_SIZE = 30
@@ -711,8 +710,9 @@ function toSessionId(fileName: string): string {
 // Stable empty reference so the list memo below isn't invalidated every render
 // while the query is still loading.
 const EMPTY_FILES: JsonlFile[] = []
+const NO_MODELS: string[] = []
 
-export default function SessionsTab({ projectName, sessionEfficiency }: SessionsTabProps) {
+export default function SessionsTab({ projectName }: SessionsTabProps) {
   const [selectedFile, setSelectedFile] = useState<string | null>(null)
   const [sortBy, setSortBy] = useState<'modified' | 'created' | 'size'>('modified')
   const [compareMode, setCompareMode] = useState(false)
@@ -721,6 +721,13 @@ export default function SessionsTab({ projectName, sessionEfficiency }: Sessions
   const rowRefs = useRef<Map<string, HTMLDivElement | null>>(new Map())
 
   const { filters } = useFilters()
+
+  // The Cost tab's answer, under its key: it has the sessions' efficiency too.
+  const costQuery = useQuery({
+    queryKey: ['costData', projectName, NO_MODELS, 'all'],
+    queryFn: () => getCostData<{ session_efficiency: SessionEfficiency[] }>(NO_MODELS, 'all'),
+    staleTime: 30_000,
+  })
 
   const filesQuery = useQuery({
     queryKey: ['jsonlFiles', projectName, filters.providers],
@@ -901,7 +908,7 @@ export default function SessionsTab({ projectName, sessionEfficiency }: Sessions
   return (
     <div className="space-y-4" data-testid="sessions-tab">
       {/* Session efficiency table — analytics-expansion spec §2.5 */}
-      <SessionEfficiencyTable data={sessionEfficiency ?? []} />
+      <SessionEfficiencyTable data={costQuery.data?.session_efficiency} loading={costQuery.isLoading} />
 
       {/* Compare panel — rendered above the session list when 2 sessions are checked */}
       {compareMode && bothSelected && aId && bId && (

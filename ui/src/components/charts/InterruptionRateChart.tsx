@@ -10,12 +10,14 @@ import {
   ResponsiveContainer,
   Legend,
 } from 'recharts'
-import type { DailyData } from '../../types/api'
+import type { FullDailyData } from '../../types/api'
 import { formatNumber } from '../../services/format'
 import { ChartCard, EmptyChartCard, useChartTheme, CHART_HEIGHT } from './chartTheme'
 
 interface InterruptionRateChartProps {
-  dailyStats: Record<string, DailyData>
+  dailyStats: Record<string, FullDailyData> | undefined
+  /** Said in place of the chart while there is nothing to draw. */
+  emptyMessage?: string
 }
 
 const BAR_RADIUS: [number, number, number, number] = [2, 2, 0, 0]
@@ -31,7 +33,7 @@ const legendFormatter = (value: string) => (
   <span className="text-gray-600 dark:text-gray-400">{value}</span>
 )
 
-function InterruptionRateChart({ dailyStats }: InterruptionRateChartProps) {
+function InterruptionRateChart({ dailyStats, emptyMessage }: InterruptionRateChartProps) {
   const palette = useChartTheme()
 
   const data = useMemo(() => {
@@ -46,7 +48,7 @@ function InterruptionRateChart({ dailyStats }: InterruptionRateChartProps) {
       .sort((a, b) => a.date.localeCompare(b.date))
   }, [dailyStats])
 
-  if (data.length === 0) return <EmptyChartCard title="Interruption Rate Over Time" />
+  if (data.length === 0) return <EmptyChartCard title="Interruption Rate Over Time" message={emptyMessage} />
 
   return (
     <ChartCard title="Interruption Rate Over Time">

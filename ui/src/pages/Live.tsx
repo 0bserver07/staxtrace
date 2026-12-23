@@ -5,25 +5,20 @@
 //   2. Burn ticker (rolling $5/min, $1/hr, $TODAY, projected month-end)
 //   3. P95 tool latency by tool (sparkline + number)
 //
-// Watcher-not-running banner: unless the watcher is *confirmed* running
-// (`watcher.running === true`), the tab renders a yellow banner above the
-// panes — this covers both an explicit `false` and the `"unknown"` state
-// (e.g. `--no-watcher`, or the lifespan never ran the watcher handle). It
-// explains that the live stream depends on the filesystem watcher and
-// points at `stax start` (without `--no-watcher`) as the fix.
-// The SSE stream still opens — the stats route surfaces historical burn /
-// latency from the existing store, so the panes remain useful even on a
-// static dashboard.
+// Nothing arrives while nobody reads new sessions; a banner says so. Burn rate and
+// latency come from the store either way.
 
 import { useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { IconBolt, IconClockHour4, IconActivity, IconAlertTriangle } from '@tabler/icons-react'
 import { getLiveStats } from '../services/live'
+import { useEtlStatus } from '../hooks/useEtlStatus'
 import { useEventStream } from '../hooks/useEventStream'
 import { formatCost, formatNumber } from '../services/format'
 import { useCurrency } from '../services/currency'
 import EmptyState from '../components/common/EmptyState'
 import LoadingSpinner from '../components/common/LoadingSpinner'
+import ReadingBanner from '../components/common/ReadingBanner'
 import type { LiveToolLatency } from '../types/api'
 
 function formatSecondsCompact(s: number): string {
@@ -62,15 +57,8 @@ export default function Live() {
   // Same logic for the latency table.
   const latency: LiveToolLatency[] = snapshot?.tool_latency ?? []
 
-  // Watcher state: snapshot is authoritative pre-handshake, the SSE
-  // ready event takes over once stream.connected flips to true.
-  const watcherRunning =
-    stream.watcher?.running ?? snapshot?.watcher.running ?? 'unknown'
-  // Show the banner unless the watcher is *confirmed* running. `!== true`
-  // (rather than `=== false`) also covers the `"unknown"` state — i.e.
-  // `--no-watcher`, or a lifespan that never started the watcher handle —
-  // so the live stream's dependency is surfaced instead of silently absent.
-  const watcherDown = watcherRunning !== true
+  const watcher = useEtlStatus().data?.watcher
+  const watcherDown = watcher?.running === false
 
   // Combined event/tool_call stream: interleave by ts so the user sees
   // chronological order, not two parallel walls. Capped at 100.
@@ -130,11 +118,6 @@ export default function Live() {
         </div>
       </div>
 
-      {/* Watcher-not-running banner. Renders whenever the watcher isn't
-          *confirmed* running (running !== true) — so it also covers the
-          "unknown" / --no-watcher state, not just an explicit `false`.
-          The panes below stay useful regardless: burn + latency come from
-          the store, which the stats route serves without the watcher. */}
       {watcherDown && (
         <div
           role="alert"
@@ -143,15 +126,16 @@ export default function Live() {
         >
           <IconAlertTriangle size={20} className="shrink-0 mt-0.5" />
           <div className="text-sm space-y-1">
-            <p className="font-medium">Filesystem watcher is not running.</p>
+            <p className="font-medium">New sessions are not being read.</p>
             <p>
-              The live stream depends on the watcher to ingest new sessions sub-second.
-              Restart the server without <code className="px-1 py-0.5 bg-yellow-100 dark:bg-yellow-900/40 rounded text-xs">--no-watcher</code> to
-              resume real-time updates. Burn rate and tool latency below reflect data already in the store.
+              Start the dashboard with <code className="px-1 py-0.5 bg-yellow-100 dark:bg-yellow-900/40 rounded text-xs">stax start</code>,
+              without <code className="px-1 py-0.5 bg-yellow-100 dark:bg-yellow-900/40 rounded text-xs">--no-watcher</code>. What
+              you see below is what the store already has.
             </p>
           </div>
         </div>
       )}
+      <ReadingBanner />
 
       {/* Burn ticker — three KPIs across the top. */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
@@ -201,8 +185,8 @@ export default function Live() {
                 title="Waiting for activity"
                 description={
                   watcherDown
-                    ? 'Watcher is not running — start it to see live events.'
-                    : 'Run a Claude / Codex session and events will land here in real time.'
+                    ? 'New sessions are not being read.'
+                    : 'Work with one of your agents, and its replies and tool calls appear here.'
                 }
               />
             ) : (

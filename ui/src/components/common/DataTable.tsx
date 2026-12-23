@@ -13,7 +13,7 @@ export interface Column<T> {
 interface DataTableProps<T> {
   columns: Column<T>[]
   data: T[]
-  keyFn: (row: T) => string
+  keyFn: (row: T, index: number) => string
   searchable?: boolean
   searchPlaceholder?: string
   searchFn?: (row: T, query: string) => boolean
@@ -142,9 +142,9 @@ export default function DataTable<T>({
             <tbody>
               {paged.length === 0 ? (
                 <tr><td colSpan={columns.length} className="px-4 py-8 text-center text-gray-500">{emptyMessage}</td></tr>
-              ) : paged.map(row => (
+              ) : paged.map((row, index) => (
                 <tr
-                  key={keyFn(row)}
+                  key={keyFn(row, index)}
                   className={`border-b border-gray-200/50 dark:border-gray-800/50 ${onRowClick ? 'hover:bg-gray-100/70 dark:hover:bg-gray-800/50 cursor-pointer' : ''}`}
                   onClick={() => onRowClick?.(row)}
                 >

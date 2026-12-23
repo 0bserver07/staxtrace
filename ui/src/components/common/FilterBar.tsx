@@ -14,13 +14,15 @@ import Badge from './Badge'
 // FilterBar — global provider/model filter strip rendered between the tab
 // strip and the tab content. State lives in <FiltersProvider> (URL-synced),
 // so toggles here scope every tab simultaneously and survive a refresh.
-// Only renders provider chips when ≥2 providers exist in the store —
-// single-provider installs see no extra chrome. Click-to-filter affordances
+// Only renders provider chips when there are at least two providers to choose
+// from. Click-to-filter affordances
 // elsewhere (Compare row, CostByProviderCard slice) push state through the
 // same hook, so the bar always reflects the active set.
 // ---------------------------------------------------------------------------
 
 interface FilterBarProps {
+  /** The agents to choose from; every agent in the store when left out. */
+  providers?: string[]
   /** Optional model list to expose as toggle chips (top N by frequency). */
   modelOptions?: string[]
   /** Class for the outer wrapper, e.g. for top-margin tweaks. */
@@ -95,6 +97,7 @@ function ActivePill({ label, onRemove, testId }: ActivePillProps) {
 }
 
 export default function FilterBar({
+  providers,
   modelOptions = [],
   className = '',
 }: FilterBarProps) {
@@ -118,9 +121,11 @@ export default function FilterBar({
     queryKey: ['providers-derive'],
     queryFn: () => getProviders(),
     staleTime: 5 * 60_000,
+    enabled: !providers,
   })
 
-  const providerCounts = projectsQuery.data?.providers ?? []
+  const providerCounts: { provider: string; project_count?: number }[] =
+    providers?.map((provider) => ({ provider })) ?? projectsQuery.data?.providers ?? []
 
   const toggleProvider = (provider: string) => {
     if (filters.providers.includes(provider)) {
@@ -137,11 +142,6 @@ export default function FilterBar({
       addModel(model)
     }
   }
-
-  // Hide the bar entirely when there's < 2 providers and nothing to filter
-  // (single-provider installs don't need the chrome). Once any filter is
-  // active, render the bar so the user can see + clear what's scoped.
-  const showBar = providerCounts.length >= 2 || isFiltered
 
   // Top-N model chips: include any active models even if they're not in the
   // provided modelOptions list, so removing the last one doesn't make the
@@ -165,7 +165,9 @@ export default function FilterBar({
     return out
   }, [modelOptions, filters.models])
 
-  if (!showBar) return null
+  // Nothing to choose from, no bar. Once a filter is active it stays, so that
+  // it can be seen and cleared.
+  if (providerCounts.length < 2 && modelOptions.length < 2 && !isFiltered) return null
 
   return (
     <div
@@ -205,7 +207,9 @@ export default function FilterBar({
       )}
 
       {visibleModels.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5 ml-2 pl-2 border-l border-gray-200 dark:border-gray-700">
+        <div className={`flex flex-wrap items-center gap-1.5 ${
+            providerCounts.length >= 2 ? 'ml-2 pl-2 border-l border-gray-200 dark:border-gray-700' : ''
+          }`}>
           <span className="text-[10px] uppercase tracking-wider text-gray-500">
             Model
           </span>

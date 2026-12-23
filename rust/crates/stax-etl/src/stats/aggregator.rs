@@ -63,6 +63,7 @@
 //!   `command`. Same shape, same counter.
 
 use serde_json::{Map, Value};
+use stax_core::title::Title;
 
 use super::enricher::{EnrichedDataset, Interaction, Record, TokenBag, ToolRef};
 use super::pydatetime::{local_day, local_hour, parse_ts};
@@ -821,14 +822,13 @@ impl SessionCostCollector {
                 .cmp(&ds.interactions[b].start_time)
         });
         let mut cmds_by_session: OrderMap<i64> = OrderMap::new();
-        let mut first_prompt: OrderMap<String> = OrderMap::new();
+        let mut titles: OrderMap<Title> = OrderMap::new();
         for &i in &order {
             let ix = &ds.interactions[i];
             cmds_by_session.incr(&ix.session_id, 1);
-            if first_prompt.get(&ix.session_id).is_none() {
-                let content = ds.records[ix.command].content.clone();
-                first_prompt.entry(&ix.session_id, || content);
-            }
+            titles
+                .entry(&ix.session_id, Title::default)
+                .read(&ds.records[ix.command].content);
         }
 
         let mut rows: Vec<(PyNum, Value)> = Vec::with_capacity(self.s.len());
@@ -837,7 +837,7 @@ impl SessionCostCollector {
             if !s.t0.is_empty() && !s.t1.is_empty() {
                 duration = span_seconds(&s.t0, &s.t1).map_or(0.0, |d| d.max(0.0));
             }
-            let first = first_prompt.get(sid).cloned().unwrap_or_default();
+            let title = std::mem::take(titles.entry(sid, Title::default)).found();
 
             let mut row = Map::new();
             row.insert("session_id".into(), Value::String(sid.to_string()));
@@ -851,7 +851,7 @@ impl SessionCostCollector {
             row.insert("errors".into(), ji(s.errs));
             row.insert(
                 "first_prompt_preview".into(),
-                Value::String(preview(&first, 140)),
+                Value::String(preview(&title.unwrap_or_default(), 140)),
             );
             row.insert(
                 "models_used".into(),

@@ -102,7 +102,9 @@ async fn a_codex_project_opens_with_its_prompts_replies_and_commands() {
     let open = json!({"dir_name": "-w-shop"});
     ask(&state, "POST", "/api/project-by-dir", open).await;
 
-    let overview = &get("/api/dashboard-data").await["statistics"]["overview"];
+    let page = get("/api/dashboard-data").await;
+    assert_eq!(page["providers"], json!(["codex"]));
+    let overview = &page["statistics"]["overview"];
     assert_eq!(
         overview["message_types"],
         json!({"user": 1, "assistant": 2, "tool_use": 1, "tool_result": 0})
@@ -110,6 +112,40 @@ async fn a_codex_project_opens_with_its_prompts_replies_and_commands() {
     let cost = overview["total_cost"].as_f64().unwrap();
     assert!(cost > 0.0);
 
+    // The page answers from the summaries. It splits a day's cost for the chart,
+    // and doesn't put zeros where it hasn't looked.
+    let day = &page["statistics"]["daily_stats"]["2026-09-01"];
+    let split = &day["cost"]["by_model"]["gpt-5.4"];
+    assert!(split["input_cost"].as_f64().unwrap() > 0.0);
+    assert!((split["total_cost"].as_f64().unwrap() - cost).abs() < 1e-9);
+    assert_eq!(day.get("errors"), None);
+    assert_eq!(page["statistics"].get("hourly_pattern"), None);
+    assert_eq!(page.get("messages_page"), None);
+    // The full statistics have them.
+    let full = get("/api/stats?days=0").await;
+    assert_eq!(full["daily_stats"]["2026-09-01"]["user_commands"], 1);
+    assert_eq!(full["hourly_pattern"]["messages"]["0"], 3);
+    assert_eq!(
+        full["user_interactions"]["percentage_requiring_tools"],
+        100.0
+    );
+    let only = |agent: &str| format!("/api/stats?include=overview&provider={agent}");
+    assert_eq!(get(&only("codex")).await["overview"], full["overview"]);
+    assert_eq!(get(&only("claude")).await.get("overview"), None);
+    let nobody = get("/api/dashboard-data?provider=claude").await;
+    assert_eq!(
+        (&nobody["filtered"], &nobody["providers"]),
+        (&json!(true), &json!(["codex"]))
+    );
+
+    for (filter, found) in [
+        ("provider=codex&model=GPT-5.4", 1),
+        ("provider=claude", 0),
+        ("model=gpt-4.1", 0),
+    ] {
+        let commands = get(&format!("/api/commands?{filter}")).await;
+        assert_eq!(commands["total"], found, "{filter}");
+    }
     let commands = get("/api/commands").await;
     assert_eq!(commands["total"], 1);
     let command = &commands["commands"][0];

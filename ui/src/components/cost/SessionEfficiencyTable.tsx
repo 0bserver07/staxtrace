@@ -113,6 +113,7 @@ function SortHeader({
 
 interface SessionEfficiencyTableProps {
   data: SessionEfficiency[] | null | undefined
+  loading?: boolean
 }
 
 type BadgeColor = 'blue' | 'green' | 'yellow' | 'red' | 'purple' | 'gray'
@@ -126,6 +127,9 @@ const CLASSIFICATION_COLOR: Record<string, BadgeColor> = {
 
 // Stable display order for chips and footer summary.
 const CLASSIFICATION_ORDER = ['edit-heavy', 'research-heavy', 'idle-heavy', 'balanced'] as const
+
+/** The list of sessions comes below, so the table starts short. */
+const FIRST_ROWS = 5
 
 type ClassificationFilter = 'all' | (typeof CLASSIFICATION_ORDER)[number]
 
@@ -162,9 +166,10 @@ function classificationCounts(rows: SessionEfficiency[]): Record<string, number>
   return counts
 }
 
-export default function SessionEfficiencyTable({ data }: SessionEfficiencyTableProps) {
+export default function SessionEfficiencyTable({ data, loading }: SessionEfficiencyTableProps) {
   const rows = useMemo(() => data ?? [], [data])
   const [filter, setFilter] = useState<ClassificationFilter>('all')
+  const [showAll, setShowAll] = useState(false)
 
   const filtered = useMemo(
     () => (filter === 'all' ? rows : rows.filter((r) => r.classification === filter)),
@@ -192,7 +197,9 @@ export default function SessionEfficiencyTable({ data }: SessionEfficiencyTableP
         data-testid="session-efficiency-table"
       >
         <h3 className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">Session Efficiency</h3>
-        <div className="text-xs text-gray-500 py-8 text-center">No session efficiency data yet</div>
+        <div className="text-xs text-gray-500 py-8 text-center">
+          {loading ? 'Reading the project…' : 'No session efficiency data yet'}
+        </div>
       </div>
     )
   }
@@ -336,7 +343,7 @@ export default function SessionEfficiencyTable({ data }: SessionEfficiencyTableP
                   </td>
                 </tr>
               ) : (
-                sorted.map((s) => {
+                (showAll ? sorted : sorted.slice(0, FIRST_ROWS)).map((s) => {
                   const color = CLASSIFICATION_COLOR[s.classification] ?? 'gray'
                   return (
                     <tr
@@ -388,10 +395,21 @@ export default function SessionEfficiencyTable({ data }: SessionEfficiencyTableP
       </div>
 
       <div
-        className="mt-2 text-xs text-gray-500"
+        className="mt-2 flex items-center justify-between gap-3 text-xs text-gray-500"
         data-testid="session-efficiency-footer"
       >
-        {rows.length} sessions{summary ? `: ${summary}` : ''}
+        <span>
+          {rows.length} sessions{summary ? `: ${summary}` : ''}
+        </span>
+        {sorted.length > FIRST_ROWS && (
+          <button
+            type="button"
+            onClick={() => setShowAll((all) => !all)}
+            className="text-blue-600 dark:text-blue-400 hover:underline"
+          >
+            {showAll ? 'Show fewer' : `Show all ${sorted.length}`}
+          </button>
+        )}
       </div>
     </div>
   )

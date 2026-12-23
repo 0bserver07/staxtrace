@@ -47,6 +47,19 @@ export function formatCost(cost: number, currency?: CurrencyInfo | null): string
   return `${sign}${symbol}${abs.toFixed(2)}`
 }
 
+/** "2026-01-30T20:58:11.193Z" → "Jan 30, 2026"; what isn't a time stays as it is. */
+export function formatDay(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
+}
+
+/** "Jan 30, 2026 – Feb 2, 2026", or the one day when both are the same. */
+export function formatDateRange(start: string | null, end: string | null): string {
+  const days = [start, end].filter((iso): iso is string => !!iso).map(formatDay)
+  return days[0] === days[1] ? (days[0] ?? '') : days.join(' – ')
+}
+
 /**
  * Format an arbitrary count with k/M/B suffixes. Useful for token totals,
  * message counts, and any large-magnitude integer.
