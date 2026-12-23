@@ -197,7 +197,7 @@ v006 shipped the five marts above. Three finer-grain marts landed later, as the 
 - `command_mart` (v007) — keyed `(day, project_id, command_name)`, same measure columns. `command_name` is the leading slash-command of the prompt that triggered the turn, or `freeform` for non-slash prompts.
 - `message_tool_mart` (v011) — one row per `(message_id, tool_name, call_index)`. Carries `file_path`, `byte_count`, `call_index`; feeds the optimize detectors that need per-call signal.
 
-All three follow the same `MartBuilder` contract — watermarked, idempotent, independently rebuildable. Full DDL is in the migration files; column-level detail is in [session-schema-v1.md](session-schema-v1.md#marts-layer-8-tables).
+All three follow the same `MartBuilder` contract — watermarked, idempotent, independently rebuildable. Full DDL is in the migration files; column-level detail is in [store.md](../store.md).
 
 ---
 

@@ -379,17 +379,32 @@ fn the_reference_has_every_command_with_its_options() {
     }
 }
 
-/// The references as pages of the website: name, title, description.
-const ON_THE_WEBSITE: [(&str, &str, &str); 2] = [
+/// The pages of `docs/` that the website has: file, address there, title,
+/// description.
+const ON_THE_WEBSITE: [(&str, &str, &str, &str); 4] = [
     (
+        "cli-reference",
         "cli-reference",
         "CLI reference",
         "Every stax command, with its options and an example.",
     ),
     (
         "api-reference",
+        "api-reference",
         "HTTP API reference",
         "Every endpoint of the dashboard's API, with a real answer.",
+    ),
+    (
+        "claude-logs",
+        "internals/logs",
+        "Claude Code's logs",
+        "What Claude Code writes down about a session, and what staxtrace makes of it.",
+    ),
+    (
+        "store",
+        "internals/store",
+        "The store",
+        "The tables and columns of the database that staxtrace keeps.",
     ),
 ];
 
@@ -411,7 +426,7 @@ fn for_the_website(page: &str, title: &str, description: &str) -> String {
             .iter()
             .find(|(name, ..)| file.strip_suffix(".md") == Some(*name));
         let target = match known {
-            Some((name, ..)) => format!("/staxtrace/{name}/{place}"),
+            Some((_, address, ..)) => format!("/staxtrace/{address}/{place}"),
             None if file.is_empty() || file.contains("://") => target.to_owned(),
             None => {
                 format!("https://github.com/0bserver07/staxtrace/blob/main/docs/{file}{place}")
@@ -425,7 +440,7 @@ fn for_the_website(page: &str, title: &str, description: &str) -> String {
 
 #[test]
 fn the_website_has_the_same_references() {
-    for (name, title, description) in ON_THE_WEBSITE {
+    for (name, address, title, description) in ON_THE_WEBSITE {
         let page =
             std::fs::read_to_string(root().join(format!("docs/{name}.md"))).expect("the reference");
         // The other test may be writing this page at the same moment.
@@ -435,7 +450,7 @@ fn the_website_has_the_same_references() {
             page
         };
         let copy = for_the_website(&page, title, description);
-        let path = root().join(format!("docs-site/src/content/docs/{name}.md"));
+        let path = root().join(format!("docs-site/src/content/docs/{address}.md"));
         if std::env::var_os("UPDATE_DOCS").is_some() {
             std::fs::write(&path, copy).expect("the website is writable");
         } else {

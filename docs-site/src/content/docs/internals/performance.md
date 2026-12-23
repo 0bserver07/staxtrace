@@ -12,7 +12,7 @@ Everything is in one SQLite database, `~/.staxtrace/store.db`, in WAL mode.
 - `messages` is a view over one table per month (`messages_YYYYMM`).
 - `usage_events` has one priced row per billable message.
 - The summary tables (`daily_mart`, `session_mart`, `project_mart`,
-  `provider_day_mart`, `model_day_mart`, `tool_mart`, `command_mart`,
+  `provider_day_mart`, `model_day_mart`, `tool_mart`, `command_day_mart`,
   `message_tool_mart`) are refreshed from `usage_events`, each from the last
   event it read, recorded in `mart_watermark`. A refresh replaces the rows of
   the days it touches instead of adding to them, so running one twice changes

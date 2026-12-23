@@ -1,7 +1,7 @@
 # Adapter Contract — implementing a new `SourceAdapter`
 
 **Audience:** anyone adding a 21st coding-tool integration to StackUnderflow.
-**Scope:** the `SourceAdapter` Protocol and the dataclasses it produces. The store-side schema your records land in is documented separately in [session-schema-v1.md](session-schema-v1.md).
+**Scope:** the `SourceAdapter` Protocol and the dataclasses it produces. The store-side schema your records land in is documented separately in [store.md](../store.md).
 
 A source adapter is the bridge between a coding tool's native on-disk format (JSONL, vscdb, SQLite, JSON blob) and StackUnderflow's raw layer. The adapter answers two questions: *what sessions exist?* and *what records do they contain?* The ingest layer drives adapters; nothing downstream — routes, services, the memory CLI — ever touches an adapter.
 
@@ -122,7 +122,7 @@ Every adapter is always on; one whose source directory is absent simply yields n
 
 > **(Superseded: adapters are now always-on, flags removed.)** Earlier revisions gated adapters behind a `_beta_enabled("NAME")` check reading `STACKUNDERFLOW_BETA_NAME`, and treated turning an adapter on as a release decision. That mechanism was removed — adapters self-register unconditionally.
 
-The matching normalizer is discovered the same way from `stackunderflow/etl/normalize/` (keyed on the class `provider_name`, plus optional `provider_aliases`). See [session-schema-v1.md § Per-provider normalizer contracts](session-schema-v1.md#per-provider-normalizer-contracts) for the normalizer half of the contract.
+The matching normalizer is discovered the same way from `stackunderflow/etl/normalize/` (keyed on the class `provider_name`, plus optional `provider_aliases`). See [store.md](../store.md) for the normalizer half of the contract.
 
 ---
 
@@ -167,8 +167,8 @@ The thirteen most recently added adapters are useful as case studies for unusual
 - [ ] Yield records with the canonical 4-token shape; flatten provider-native shapes inside the adapter.
 - [ ] Implement `watch_paths()` only when you've validated live ingest works for your source format.
 - [ ] Nothing to register by hand — dropping the module in `stackunderflow/adapters/` auto-registers it. Add the adapter's fidelity row to `stackunderflow/adapters/capabilities.json`.
-- [ ] Ship a matching `Normalizer` in `stackunderflow/etl/normalize/<name>.py` and register it in `python-legacy: etl/normalize/__init__.py`. Pick a `cost_source` that honestly describes how cost is derived — see [session-schema-v1.md § cost_source enum](session-schema-v1.md#cost_source-enum).
-- [ ] Update the per-provider table in [session-schema-v1.md](session-schema-v1.md#per-provider-normalizer-contracts) and the README provider count.
+- [ ] Ship a matching `Normalizer` in `stackunderflow/etl/normalize/<name>.py` and register it in `python-legacy: etl/normalize/__init__.py`. Pick a `cost_source` that honestly describes how cost is derived — see [store.md](../store.md).
+- [ ] Update the per-provider table in [store.md](../store.md) and the README provider count.
 - [ ] Add fixtures + tests under `tests/stackunderflow/adapters/` and `tests/stackunderflow/etl/normalize/`.
 - [ ] Document the source path in `docs/multi-provider.md`. (There is no env-var block to update — registration is automatic.)
 
@@ -176,7 +176,7 @@ The thirteen most recently added adapters are useful as case studies for unusual
 
 ## See also
 
-- [session-schema-v1.md](session-schema-v1.md) — the on-disk schema your records land in.
+- [store.md](../store.md) — the on-disk schema your records land in.
 - [etl-architecture.md](etl-architecture.md) — the three-layer pipeline.
 - [multi-provider/spec.md](multi-provider/spec.md) — the original multi-provider design that the Protocol grew out of.
 - `python-legacy: adapters/base.py` — the Protocol + dataclasses (the source of truth).

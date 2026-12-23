@@ -55,14 +55,6 @@ task list and an inbox. The artefacts land in four places:
      via timing + `agentId` — there is no explicit `parentSessionId`
      field.
 
-### Verified shape on the maintainer's machine (2026-05-07)
-
-| Source | Count | Notes |
-|---|---|---|
-| `~/.claude/teams/` directories | 9 (`chimera-build`, `default`, `hinton-impl`, `novalis-dev`, `novalis-final-stretch`, `pipeline-integration`, `schmidhuber-impl`, `stackunderflow-followups-2`, `wave-12`) | All match a `~/.claude/tasks/<same-name>/` directory. |
-| `~/.claude/tasks/` UUID dirs | ~95 | Most are TodoWrite-style per-session task lists, not team task lists. Only the matching named directories belong to teams. |
-| `is_sidechain=1` rows in fixture stores | `f63ade56-…` (StackUnderflow project, 6 of 1378) and prolifically in `codingagents.dev/agent-*.jsonl` files | The heuristic path's signal; v013 supersedes it with the materialised `team_id`. |
-
 ### Field mapping — JSONL → `messages` table
 
 The Claude adapter preserves the relevant fields on every message row:

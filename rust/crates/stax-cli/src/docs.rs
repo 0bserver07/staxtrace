@@ -414,8 +414,8 @@ Once installed, launch the dashboard:
     stax start
 
 It serves a local web UI (default `http://127.0.0.1:8081`) and opens your
-browser. Add `--headless` to skip the browser, `--port` / `--host` to change the
-bind address, and `--fresh` to clear the disk cache first. Run
+browser. Add `--headless` to skip the browser, and `--port` / `--host` to change
+the address. Run
 `stax start --help` for the full list.
 
 On first launch staxtrace discovers the transcripts your coding agents left on
@@ -428,7 +428,7 @@ this machine and builds the store at `~/.staxtrace/store.db`.
   the `memory` topic).
 - `stax doctor` — read-only store health check (see the `doctor`
   topic).
-- `stax backup create` / `list` / `restore` — snapshot the store.
+- `stax backup create` / `list` / `restore` — copy your agents' sessions.
 - `stax cfg ls` / `set` / `rm` — inspect and change configuration.
 - `stax resume [PATH]` — session/resume ids for every coding agent
   under a path (default cwd), with each agent's real resume command rendered

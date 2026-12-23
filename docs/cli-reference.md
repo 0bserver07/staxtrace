@@ -841,8 +841,9 @@ stax risk file [OPTIONS] <PATH>
 
 ### Which results were of use
 
-staxtrace counts how often a search showed a session and how often the agent then
-used it, and lists the useful ones first.
+Versions before 1.0 counted how often a search showed a session and how often the
+agent then used it. These two commands read those counts. Nothing adds to them any
+more.
 
 #### `stax discovery telemetry`
 

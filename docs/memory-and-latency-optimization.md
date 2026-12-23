@@ -38,7 +38,7 @@ automatically; staxtrace does not manage that memory.
 
 The core tables are `projects`, `sessions`, `messages`, and `ingest_log`. The ETL
 layer adds eight precomputed mart tables (`daily_mart`, `session_mart`,
-`project_mart`, `tool_mart`, `command_mart`, `message_tool_mart`,
+`project_mart`, `tool_mart`, `command_day_mart`, `message_tool_mart`,
 `provider_day_mart`, `model_day_mart`) plus `usage_events` and bookkeeping tables.
 The schema version is held in `PRAGMA user_version` and migrated on startup.
 

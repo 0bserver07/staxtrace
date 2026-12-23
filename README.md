@@ -496,9 +496,8 @@ rust/crates/
 ui/                 # React + TypeScript + Tailwind + Recharts (builds into stax-server)
 ```
 
-Design notes: [the pipeline](docs/specs/etl-architecture.md), [the store's
-schema](docs/specs/session-schema-v1.md) and [the adapter
-contract](docs/specs/adapter-contract.md).
+How it works: [what is in the store](docs/store.md), [what Claude Code's logs
+say](docs/claude-logs.md) and [adding an agent](docs/adapters.md).
 
 ---
 
