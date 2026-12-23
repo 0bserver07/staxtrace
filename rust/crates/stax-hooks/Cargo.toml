@@ -50,7 +50,7 @@ regex = "1.12"
 # feature gate, because feature unification would let another member's build
 # decide whether the capture path exists.
 rusqlite.workspace = true
-# The store, `settings::app_dir`, the three discovery queries the injection
+# The store, `settings::app_dir`, the discovery queries the injection
 # hooks run, and — load-bearing — `queries::pyjson`, whose Python int/float
 # split IS the failure heuristic (`isinstance(v, int) and v != 0` is False for
 # `1.0`) and whose `dumps_default` is byte-for-byte `json.dumps(obj)`, which is

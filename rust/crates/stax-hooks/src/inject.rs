@@ -5,7 +5,7 @@
 //!
 //! * `SessionStart` → the recent recorded sessions in this repo,
 //! * `UserPromptSubmit` → past decisions that lexically overlap the prompt,
-//! * `PreToolUse` (Edit/Write/MultiEdit) → how editing this file went wrong before.
+//! * `PreToolUse` (Edit/Write/MultiEdit) → messages of other sessions, nothing else.
 //!
 //! The output is Claude Code's context-injection envelope, rendered with
 //! `json.dumps` and **every default** — `", "` / `": "` separators and
@@ -36,6 +36,7 @@
 //!   second time per injection fire. A read-only handle cannot, which is the
 //!   ruling already on the books for the CLI verbs.
 
+use stax_core::lexical::LexicalIndex;
 use stax_core::queries::pyjson::Value;
 use stax_core::queries::{self, paths, pyjson};
 use stax_core::store::Store;
@@ -69,15 +70,11 @@ pub fn token_budget(hook_id: &str) -> i64 {
 const CHARS_PER_TOKEN: i64 = 4;
 
 const SESSION_START_LIMIT: i64 = 6;
-const USER_PROMPT_LIMIT: i64 = 3;
-const PRE_TOOL_USE_LIMIT: i64 = 3;
+const USER_PROMPT_LIMIT: usize = 3;
+/// Of how many sessions the hits are read to find those that say the very word.
+const SESSIONS_LOOKED_AT: i64 = 20;
 
 const SNIPPET_CHARS: usize = 140;
-const EVIDENCE_CHARS: usize = 140;
-
-/// `discovery.DEFAULT_MIN_OUTCOME_CONFIDENCE`, which
-/// `find_failure_modes_for_file` defaults to and `inject` never overrides.
-const DEFAULT_MIN_OUTCOME_CONFIDENCE: f64 = 0.5;
 
 // ── public entry point ──────────────────────────────────────────────────────
 
@@ -97,8 +94,9 @@ pub fn build_injection(hook_id: &str, payload: &Value, env: &HookEnv) -> String 
     let budget = token_budget(hook_id);
     let text = match event {
         "SessionStart" => session_start_context(payload, env, budget),
-        "UserPromptSubmit" => user_prompt_context(payload, env, budget),
-        "PreToolUse" => pre_tool_use_context(payload, env),
+        "UserPromptSubmit" => user_prompt_context(payload, env),
+        // Before an edit it only hands over messages. The recall hook, which is
+        // installed with it, tells what is known about the file.
         _ => Ok(String::new()),
     }
     .unwrap_or_default();
@@ -179,6 +177,9 @@ fn session_start_context(
     let Some(store) = connect(env) else {
         return Ok(String::new());
     };
+    if project_of(store.conn(), cwd).is_none() {
+        return Ok(String::new());
+    }
     let result = queries::find_sessions_in_path(
         store.conn(),
         cwd,
@@ -229,58 +230,7 @@ fn date_or_undated(last_ts: &str) -> String {
 
 // ── UserPromptSubmit: matching past decision ────────────────────────────────
 
-/// `inject._PROMPT_STOPWORDS` — tokens too generic to be a useful substring
-/// query against past message text.
-const PROMPT_STOPWORDS: [&str; 42] = [
-    "about",
-    "after",
-    "again",
-    "build",
-    "could",
-    "current",
-    "every",
-    "first",
-    "function",
-    "instead",
-    "other",
-    "please",
-    "really",
-    "right",
-    "should",
-    "still",
-    "stuff",
-    "tests",
-    "their",
-    "there",
-    "thing",
-    "these",
-    "those",
-    "using",
-    "where",
-    "which",
-    "while",
-    "would",
-    "write",
-    "files",
-    "change",
-    "create",
-    "delete",
-    "remove",
-    "update",
-    "because",
-    "before",
-    "between",
-    "implement",
-    "something",
-    "anything",
-    "everything",
-];
-
 const MIN_TOKEN_LEN: usize = 5;
-/// `inject._IDENTIFIER_CHARS` — a token carrying one of these is identifier /
-/// path / dotted-name shaped. `"::"` is a two-character member, and Python's
-/// `any(c in tok for c in _IDENTIFIER_CHARS)` tests it as a *substring*.
-const IDENTIFIER_CHARS: [&str; 4] = ["_", ".", "/", "::"];
 
 /// `inject._TOKEN_RE` = `[A-Za-z0-9_./:-]+`, scanned rather than compiled — the
 /// class is a fixed ASCII set, so a byte scan is exactly the same automaton and
@@ -307,74 +257,70 @@ fn tokens(text: &str) -> Vec<&str> {
     out
 }
 
-/// `inject._prompt_to_query` — the single most search-worthy token, or `None`.
-///
-/// `search_past_decisions` does a substring `LIKE` over past message text, so
-/// the query has to be something that plausibly *recurs verbatim*. A prompt with
-/// nothing distinctive yields `None`: inject nothing rather than match
-/// everything.
-#[must_use]
-pub fn prompt_to_query(prompt: &str) -> Option<String> {
-    if prompt.trim().is_empty() {
-        return None;
-    }
-    let window = pystr::head(prompt.trim(), 400);
-    let mut best: Option<&str> = None;
-    let mut best_score = 0.0_f64;
-    for raw in tokens(&window) {
-        let tok = raw.trim_matches(|c| matches!(c, '.' | '/' | ':' | '-'));
-        let lowered = tok.to_lowercase();
-        if pystr::len_chars(tok) < MIN_TOKEN_LEN || PROMPT_STOPWORDS.contains(&lowered.as_str()) {
-            continue;
-        }
-        let mut score = pystr::len_chars(tok) as f64;
-        if IDENTIFIER_CHARS.iter().any(|needle| tok.contains(needle)) {
-            score += 20.0; // file / identifier / dotted-name shape
-        }
-        // `any(c.isupper() for c in tok[1:])` — the camelCase / PascalCase hump,
-        // skipping the first character.
-        if tok.chars().skip(1).any(char::is_uppercase) {
-            score += 6.0;
-        }
-        if score > best_score {
-            best_score = score;
-            best = Some(tok);
-        }
-    }
-    best.map(str::to_string)
+/// Whether `word` names something in code or on disk, like `daily_mart`,
+/// `buildQuery`, `src/app.rs` or `gpt-5.6`. Words of plain language are in too many
+/// sessions to say what one was about.
+fn is_name(word: &str) -> bool {
+    let pairs = |test: fn(u8, u8) -> bool| word.as_bytes().windows(2).any(|p| test(p[0], p[1]));
+    let snake = pairs(|a, b| a.is_ascii_alphanumeric() && b == b'_');
+    let camel = pairs(|a, b| a.is_ascii_lowercase() && b.is_ascii_uppercase());
+    // Not the end of a sentence without a space after it, unless in lower case.
+    let dotted = pairs(|a, b| a == b'.' && (b.is_ascii_lowercase() || b.is_ascii_digit()));
+    let path = word.matches('/').count() > 1 || (word.contains('/') && word.contains('-'));
+    snake || camel || path || word.contains("::") || (dotted && !word.contains(".."))
 }
 
-fn user_prompt_context(
-    payload: &Value,
-    env: &HookEnv,
-    token_budget: i64,
-) -> anyhow::Result<String> {
-    let Some(prompt) = payload.get("prompt").and_then(Value::as_str) else {
+/// `inject._prompt_to_query` — what to look up for a prompt: the longest name in
+/// it, or `None`, and then nothing is said.
+#[must_use]
+pub fn prompt_to_query(prompt: &str) -> Option<String> {
+    let window = pystr::head(prompt.trim(), 400);
+    tokens(&window)
+        .into_iter()
+        .map(|raw| raw.trim_matches(|c| matches!(c, '.' | '/' | ':' | '-')))
+        .filter(|word| pystr::len_chars(word) >= MIN_TOKEN_LEN && is_name(word))
+        // The first of the longest.
+        .rev()
+        .max_by_key(|word| word.len())
+        .map(str::to_string)
+}
+
+fn user_prompt_context(payload: &Value, env: &HookEnv) -> anyhow::Result<String> {
+    let text = |key: &str| payload.get(key).and_then(Value::as_str);
+    let (Some(query), Some(cwd)) = (text("prompt").and_then(prompt_to_query), text("cwd")) else {
         return Ok(String::new());
     };
-    let Some(query) = prompt_to_query(prompt) else {
+    let (Some(store), Some(index)) = (connect(env), LexicalIndex::beside_store(&env.store_path))
+    else {
         return Ok(String::new());
     };
-    let Some(store) = connect(env) else {
+    let Some(project) = project_of(store.conn(), cwd) else {
         return Ok(String::new());
     };
-    let slug = slug_from_cwd(payload.get("cwd"), env);
-    let result = queries::search_past_decisions(
+    let found = queries::past_decisions_in(
+        &index,
         store.conn(),
         &query,
-        slug.as_deref(),
-        None,
-        USER_PROMPT_LIMIT,
-        &env.budget(token_budget),
+        &project,
+        SESSIONS_LOOKED_AT,
+        &env.budget(0),
     )?;
-
-    if result.sessions.is_empty() {
+    // The index knows words, not the signs between them. And what was said in this
+    // session is known already.
+    let name = query.to_lowercase();
+    let says_it = |snippet: &str| snippet.to_lowercase().contains(&name);
+    let mut lines: Vec<String> = found
+        .iter()
+        .filter(|session| Some(session.session_id.as_str()) != text("session_id"))
+        .filter(|session| session.snippet.as_deref().is_some_and(says_it))
+        .take(USER_PROMPT_LIMIT)
+        .map(decision_line)
+        .collect();
+    if lines.is_empty() {
         return Ok(String::new());
     }
-    let mut lines = vec![format!(
-        "[staxtrace memory] Past decisions here mention \"{query}\":"
-    )];
-    lines.extend(result.sessions.iter().map(decision_line));
+    let title = format!("[staxtrace memory] Past sessions here mention \"{query}\":");
+    lines.insert(0, title);
     lines.push(format!(
         "Full context: `stax memory decisions \"{query}\" --json`."
     ));
@@ -392,77 +338,16 @@ fn decision_line(m: &queries::SessionMatch) -> String {
     }
 }
 
-// ── PreToolUse: failure modes for the file about to be edited ────────────────
-
-fn pre_tool_use_context(payload: &Value, env: &HookEnv) -> anyhow::Result<String> {
-    let Some(file_path) = edited_file_path(payload) else {
-        return Ok(String::new());
-    };
-    let Some(store) = connect(env) else {
-        return Ok(String::new());
-    };
-    let matches = queries::find_failure_modes_for_file(
-        store.conn(),
-        &file_path,
-        None,
-        PRE_TOOL_USE_LIMIT,
-        DEFAULT_MIN_OUTCOME_CONFIDENCE,
-    )?;
-
-    if matches.is_empty() {
-        return Ok(String::new());
-    }
-    let mut lines = vec![format!(
-        "[staxtrace memory] Editing {} has gone wrong before:",
-        pystr::basename(&file_path)
-    )];
-    lines.extend(matches.iter().map(failure_line));
-    lines.push(format!(
-        "Review the full history: `stax memory file {file_path} --json`."
-    ));
-    Ok(lines.join("\n"))
-}
-
-/// `inject._edited_file_path` — the target of an Edit/Write/MultiEdit call.
-#[must_use]
-pub fn edited_file_path(payload: &Value) -> Option<String> {
-    let tool_input = payload.get("tool_input")?;
-    if !matches!(tool_input, Value::Object(_)) {
-        return None;
-    }
-    for key in ["file_path", "path", "notebook_path", "filename"] {
-        if let Some(Value::Str(value)) = tool_input.get(key)
-            && !value.trim().is_empty()
-        {
-            return Some(value.trim().to_string());
-        }
-    }
-    None
-}
-
-/// `inject._failure_line`.
-fn failure_line(m: &queries::SessionMatch) -> String {
-    let ts = date_or_undated(&m.last_ts);
-    let (outcome, evidence) = match &m.outcome {
-        Some(fields) => (
-            if fields.outcome.is_empty() {
-                "?".to_string()
-            } else {
-                fields.outcome.clone()
-            },
-            pystr::trim(&fields.outcome_evidence, EVIDENCE_CHARS),
-        ),
-        // `getattr(m, "outcome", "?") or "?"` on a row with no outcome at all.
-        None => ("?".to_string(), String::new()),
-    };
-    if evidence.is_empty() {
-        format!("  • {ts}  {outcome}")
-    } else {
-        format!("  • {ts}  {outcome}: {evidence}")
-    }
-}
-
 // ── small utils ─────────────────────────────────────────────────────────────
+
+/// The recorded project that `cwd` is in. A folder without sessions of its own is
+/// in the home folder's, if that has some, but they say nothing about the folder.
+fn project_of(conn: &rusqlite::Connection, cwd: &str) -> Option<String> {
+    let project = queries::detect_cwd_project_slug(conn, cwd)?;
+    let home = paths::home_dir().map(|home| paths::flatten(&home.to_string_lossy()));
+    let is_home = |name: &str| home.as_deref() == Some(&*paths::flatten(name));
+    (!is_home(&project) || is_home(cwd)).then_some(project)
+}
 
 /// The name of the project in a `cwd`: `/Users/a/b` → `-Users-a-b`.
 ///
@@ -668,7 +553,36 @@ mod tests {
             .expect("read production messages view");
         assert_eq!(visible, 3, "the production view must expose seeded rows");
         drop(conn);
+        let decision = "keep canonicalDispatchToken in the selected path";
+        index(&env, &[("seeded-session", &project_path, decision)]);
         (scratch, env)
+    }
+
+    /// The search index that is kept next to the store, with `(session, folder of
+    /// the project, text)`.
+    fn index(env: &HookEnv, messages: &[(&str, &str, &str)]) {
+        let path = env.store_path.with_file_name("search_index.db");
+        let conn = rusqlite::Connection::open(path).expect("create the index");
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS messages (
+                 id INTEGER PRIMARY KEY, session_id TEXT, project TEXT, role TEXT, content TEXT,
+                 timestamp TEXT, model TEXT, tokens_input INTEGER DEFAULT 0,
+                 tokens_output INTEGER DEFAULT 0);
+             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                 content, content='messages', content_rowid='id', tokenize='porter unicode61');
+             CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+                 INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+             END;",
+        )
+        .expect("index schema");
+        for (session, folder, text) in messages {
+            conn.execute(
+                "INSERT INTO messages (session_id, project, role, content, timestamp) \
+                 VALUES (?, ?, 'user', ?, '2026-07-30T09:10:00+00:00')",
+                rusqlite::params![session, paths::flatten(folder), text],
+            )
+            .expect("index row");
+        }
     }
 
     #[test]
@@ -688,6 +602,68 @@ mod tests {
             build_injection("staxtrace-inject-session-start", &payload, &env()),
             ""
         );
+    }
+
+    #[test]
+    fn a_prompt_brings_up_other_sessions_that_have_the_very_word() {
+        let (_scratch, env) = seeded_env("prompt");
+        let folder = env.cwd.to_string_lossy().into_owned();
+        let conn = rusqlite::Connection::open(&env.store_path).expect("the store");
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, session_id, first_ts, last_ts, message_count) \
+             VALUES (2, 1, 'words-apart', '2026-07-29T09:00:00+00:00', '2026-07-29T10:00:00+00:00', 1)",
+            [],
+        )
+        .expect("another session");
+        let apart = "the daily, mart by mart";
+        index(
+            &env,
+            &[
+                ("words-apart", &folder, apart),
+                ("seeded-session", &folder, "daily_mart"),
+            ],
+        );
+        let said = |prompt: &str, session: &str| {
+            let payload = obj(&[
+                ("prompt", Value::Str(prompt.to_owned())),
+                ("cwd", Value::Str(folder.clone())),
+                ("session_id", Value::Str(session.to_owned())),
+            ]);
+            build_injection("staxtrace-inject-user-prompt", &payload, &env)
+        };
+        let answer = said("is daily_mart right?", "now");
+        assert!(answer.contains("2026-07-30"), "{answer}");
+        assert!(!answer.contains("2026-07-29"), "{answer}");
+        // What this session said itself is no news to it.
+        assert_eq!(said("is daily_mart right?", "seeded-session"), "");
+        assert_eq!(said("is that right?", "now"), "");
+        std::fs::remove_file(env.store_path.with_file_name("search_index.db")).expect("remove");
+        assert_eq!(
+            said("is daily_mart right?", "now"),
+            "",
+            "no slow search instead"
+        );
+    }
+
+    #[test]
+    fn sessions_of_the_home_folder_are_not_those_of_every_folder_in_it() {
+        let (_scratch, env) = seeded_env("home");
+        let home = queries::paths::home_dir().expect("a home folder");
+        let home = home.to_string_lossy().into_owned();
+        let conn = rusqlite::Connection::open(&env.store_path).expect("the store");
+        let slug = queries::paths::flatten(&home);
+        conn.execute(
+            "UPDATE projects SET path = NULL, slug = ?",
+            rusqlite::params![slug],
+        )
+        .expect("rename");
+        drop(conn);
+        let said = |folder: &str| {
+            let payload = obj(&[("cwd", Value::Str(folder.to_owned()))]);
+            build_injection("staxtrace-inject-session-start", &payload, &env)
+        };
+        assert!(said(&home).contains("prior recorded coding sessions"));
+        assert_eq!(said(&format!("{home}/a-new-project")), "");
     }
 
     #[test]
@@ -725,7 +701,6 @@ mod tests {
         let (_scratch, env) = seeded_env("matrix");
         let project_path = env.cwd.to_string_lossy().into_owned();
         let source_dir = env.cwd.join("src").to_string_lossy().into_owned();
-        let file_path = env.cwd.join("src/lib.rs").to_string_lossy().into_owned();
         let cases = [
             (
                 "staxtrace-inject-session-start",
@@ -746,13 +721,6 @@ mod tests {
                 ]),
                 "UserPromptSubmit",
                 "canonicalDispatchToken",
-            ),
-            (
-                "staxtrace-inject-pre-tool-use",
-                "stackunderflow-inject-pre-tool-use",
-                obj(&[("tool_input", obj(&[("file_path", Value::Str(file_path))]))]),
-                "PreToolUse",
-                "has gone wrong before",
             ),
         ];
 
@@ -836,6 +804,7 @@ mod tests {
             Some(&env.app_dir),
         )
         .expect("seed second inbox message");
+        // The file has failed before, which is for the recall hook to tell.
         let pretool_output = crate::handlers::run(
             "staxtrace-inject-pre-tool-use",
             &obj(&[(
@@ -850,13 +819,8 @@ mod tests {
         )
         .stdout;
         assert!(pretool_output.contains("second coordination note"));
-        let inbox = pretool_output
-            .find("[staxtrace inbox]")
-            .expect("pre-tool inbox block");
-        let memory = pretool_output
-            .find("[staxtrace memory]")
-            .expect("pre-tool memory block");
-        assert!(inbox < memory, "the inbox must remain ahead of memory");
+        assert!(pretool_output.contains("[staxtrace inbox]"));
+        assert!(!pretool_output.contains("[staxtrace memory]"));
         assert!(stax_core::agent_inbox::list_messages(false, Some(&env.app_dir)).is_empty());
     }
 
@@ -871,20 +835,33 @@ mod tests {
 
     #[test]
     fn the_query_picker_favours_identifier_shapes() {
-        // `services/discovery.py` carries a `/` and a `.` → +20, and is long.
         assert_eq!(
             prompt_to_query("please update services/discovery.py now").as_deref(),
             Some("services/discovery.py")
         );
-        // All-stopwords / too-short → nothing to say.
-        assert_eq!(prompt_to_query("please update the tests"), None);
-        assert_eq!(prompt_to_query("   "), None);
-        assert_eq!(prompt_to_query(""), None);
-        // The camelCase hump (+6) beats the longer plain word.
-        assert_eq!(
-            prompt_to_query("rename theThing to otherwise").as_deref(),
-            Some("theThing")
-        );
+        // The longest, and of those the first.
+        for (prompt, query) in [
+            ("rename theThing to otherwise", "theThing"),
+            ("is daily_mart slower than tool_mart?", "daily_mart"),
+            ("price gpt-5.6 like gpt-5.5", "gpt-5.6"),
+            ("look in web/my-shop", "web/my-shop"),
+            ("see src/pages/home and Cart::total()", "src/pages/home"),
+        ] {
+            let found = prompt_to_query(prompt);
+            assert_eq!(found.as_deref(), Some(query), "{prompt}");
+        }
+        // Plain words are everywhere.
+        for prompt in [
+            "",
+            "   ",
+            "please continue",
+            "is the certificate page done?",
+            "make it work it..review the configuration",
+            "yes and/or no, IMPORTANT",
+            "That is wrong.Stop now. e.g. this",
+        ] {
+            assert_eq!(prompt_to_query(prompt), None, "{prompt}");
+        }
     }
 
     #[test]
@@ -898,8 +875,8 @@ mod tests {
     fn strip_of_the_token_edges_matches_python() {
         // `raw.strip("./:-")` — both ends, any of the four characters.
         assert_eq!(
-            prompt_to_query("...configuration...").as_deref(),
-            Some("configuration")
+            prompt_to_query("...config.toml...").as_deref(),
+            Some("config.toml")
         );
     }
 
@@ -946,27 +923,6 @@ mod tests {
             assert_eq!(slug_from_cwd(Some(&cwd), &env()).as_deref(), Some(slug));
         }
         assert_eq!(slug_from_cwd(None, &env()), None);
-    }
-
-    #[test]
-    fn the_edited_path_probe_order_is_the_references() {
-        let payload = Value::Object(vec![(
-            "tool_input".into(),
-            Value::Object(vec![
-                ("path".into(), Value::Str("/second".into())),
-                ("file_path".into(), Value::Str("  /first  ".into())),
-            ]),
-        )]);
-        assert_eq!(edited_file_path(&payload).as_deref(), Some("/first"));
-        // Whitespace-only is not a path.
-        let payload = Value::Object(vec![(
-            "tool_input".into(),
-            Value::Object(vec![("file_path".into(), Value::Str("   ".into()))]),
-        )]);
-        assert_eq!(edited_file_path(&payload), None);
-        // A non-dict tool_input is not probed at all.
-        let payload = Value::Object(vec![("tool_input".into(), Value::Str("x".into()))]);
-        assert_eq!(edited_file_path(&payload), None);
     }
 
     #[test]

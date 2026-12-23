@@ -26,7 +26,7 @@
 //! and the next reader must not assume it: the injection half is read-only
 //! (DIV-200), the capture half is not.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, config::DbConfig};
 use stax_core::queries::pyjson::Value;
 use stax_core::queries::{pyjson, pytime};
 
@@ -579,6 +579,12 @@ fn session_totals_inner(session_id: &str, env: &HookEnv) -> anyhow::Result<Value
 
 // ── write path ──────────────────────────────────────────────────────────────
 
+/// How long a hook waits while another process writes. The agent waits with it.
+const BUSY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The most a hook moves from the write-ahead log into the store, in bytes.
+const TO_MOVE: u64 = 16 << 20;
+
 /// `store.db.connect` — read-write, creating the file if missing, with the
 /// standard PRAGMAs. See DIV-201: this is the reference's helper, ported.
 fn open_store(env: &HookEnv) -> anyhow::Result<Connection> {
@@ -586,9 +592,17 @@ fn open_store(env: &HookEnv) -> anyhow::Result<Connection> {
         std::fs::create_dir_all(parent)?;
     }
     let conn = Connection::open(&env.store_path)?;
+    conn.busy_timeout(BUSY)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    // SQLite has whoever writes next, or leaves last, move what was written into
+    // the store. After a large read that is gigabytes.
+    let log = std::fs::metadata(env.store_path.with_extension("db-wal"));
+    if log.is_ok_and(|log| log.len() > TO_MOVE) {
+        conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    }
     Ok(conn)
 }
 
@@ -638,9 +652,6 @@ fn write_event(
         .filter(|value| !value.is_empty());
 
     let conn = open_store(env)?;
-    // Don't make a hot-path hook block forever on a busy writer (the watcher),
-    // but don't drop the event at the first contention either.
-    conn.busy_timeout(std::time::Duration::from_millis(3_000))?;
     ensure_captured_events_table(&conn)?;
     let project_id = resolve_project_id(&conn, payload.get("cwd"), HOST_PROVIDER, env);
     conn.execute(
@@ -1020,6 +1031,43 @@ mod tests {
             fs::read_to_string(blocker).expect("blocker survives"),
             "block"
         );
+    }
+
+    #[test]
+    fn a_hook_leaves_a_large_log_to_whoever_wrote_it() {
+        let scratch = Scratch::new("large-log");
+        let env = scratch_env(&scratch, 1_785_456_000_000_000);
+        let stop = obj(&[("session_id", Value::Str("s".into()))]);
+        let _ = run("staxtrace-stop", &stop, false, &env);
+        let log = scratch.path.join("store.db-wal");
+        assert!(!log.exists(), "a small one is moved at once");
+
+        // Another process has just written more than a hook should wait for.
+        let other = Connection::open(&env.store_path).expect("the store");
+        other
+            .execute_batch(
+                "PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE filler (body BLOB);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20)
+                 INSERT INTO filler SELECT zeroblob(1 << 20) FROM n;",
+            )
+            .expect("a large write");
+        other
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .expect("as after a crash");
+        drop(other);
+        let before = fs::metadata(&log).expect("the log").len();
+        assert!(before > TO_MOVE);
+
+        let later = scratch_env(&scratch, 1_785_456_001_000_000);
+        let _ = run("staxtrace-stop", &stop, false, &later);
+        assert!(fs::metadata(&log).expect("still there").len() >= before);
+        let kept: i64 = Connection::open(&env.store_path)
+            .and_then(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM captured_events", [], |row| row.get(0))
+            })
+            .expect("both events");
+        assert_eq!(kept, 2);
     }
 
     #[test]

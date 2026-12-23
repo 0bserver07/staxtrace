@@ -4243,6 +4243,25 @@ pub fn search_past_decisions_indexed(
     }
 }
 
+/// [`search_past_decisions_indexed`], but only what the index has: without one
+/// there is no answer, instead of a slow one.
+///
+/// # Errors
+/// When a query fails.
+pub fn past_decisions_in(
+    index: &crate::lexical::LexicalIndex,
+    conn: &Connection,
+    query: &str,
+    project: &str,
+    limit: i64,
+    budget: &rank::Budget,
+) -> Result<Vec<SessionMatch>> {
+    let found = fts_decisions(conn, index, query, Some(project), None, limit)?;
+    Ok(found.map_or_else(Vec::new, |(matches, relevance)| {
+        budgeted(conn, matches, budget, &relevance).sessions
+    }))
+}
+
 /// `discovery._fts_decisions` — bm25 candidates, store provenance, Python
 /// snippets. `None` means "index not populated, fall back to the `LIKE` scan".
 fn fts_decisions(
