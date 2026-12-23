@@ -16,7 +16,7 @@
 //! grep for them.
 
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -268,7 +268,7 @@ fn regular_file_size(path: &Path) -> Option<u64> {
 /// only — no universal-newline translation), because `offset += len(raw_line)`
 /// is what keeps `seq` aligned with the file's bytes.
 pub struct JsonlLines {
-    reader: Option<BufReader<File>>,
+    reader: Option<Box<dyn BufRead>>,
     offset: u64,
 }
 
@@ -279,10 +279,7 @@ impl JsonlLines {
     /// iterator that is immediately exhausted.
     #[must_use]
     pub fn open(path: &Path, since_offset: i64) -> Self {
-        let empty = Self {
-            reader: None,
-            offset: 0,
-        };
+        let empty = Self::of(None, 0);
         let Some(size) = regular_file_size(path) else {
             return empty;
         };
@@ -309,10 +306,12 @@ impl JsonlLines {
             }
             offset = target;
         }
-        Self {
-            reader: Some(reader),
-            offset,
-        }
+        Self::of(Some(Box::new(reader)), offset)
+    }
+
+    /// The lines of a log that `reader` has from byte `offset` on.
+    pub(crate) fn of(reader: Option<Box<dyn BufRead>>, offset: u64) -> Self {
+        Self { reader, offset }
     }
 }
 
@@ -322,7 +321,9 @@ impl Iterator for JsonlLines {
     fn next(&mut self) -> Option<Self::Item> {
         let reader = self.reader.as_mut()?;
         let mut line = Vec::new();
-        match read_until_newline(reader, &mut line) {
+        // The trailing newline stays, and with it the count Python's
+        // `len(raw_line)` reports.
+        match reader.read_until(b'\n', &mut line) {
             Ok(0) => {
                 self.reader = None;
                 None
@@ -346,68 +347,11 @@ impl Iterator for JsonlLines {
     }
 }
 
-/// `BufRead::read_until` without requiring the caller to import the trait, and
-/// with the byte count Python's `len(raw_line)` reports.
-fn read_until_newline(reader: &mut BufReader<File>, out: &mut Vec<u8>) -> std::io::Result<usize> {
-    use std::io::BufRead;
-    reader.read_until(b'\n', out)
-}
-
-/// Read at most `limit` bytes from the head of `path` (`codex.py:236` —
-/// `fh.read(max(int(upto), 0))`), or `None` when the file cannot be opened.
-#[must_use]
-pub fn read_prefix(path: &Path, limit: i64) -> Option<Vec<u8>> {
-    let limit = usize::try_from(limit.max(0)).unwrap_or(usize::MAX);
-    let file = File::open(path).ok()?;
-    let mut buf = Vec::new();
-    let mut handle = file.take(limit as u64);
-    handle.read_to_end(&mut buf).ok()?;
-    Some(buf)
-}
-
-/// `bytes.splitlines()` — splits on `\n`, `\r`, and `\r\n`, dropping the
-/// terminator (`codex.py:240`).
+/// `bytes.splitlines(keepends=True)`: the lines, which end at `\n`, `\r` or
+/// `\r\n`, each with its end.
 ///
-/// Python's *str* `splitlines` also breaks on `\v\f\x1c\x1d\x1e\x85` and the
-/// Unicode separators; the `bytes` flavour used here does not, and neither does
-/// this.
-#[must_use]
-pub fn splitlines(data: &[u8]) -> Vec<&[u8]> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
-    while i < data.len() {
-        match data[i] {
-            b'\n' => {
-                out.push(&data[start..i]);
-                i += 1;
-                start = i;
-            }
-            b'\r' => {
-                out.push(&data[start..i]);
-                i += if data.get(i + 1) == Some(&b'\n') {
-                    2
-                } else {
-                    1
-                };
-                start = i;
-            }
-            _ => i += 1,
-        }
-    }
-    if start < data.len() {
-        out.push(&data[start..]);
-    }
-    out
-}
-
-/// `bytes.splitlines(keepends=True)` — the same split as [`splitlines`], with
-/// each terminator left on the end of its line (`cursor_agent.py:366`).
-///
-/// The terminator is what makes this a different function rather than a flag on
-/// the other one: `cursor_agent._read_text` computes `offset += len(line_bytes)`
-/// as it walks, so `seq` is only a byte offset if the `\n` (or `\r\n`) is still
-/// part of the line's length.
+/// The end counts: `cursor_agent` adds up the lengths of the lines as it walks, so
+/// `seq` is only a byte offset if it is part of them.
 #[must_use]
 pub fn splitlines_keepends(data: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
@@ -530,16 +474,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(JsonlLines::open(&path, 0).count(), 0);
         assert_eq!(stat_or_skip(&path), None);
-    }
-
-    #[test]
-    fn splitlines_matches_bytes_splitlines() {
-        assert_eq!(
-            splitlines(b"a\nb\r\nc\rd"),
-            vec![&b"a"[..], b"b", b"c", b"d"]
-        );
-        assert_eq!(splitlines(b"a\n"), vec![&b"a"[..]]);
-        assert_eq!(splitlines(b""), Vec::<&[u8]>::new());
     }
 
     #[test]

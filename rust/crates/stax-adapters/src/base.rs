@@ -188,6 +188,19 @@ impl Speed {
     }
 }
 
+/// What a request took, by how it is priced.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tokens {
+    /// Input that wasn't in the cache.
+    pub input: i64,
+    /// Output, with what the model reasoned.
+    pub output: i64,
+    /// Input that was written to the cache.
+    pub cache_creation: i64,
+    /// Input that was read from the cache.
+    pub cache_read: i64,
+}
+
 /// One normalised message-level record — the same shape for all 20 providers
 /// (`base.py:81`).
 ///
@@ -305,6 +318,12 @@ pub trait SourceAdapter {
         let mut out = Vec::new();
         self.read_into(session, since_offset, &mut |record| out.push(record));
         out
+    }
+
+    /// Whether the last reading of `session` left something for a later one, though
+    /// the log may never change again. It is looked at again then.
+    fn is_unfinished(&self, _session: &SessionRef) -> bool {
+        false
     }
 
     /// Roots the ETL watcher should follow (`WatchableAdapter.watch_paths`).

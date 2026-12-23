@@ -1,6 +1,6 @@
 //! Fixture pack → adapter → normalizer → events, diffed against the reference.
 //!
-//! The same fourteen packs under `tests/fixtures/beta_normalizers/` that
+//! The packs under `tests/fixtures/beta_normalizers/` that
 //! `tests/python-legacy: etl/normalize/test_beta_normalizers.py` uses, run
 //! through the identical pipeline on both sides. Two properties make this a
 //! statement about the code rather than about two copies of a fixture:
@@ -228,11 +228,10 @@ fn py_scalar(value: &PyValue) -> String {
 /// laid-out tree.
 fn build_adapter(provider: &str, root: &Path) -> Box<dyn SourceAdapter> {
     use stax_adapters::{
-        cline, codeium, codex, continue_ext, copilot, cursor_agent, droid, gemini, kiro, openclaw,
+        cline, codeium, continue_ext, copilot, cursor_agent, droid, gemini, kiro, openclaw,
         opencode, pi, qwen,
     };
     match provider {
-        "codex" => Box::new(codex::CodexAdapter::with_sessions_root(root.join("codex"))),
         "cursor-agent" => Box::new(cursor_agent::CursorAgentAdapter::with_roots(
             root.join("projects"),
             root.join("missing.db"),
@@ -308,10 +307,10 @@ fn rust_events(provider: &str, root: &Path) -> String {
     out
 }
 
-/// The fourteen packs, with the Python registry key each one drives.
-const PACKS: [&str; 14] = [
+/// The packs, with the Python registry key each one drives. Not Codex's, which is
+/// read by other rules now.
+const PACKS: [&str; 13] = [
     "codeium",
-    "codex",
     "continue",
     "copilot",
     "cursor-agent",
@@ -367,7 +366,7 @@ fn every_fixture_pack_normalizes_identically_on_both_sides() {
     if reference_python().is_none() {
         eprintln!(
             "SKIPPED: no reference interpreter (set STAX_PARITY_PYTHON or put \
-             the Python tree beside this worktree). The fourteen fixture packs \
+             the Python tree beside this worktree). The fixture packs \
              are UNVERIFIED in this run."
         );
         return;

@@ -34,8 +34,9 @@ use serde_json::Value;
 use super::enricher::has_result_block_of;
 use super::pytext::{contains_ci, find_ci, is_py_space, py_str, py_truthy, starts_with_ci};
 
-/// `_CANCEL_MARKER` / `INTERRUPT_PREFIX` — exported by Python for the aggregator.
-pub const INTERRUPT_PREFIX: &str = "[Request interrupted by user for tool use]";
+/// How Claude Code's note begins that the user stopped a reply. It goes on with
+/// ` for tool use]` if a tool was running.
+pub const INTERRUPT_PREFIX: &str = "[Request interrupted by user";
 
 /// `_ABORT_SIGNAL` / `INTERRUPT_API`.
 pub const INTERRUPT_API: &str = "API Error: Request was aborted.";

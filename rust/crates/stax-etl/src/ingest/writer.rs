@@ -48,8 +48,7 @@ use rusqlite::{Connection, OptionalExtension, params_from_iter};
 use stax_adapters::base::{Record, SessionRef, SourceAdapter, SourceKind};
 use stax_core::subagent::{self, AGENT, WORK_OF};
 
-use super::pyraw;
-use super::{Clock, guard};
+use super::{Clock, guard, old_codex, pyraw};
 use crate::normalize::pass::MESSAGE_COLUMNS;
 use crate::normalize::{self, MsgRow, NormalizeContext};
 
@@ -310,7 +309,14 @@ fn ingest_body(
         )?;
     }
 
-    write_ingest_log(conn, session, max_seq, clock)?;
+    // When the log changed, and never if a reply in it isn't complete: then it is
+    // looked at again, though it may stay as it is.
+    let changed = if adapter.is_unfinished(session) {
+        0.0
+    } else {
+        session.file_mtime
+    };
+    write_ingest_log(conn, session, changed, max_seq, clock)?;
 
     // The per-file normalize + insert hook. Converts the messages we just
     // inserted into `usage_events` rows in the same transaction. Idempotent via
@@ -357,6 +363,9 @@ fn handle_record(
         // First record of this file: now we know there is something to attach.
         // Both upserts are idempotent, so a resumed read of an already-known
         // file just re-finds the existing rows.
+        if *max_seq == 0 {
+            old_codex::take_out(conn, session)?;
+        }
         let project_id = upsert_project(conn, session)?;
         *session_fk = Some(upsert_session(conn, project_id, session, record)?);
     }
@@ -396,6 +405,7 @@ fn handle_record(
 fn write_ingest_log(
     conn: &Connection,
     session: &SessionRef,
+    changed: f64,
     max_seq: i64,
     clock: &dyn Clock,
 ) -> Result<()> {
@@ -421,7 +431,7 @@ fn write_ingest_log(
                     path,
                     session.provider,
                     session.session_id,
-                    session.file_mtime,
+                    changed,
                     session.file_size as i64,
                     max_seq,
                     clock.unix_seconds(),
@@ -450,7 +460,7 @@ fn write_ingest_log(
                 rusqlite::params![
                     path,
                     session.provider,
-                    session.file_mtime,
+                    changed,
                     session.file_size as i64,
                     max_seq,
                     clock.unix_seconds(),
@@ -692,7 +702,7 @@ pub fn ensure_partition(conn: &Connection, partition: &str) -> Result<bool> {
 }
 
 /// `_list_partitions` — every partition table name, sorted.
-fn list_partitions(conn: &Connection) -> Result<Vec<String>> {
+pub(super) fn list_partitions(conn: &Connection) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(
         "SELECT name FROM sqlite_master WHERE type = 'table' \
          AND (name GLOB 'messages_[0-9][0-9][0-9][0-9][0-9][0-9]' \

@@ -53,6 +53,10 @@ rusqlite.workspace = true
 # the depth; see the ceiling measurement in `jsonl::MAX_JSON_DEPTH`. Features
 # are not recorded in Cargo.lock, so this adds no lock churn for the fleet.
 serde_json = { workspace = true, features = ["unbounded_depth"] }
+# Codex packs its older logs with zstd (`packed`). A decoder written in Rust, so
+# that no target needs one more C library. It has a third of the C one's speed,
+# 457 against 1,567 MB/s measured: seconds for 12 GB of logs that are read once.
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # The integration tests build a synthetic `state.vscdb` for the Cursor parity

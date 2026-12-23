@@ -300,6 +300,8 @@ pub fn stringify_result_content(content: Option<&Value>) -> String {
 pub struct ResultInfo {
     /// What the tool returned.
     pub text: String,
+    /// How long it was, if the store has only a part of it.
+    pub size: Option<i64>,
     /// The error flag, where the transcript has one.
     pub is_error: Option<bool>,
     /// When the message with the result was written.
@@ -370,6 +372,7 @@ pub fn find_results<T>(
                 call,
                 ResultInfo {
                     text: stringify_result_content(map.get("content")),
+                    size: map.get("size").and_then(Value::as_i64),
                     is_error,
                     ts: row.get(0)?,
                 },
@@ -1103,7 +1106,9 @@ impl<'a> Events<'a> {
         let text = result.map(|info| info.text.as_str());
         event.summary = summarize_tool_call(&event.tool_name, Some(input), text);
         event.target_path = input_path(input);
-        event.byte_count = byte_count(&event.tool_name, input, text);
+        event.byte_count = result
+            .and_then(|info| info.size)
+            .or_else(|| byte_count(&event.tool_name, input, text));
         event.success = event
             .success
             .or_else(|| result.and_then(|info| info.is_error).map(|error| !error));

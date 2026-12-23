@@ -2,10 +2,9 @@
 //!
 //! Two kinds of evidence, deliberately different:
 //!
-//! * **Counts on the real agent homes.** `~/.claude` and `~/.codex` are read
-//!   (never written) by both implementations, and the enumerated session counts
-//!   must agree. This is the wave's demo criterion — `stax scan` counts ==
-//!   Python's on the real store.
+//! * **Counts on the real agent homes.** They are read (never written) by both
+//!   implementations, and the enumerated session counts must agree. Not Codex's:
+//!   only this one knows its packed and archived logs.
 //! * **Field-level diffs on the checked-in fixture packs.** The same bytes go
 //!   through both parsers and every `Record` field is compared, `raw_json`
 //!   included. Fixtures rather than the live tree because the live tree is
@@ -74,7 +73,12 @@ fn enumerate_counts_match_python_on_the_real_agent_homes() {
         // `_COUNT_PROVIDERS` fails here instead of going unmeasured.
         let rust: String = stax_adapters::registered()
             .iter()
+            .filter(|adapter| adapter.name() != stax_adapters::codex::NAME)
             .map(|adapter| format!("{}\t{}\n", adapter.name(), adapter.enumerate().len()))
+            .collect();
+        let python: String = python
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with("codex\t"))
             .collect();
         if python == rust {
             eprintln!("real-home enumerate counts agree:\n{}", rust.trim_end());
@@ -223,82 +227,12 @@ fn claude_legacy_history_pseudo_session_parses_identically() {
 }
 
 #[test]
-fn codex_fixture_packs_parse_identically() {
-    if reference_python().is_none() {
-        note_missing_reference("codex_fixture_packs_parse_identically");
-        return;
-    }
-    // Two packs: the defensive one (a truncated JSON line mid-file, tool calls,
-    // two token_count turns) and the beta-normalizer one (a mid-session
-    // turn_context repeat).
-    for pack in [
-        "tests/mock-data/codex-sessions",
-        "tests/fixtures/beta_normalizers/codex",
-    ] {
-        let root = fixture(pack);
-        let root_arg = root.to_string_lossy().into_owned();
-        let adapter = CodexAdapter::with_sessions_root(&root);
-        assert_same_lines(
-            &format!("{pack} refs"),
-            &run_python_reference(&["refs", "codex", "--codex-root", &root_arg]),
-            &rust_refs(&adapter),
-        );
-        assert_same_lines(
-            &format!("{pack} records"),
-            &run_python_reference(&["records", "codex", "--codex-root", &root_arg]),
-            &rust_records(&adapter, 0),
-        );
-    }
-}
-
-#[test]
-fn resumed_reads_match_python_at_every_line_boundary() {
-    if reference_python().is_none() {
-        note_missing_reference("resumed_reads_match_python_at_every_line_boundary");
-        return;
-    }
-    // The batch-boundary case that cost 1,486 messages their usage events: a
-    // watermark that lands past a turn_context. Sweeping *every* line start
-    // covers the boundary wherever it falls, which is the only honest way to
-    // test a seed that only matters at one specific offset.
-    let root = fixture("tests/mock-data/codex-sessions");
-    let root_arg = root.to_string_lossy().into_owned();
-    let adapter = CodexAdapter::with_sessions_root(&root);
-    let session = adapter.enumerate().pop().expect("one rollout");
-    let bytes = std::fs::read(&session.file_path).expect("read rollout");
-
-    let mut offset = 0_i64;
-    let mut boundaries = vec![0_i64];
-    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
-        offset += i64::try_from(line.len()).expect("offset fits");
-        boundaries.push(offset);
-    }
-    assert!(boundaries.len() > 5, "fixture should have several lines");
-
-    for since in boundaries {
-        let flag = since.to_string();
-        assert_same_lines(
-            &format!("codex resumed read at {since}"),
-            &run_python_reference(&[
-                "records",
-                "codex",
-                "--codex-root",
-                &root_arg,
-                "--since-offset",
-                &flag,
-            ]),
-            &rust_records(&adapter, since),
-        );
-    }
-}
-
-#[test]
 fn claude_resumed_reads_match_python_at_every_line_boundary() {
     if reference_python().is_none() {
         note_missing_reference("claude_resumed_reads_match_python_at_every_line_boundary");
         return;
     }
-    // The same sweep for claude, over the smallest fixture session so the
+    // A watermark can land anywhere. Over the smallest fixture session, so the
     // O(lines²) sweep stays cheap.
     let home = TempDir::new("claude-resume");
     symlink_dir(&fixture("tests/mock-data"), &home.path().join("projects"));

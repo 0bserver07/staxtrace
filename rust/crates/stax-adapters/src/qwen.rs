@@ -12,9 +12,7 @@
 //! [`normalize_usage`] flattens that into the canonical four slots the store
 //! keeps for every provider: fresh input only, reasoning folded into output,
 //! cached input under `cache_read`, and `cache_creation` at 0 because Qwen never
-//! surfaces a cache write. Identical in shape to
-//! [`crate::codex::canonicalize_openai_usage`] — same convention, different key
-//! names.
+//! surfaces a cache write.
 //!
 //! ## Environment, injected
 //!
@@ -30,7 +28,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::base::{
-    Record, SessionRef, SourceAdapter, Speed, file_name, file_stem, glob_suffix, home_dir,
+    Record, SessionRef, SourceAdapter, Speed, Tokens, file_name, file_stem, glob_suffix, home_dir,
     read_dir_sorted, stat_ref_fields,
 };
 use crate::jsonl::{JsonlLines, parse_json, py_bytes_strip};
@@ -316,24 +314,19 @@ pub fn tools_from_parts(parts: Option<&Value>) -> Vec<String> {
 /// Flatten Qwen's `usageMetadata` into the canonical four slots
 /// (`_normalize_usage`).
 #[must_use]
-pub fn normalize_usage(usage: Option<&Value>) -> crate::codex::CanonicalTokens {
+pub fn normalize_usage(usage: Option<&Value>) -> Tokens {
     let Some(usage) = usage.and_then(Value::as_object) else {
-        return crate::codex::CanonicalTokens {
-            input: 0,
-            output: 0,
-            cache_creation: 0,
-            cache_read: 0,
-        };
+        return Tokens::default();
     };
     canonicalize(usage)
 }
 
-fn canonicalize(usage: &Map<String, Value>) -> crate::codex::CanonicalTokens {
+fn canonicalize(usage: &Map<String, Value>) -> Tokens {
     let prompt = pyval::safe_int(usage.get("promptTokenCount"));
     let candidates = pyval::safe_int(usage.get("candidatesTokenCount"));
     let thoughts = pyval::safe_int(usage.get("thoughtsTokenCount"));
     let cached = pyval::safe_int(usage.get("cachedContentTokenCount"));
-    crate::codex::CanonicalTokens {
+    Tokens {
         input: (prompt - cached).max(0),
         output: candidates.saturating_add(thoughts),
         cache_creation: 0,

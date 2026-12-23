@@ -718,7 +718,7 @@ fn index_stats(state: &AppState) -> Value {
             .unwrap_or(0)
     };
     let total_messages = scalar("SELECT COUNT(*) as c FROM messages");
-    let total_projects = scalar("SELECT COUNT(*) as c FROM index_metadata");
+    let total_projects = scalar("SELECT COUNT(DISTINCT project) FROM messages");
 
     let models: Vec<Value> = conn
         .as_ref()
@@ -743,7 +743,9 @@ fn index_stats(state: &AppState) -> Value {
         .and_then(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT project, indexed_at, message_count FROM index_metadata ORDER BY project",
+                    // The index's notes about itself begin with a dot.
+                    "SELECT project, indexed_at, message_count FROM index_metadata \
+                      WHERE project NOT GLOB '.*' ORDER BY project",
                 )
                 .ok()?;
             let rows = stmt

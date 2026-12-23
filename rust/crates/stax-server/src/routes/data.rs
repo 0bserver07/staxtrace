@@ -700,6 +700,9 @@ async fn get_dashboard_data(
     Ok(JsonBody::ok(Value::Object(body)))
 }
 
+/// A section of the statistics each, by its name.
+type Sections = Map<String, Value>;
+
 /// The agents that worked in the project, all of them whatever the filter, and
 /// its statistics (`None` when the filter leaves no agent).
 ///
@@ -713,7 +716,7 @@ fn dashboard_statistics(
     timezone_offset: i64,
     provider_filter: Option<&BTreeSet<String>>,
     model_filter: Option<&BTreeSet<String>>,
-) -> Result<(Vec<String>, Option<Map<String, Value>>), HttpError> {
+) -> Result<(Vec<String>, Option<Sections>), HttpError> {
     let conn = state.connect().map_err(|err| any_500(&err))?;
     let mut providers: Vec<String> = project_rows(&conn, log_path)?
         .into_iter()

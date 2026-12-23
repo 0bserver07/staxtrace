@@ -22,6 +22,8 @@ use stax_core::subagent::{AGENT, WORK_OF};
 
 /// The `index_metadata` row holding the last store message id indexed.
 const WATERMARK: &str = ".store-watermark";
+/// The row that says that no text of a Codex session is from an earlier reading.
+const CODEX: &str = ".codex-sessions";
 /// Store ids read per transaction: bounded memory, and progress that survives
 /// an interrupted first pass.
 const WINDOW: i64 = 20_000;
@@ -121,6 +123,7 @@ pub fn refresh(store: &Connection, index_path: &Path) -> Result<u64> {
             |row| row.get(0),
         )
         .optional()?;
+    forget_old_codex(store, &mut index, watermark.unwrap_or(0))?;
     if watermark.is_some_and(|mark| mark >= last) {
         return Ok(0);
     }
@@ -193,6 +196,41 @@ pub fn refresh(store: &Connection, index_path: &Path) -> Result<u64> {
     Ok(added)
 }
 
+/// Drop what the index has of the Codex sessions that were read anew: all they say
+/// is in messages after the `watermark` ([`super::old_codex`]). Once per index.
+fn forget_old_codex(store: &Connection, index: &mut Connection, watermark: i64) -> Result<()> {
+    let is_done = index
+        .prepare("SELECT 1 FROM index_metadata WHERE project = ?")?
+        .exists([CODEX])?;
+    if is_done {
+        return Ok(());
+    }
+    let mut sessions = store.prepare(
+        "SELECT s.id, s.session_id FROM projects p JOIN sessions s ON s.project_id = p.id \
+          WHERE p.provider = 'codex'",
+    )?;
+    let mut known =
+        store.prepare("SELECT 1 FROM messages WHERE session_fk = ? AND +id <= ? LIMIT 1")?;
+    let mut old: Vec<String> = Vec::new();
+    let mut rows = sessions.query([])?;
+    while let Some(row) = rows.next()? {
+        if !known.exists([row.get::<_, i64>(0)?, watermark])? {
+            old.push(row.get(1)?);
+        }
+    }
+    let change = index.transaction()?;
+    change.execute(
+        "DELETE FROM messages WHERE session_id IN (SELECT value FROM json_each(?))",
+        [serde_json::to_string(&old)?],
+    )?;
+    change.execute(
+        "INSERT INTO index_metadata (project, indexed_at) \
+         VALUES (?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+        [CODEX],
+    )?;
+    Ok(change.commit()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,12 +238,12 @@ mod tests {
     fn store() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT);
+            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT, provider TEXT);
              CREATE TABLE sessions (id INTEGER PRIMARY KEY, session_id TEXT, project_id INTEGER,
                                     agent_role TEXT, spawned_by_session_id TEXT);
              CREATE TABLE messages (id INTEGER PRIMARY KEY, session_fk INTEGER, role TEXT,
                                     content_text TEXT, timestamp TEXT, model TEXT);
-             INSERT INTO projects VALUES (1, '-x-app');
+             INSERT INTO projects VALUES (1, '-x-app', 'claude');
              INSERT INTO sessions (id, session_id, project_id) VALUES (1, 'old', 1), (2, 'new', 1);
              INSERT INTO messages VALUES
                (1, 1, 'user',      'fix the cache watermark', '2026-05-01T10:00:00Z', NULL),

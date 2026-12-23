@@ -21,9 +21,7 @@
 //! comes from the most recent `model_change` event — which means a **resumed**
 //! read must know about `model_change` events that sit *before* its watermark,
 //! or every record past the resume floor is stamped `openclaw-unknown` and the
-//! normalizer drops it as unpriceable. [`scan_for_model`] is that pre-scan; it
-//! is the same failure the codex adapter's `model_before_offset` exists to
-//! prevent, arrived at independently in the Python original.
+//! normalizer drops it as unpriceable. [`scan_for_model`] is that pre-scan.
 
 use std::path::{Path, PathBuf};
 
