@@ -6,28 +6,12 @@
 //!   already-ported `/api/webhooks/{github,gitlab,ci}` endpoints on a dedicated
 //!   port, separate from the dashboard, so a tunnel can reach the receiver
 //!   without reaching the dashboard behind it.
-//! * `ingest github` — the REST backfill. **Not registered.** See below.
+//! * `ingest github` — asks `api.github.com` for a repository's pull requests
+//!   and workflow runs. It is the only command here that goes to the internet,
+//!   and only when it is typed.
 //!
-//! # Why `ingest github` is absent rather than stubbed
-//!
-//! `github_ingest.backfill_repo` makes outbound **HTTPS** calls to
-//! `api.github.com` — by its own module docstring, one of only three non-local
-//! hops in the codebase. A TLS client is an open architect manifest decision
-//! (**DIV-199**, filed for the pricing fetch), and this campaign's brief forbids
-//! live network from any harness. So the node is not in `Command`: `stax ingest
-//! github` reports an unknown subcommand, which is the tranche-2 rule — "they
-//! are absent from `Command` entirely, so `stax` reports an unknown command
-//! rather than a stub that lies".
-//!
-//! What IS ported is everything the fetch is built out of, as pure functions
-//! with no client: [`auth_headers`], [`pr_url`] / [`ci_url`], [`page_params`],
-//! [`rate_limit_message`] and the `--state` / `--max-pages` / `--format`
-//! validation. `rust/ingest-rest-differ.sh` compares each of them against the
-//! reference's own functions, so when DIV-199 lands the remaining work is
-//! wiring, not transcription. The *normalisers* and *upserts* were already
-//! ported in wave 5 — they live in `stax_server::routes::webhooks`, private,
-//! because the webhook receiver and the backfill share them exactly as the
-//! reference intends.
+//! What is received is stored by the functions the webhook endpoints use
+//! (`stax_server::routes::webhooks`).
 
 use std::path::PathBuf;
 

@@ -171,6 +171,8 @@ fn look_for_roots(
 pub struct CycleReport {
     /// `{provider: messages_added}`, in first-touch order.
     pub counts: Vec<(String, i64)>,
+    /// The projects they are in.
+    pub touched_slugs: Vec<String>,
     /// Usage events written for them.
     pub events_normalised: u64,
     /// `refresh_all_marts`' report.
@@ -540,6 +542,7 @@ fn catch_up(
     let ingest = super::ingest_changed(conn, adapters, ctx, clock, progress)?;
     let mut report = CycleReport {
         counts: ingest.counts,
+        touched_slugs: ingest.touched_slugs,
         events_normalised: ingest.events_inserted,
         notes: ingest.notes,
         ..CycleReport::default()

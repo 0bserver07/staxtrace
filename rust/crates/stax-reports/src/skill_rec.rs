@@ -245,8 +245,14 @@ fn installed_pattern_ids(project_path: Option<&str>, home: Option<&Path>) -> Has
     seen
 }
 
-/// `_accept_command`.
-fn accept_command(candidate: &SkillCandidate, project: Option<&str>) -> String {
+/// The command that writes this skill. It looks as far back and is as easily
+/// satisfied as the search that found the pattern.
+fn accept_command(
+    candidate: &SkillCandidate,
+    project: Option<&str>,
+    threshold: i64,
+    window_days: i64,
+) -> String {
     let mut parts = vec![
         "stax".to_string(),
         "skills".to_string(),
@@ -258,13 +264,24 @@ fn accept_command(candidate: &SkillCandidate, project: Option<&str>) -> String {
     }
     parts.push("--pattern".to_string());
     parts.push(candidate.pattern_id.clone());
+    if threshold < skill_synth::DEFAULT_MIN_OCCURRENCES {
+        parts.push(format!("--min-occurrences {threshold}"));
+    }
+    if window_days > DEFAULT_GENERATE_DAYS {
+        parts.push(format!("--window {window_days}d"));
+    }
     parts.join(" ")
 }
+
+/// How far back `stax skills generate` looks when it isn't told.
+const DEFAULT_GENERATE_DAYS: i64 = 90;
 
 /// `_candidate_to_recommendation`.
 fn candidate_to_recommendation(
     candidate: &SkillCandidate,
     project: Option<&str>,
+    threshold: i64,
+    window_days: i64,
     now_micros: i64,
 ) -> Recommendation {
     Recommendation {
@@ -281,7 +298,7 @@ fn candidate_to_recommendation(
             .or_else(|| project.map(ToString::to_string)),
         // `render_skill_md(candidate)` with no `generated_at` — "now".
         suggested_skill_template: skill_synth::render_skill_md(candidate, now_micros),
-        accept_command: accept_command(candidate, project),
+        accept_command: accept_command(candidate, project, threshold, window_days),
         normalized_command: candidate.normalized_command.clone(),
     }
 }
@@ -553,6 +570,8 @@ pub fn scan(
         fresh.push(candidate_to_recommendation(
             candidate,
             Some(project),
+            threshold,
+            window_days,
             env.now_micros,
         ));
     }
@@ -690,12 +709,16 @@ mod tests {
             normalized_command: None,
         };
         assert_eq!(
-            accept_command(&candidate, Some("alpha")),
+            accept_command(&candidate, Some("alpha"), 5, 30),
             "stax skills generate --project alpha --pattern deadbeefdeadbeef"
         );
         assert_eq!(
-            accept_command(&candidate, None),
+            accept_command(&candidate, None, 8, 90),
             "stax skills generate --pattern deadbeefdeadbeef"
+        );
+        assert_eq!(
+            accept_command(&candidate, None, 2, 120),
+            "stax skills generate --pattern deadbeefdeadbeef --min-occurrences 2 --window 120d"
         );
     }
 }

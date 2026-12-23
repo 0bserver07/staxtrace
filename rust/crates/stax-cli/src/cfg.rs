@@ -96,18 +96,12 @@ pub struct ConfigArgs {
 #[derive(Debug, Subcommand)]
 pub enum ConfigVerb {
     /// Show all settings with their sources.
-    ///
-    /// `about = ""`: `_cfg_show` has no docstring, so Click prints none.
-    #[command(about = "", long_about = None)]
     Show {
         /// JSON output.
         #[arg(long = "json")]
         as_json: bool,
     },
     /// Write KEY=VALUE to the config file.
-    ///
-    /// `about = ""`: `_cfg_set` has no docstring, so Click prints none.
-    #[command(about = "", long_about = None)]
     Set {
         /// The setting to write.
         key: String,
@@ -115,9 +109,6 @@ pub enum ConfigVerb {
         value: String,
     },
     /// Remove KEY from the config file.
-    ///
-    /// `about = ""`: `_cfg_unset` has no docstring, so Click prints none.
-    #[command(about = "", long_about = None)]
     Unset {
         /// The setting to remove.
         key: String,

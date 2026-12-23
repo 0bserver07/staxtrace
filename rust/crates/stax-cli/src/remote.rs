@@ -71,9 +71,8 @@ pub struct RemoteAddArgs {
     /// ssh://[user@]host[:port]/ABS_DATA_DIR — the machine's
     /// STAXTRACE_HOME / --data-dir path.
     pub url: String,
-    /// Absolute path of the remote's `stax` binary, for machines whose
-    /// non-interactive shell PATH does not carry it (measured: a zsh remote
-    /// answers `command not found` before ~/.zshrc ever runs).
+    /// Where `stax` is on that machine, if ssh doesn't find it: a command run
+    /// over ssh doesn't see a PATH that is set in ~/.zshrc.
     #[arg(long = "stax-bin", value_name = "PATH")]
     pub stax_bin: Option<String>,
 }

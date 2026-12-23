@@ -12,12 +12,13 @@
 //! * `byte_count` — for write-family tools the payload written; for
 //!   output-producing tools the size of the *result*, matched on `tool_use_id`
 //!   against the immediately-following message's `tool_result` blocks.
+//! * `command` — what a shell was told to run, cut at [`COMMAND_LIMIT`].
 //! * `call_index` — 0-based **per tool name within the message**. Read, Edit,
 //!   Read produces Read#0, Edit#0, Read#1, and `UNIQUE(message_id, tool_name,
-//!   call_index)` is what makes `INSERT OR IGNORE` idempotent.
+//!   call_index)` is what makes a second pass over a message add nothing.
 //!
 //! Staleness caveat, carried over: a message re-parsed with a different tool
-//! shape leaves its old rows behind, because `INSERT OR IGNORE` only adds.
+//! shape leaves its old rows behind, because a pass only adds.
 //! `rebuild_from_scratch` clears the table first, so a full rebuild self-heals.
 //!
 //! The window is read in slices of [`WINDOW_SLICE`] event ids, and each slice's
@@ -28,6 +29,7 @@
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::Value;
+use stax_core::queries::outcome::SHELL_TOOL_NAMES;
 
 use super::{MartBuilder, lookup, max_event_id};
 
@@ -37,6 +39,10 @@ const WINDOW_SLICE: i64 = 256;
 
 /// Tools whose `file_path` slot is the subagent being spawned, not a path.
 const TASK_TOOLS: &[&str] = &["Task"];
+
+/// How many characters of a command are kept: enough to find it by, and not all
+/// of a script that was given to a shell.
+const COMMAND_LIMIT: usize = 500;
 
 /// Input keys that carry a filesystem path, in priority order.
 const FILE_PATH_KEYS: &[&str] = &["file_path", "path", "notebook_path"];
@@ -50,6 +56,8 @@ pub struct ToolCall {
     pub file_path: Option<String>,
     /// Payload or result size in bytes, or `None` when unsizeable.
     pub byte_count: Option<i64>,
+    /// What a shell was told to run, `None` for any other tool.
+    pub command: Option<String>,
     /// 0-based index of this call within the message, per tool name.
     pub call_index: i64,
 }
@@ -81,10 +89,13 @@ impl MartBuilder for MessageToolMartBuilder {
 
         let mut stmt = conn.prepare(
             r"
-            INSERT OR IGNORE INTO message_tool_mart (
+            INSERT INTO message_tool_mart (
                 message_id, project_id, session_id, ts, day,
-                tool_name, file_path, byte_count, call_index
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                tool_name, file_path, byte_count, call_index, command
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (message_id, tool_name, call_index)
+            DO UPDATE SET command = excluded.command
+             WHERE command IS NULL AND excluded.command IS NOT NULL
             ",
         )?;
 
@@ -106,6 +117,7 @@ impl MartBuilder for MessageToolMartBuilder {
                         tc.file_path,
                         tc.byte_count,
                         tc.call_index,
+                        tc.command,
                     ])?;
                 }
             }
@@ -223,6 +235,7 @@ pub fn parse_tool_calls(
             tool_name: name.to_string(),
             file_path: extract_file_path(name, inp),
             byte_count: extract_byte_count(name, inp, result_size),
+            command: extract_command(name, inp),
             call_index: idx,
         });
     }
@@ -271,6 +284,22 @@ fn extract_file_path(tool_name: &str, inp: &serde_json::Map<String, Value>) -> O
         }
     }
     None
+}
+
+/// What a shell was told to run: a line, or a list of words.
+fn extract_command(tool_name: &str, inp: &serde_json::Map<String, Value>) -> Option<String> {
+    if !SHELL_TOOL_NAMES.contains(&tool_name) {
+        return None;
+    }
+    let command = match inp.get("command").or_else(|| inp.get("cmd")) {
+        Some(Value::String(line)) => line.clone(),
+        Some(Value::Array(words)) => {
+            let words: Vec<&str> = words.iter().filter_map(Value::as_str).collect();
+            words.join(" ")
+        }
+        _ => String::new(),
+    };
+    Some(command.trim().chars().take(COMMAND_LIMIT).collect())
 }
 
 /// `message_tool._extract_byte_count`.
@@ -688,6 +717,51 @@ mod tests {
         assert_eq!(mk("MultiEdit", r#"{"edits":"nope"}"#), None);
         // Output tools with no matched result are NULL.
         assert_eq!(mk("Bash", r#"{"command":"ls"}"#), None);
+    }
+
+    #[test]
+    fn the_command_of_a_shell_is_kept() {
+        let mk = |name: &str, input: &str| {
+            let raw = format!(
+                r#"{{"message":{{"content":[{{"type":"tool_use","name":"{name}","input":{input}}}]}}}}"#
+            );
+            parse_tool_calls(Some(&raw), &HashMap::new())[0]
+                .command
+                .clone()
+        };
+        let kept = |text: &str| Some(text.to_owned());
+        assert_eq!(
+            mk("Bash", r#"{"command":" pytest -q\n"}"#),
+            kept("pytest -q")
+        );
+        assert_eq!(
+            mk("shell", r#"{"command":["git","status"]}"#),
+            kept("git status")
+        );
+        assert_eq!(mk("Bash", "{}"), kept(""));
+        assert_eq!(mk("Read", r#"{"file_path":"/a"}"#), None);
+        let script = "é".repeat(COMMAND_LIMIT + 1);
+        let long = mk("Bash", &format!(r#"{{"command":"{script}"}}"#)).unwrap();
+        assert_eq!(long.chars().count(), COMMAND_LIMIT);
+    }
+
+    /// A call recorded by an earlier build has no command, and gets it when the
+    /// mart is filled again.
+    #[test]
+    fn a_second_pass_adds_the_missing_command() {
+        let c = window_fixture();
+        MessageToolMartBuilder.refresh(&c, 0).unwrap();
+        let state = || -> (i64, i64) {
+            let sql = "SELECT COUNT(*), COUNT(command) FROM message_tool_mart";
+            c.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+        };
+        let (calls, commands) = state();
+        assert!(commands > 0);
+        c.execute("UPDATE message_tool_mart SET command = NULL", [])
+            .unwrap();
+        MessageToolMartBuilder.refresh(&c, 0).unwrap();
+        assert_eq!(state(), (calls, commands));
     }
 
     #[test]

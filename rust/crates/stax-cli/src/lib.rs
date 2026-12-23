@@ -42,6 +42,7 @@ mod memory;
 mod msg;
 mod optimize;
 mod plan;
+mod project_name;
 mod pyclock;
 mod recommend;
 mod reports;
@@ -157,7 +158,7 @@ pub use etl::{
 };
 pub use memory_embed::{EmbedArgs, embed_new_messages, pack_vector, run_memory_embed};
 pub use pricing::{DoctorArgs, PricingArgs, PricingVerb, render_pricing_doctor_text, run_pricing};
-pub use reindex::{ReindexArgs, render_counts, run_reindex};
+pub use reindex::{ReindexArgs, run_reindex};
 // ── RS-8-101 (the import leg) ────────────────────────────────────────────────
 pub use import_history::{
     HISTORY_PLUGIN_DIRNAME, ImportArgs, render_text as render_import_text, result_payload,
@@ -186,11 +187,11 @@ pub struct Cli {
 /// Every command `stax` understands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Keyed, append-only campaign state that survives a context rotation.
+    /// Notes under a key, for an agent that is going to lose its context.
     #[command(hide = true)]
     Anchor(AnchorArgs),
     /// Which coding agents can send your code or telemetry off-box — and the
-    /// exact line that stops each one (Spec 28, config audit).
+    /// exact line that stops each one.
     Audit(crate::audit::AuditArgs),
     /// What your coding agents cost you — dashboard-style summary over a date range.
     Cost(ReportArgs),
@@ -221,13 +222,8 @@ pub enum Command {
     /// rate, cache hit %, $/call, $/session, and total $.
     #[command(hide = true)]
     Compare(CompareArgs),
-    /// The pre-`cfg` spelling, kept working and kept out of every listing.
-    ///
-    /// `about = ""` is deliberate and is a parity fact, not an oversight:
-    /// `config_compat` and its three subcommands have **no docstring** in
-    /// `cli.py`, so Click prints no summary at all. A helpful Rust summary here
-    /// would be the only text in the tree the reference does not have.
-    #[command(hide = true, about = "", long_about = None)]
+    /// The older spelling of `cfg`: show, set, unset.
+    #[command(hide = true)]
     Config(ConfigArgs),
     /// Read staxtrace's own docs, offline from the installed package.
     #[command(hide = true)]
@@ -294,7 +290,7 @@ pub enum Command {
     Hooks(HooksArgs),
     /// Start the dashboard (alias for `start`).
     ///
-    /// With `--install-skills`, copies the three shipped Claude Code
+    /// With `--install-skills`, copies the shipped Claude Code
     /// `SKILL.md` files into `~/.claude/skills/` (or `--skills-dest`)
     /// before starting the dashboard. See `docs/skills.md`.
     #[command(hide = true)]
@@ -369,10 +365,11 @@ pub enum Command {
     /// sessions.
     #[command(hide = true)]
     SearchPastDecisions(PastDecisionsArgs),
-    /// Generate / list / clean project-specific Claude Code skills.
+    /// Install the shipped skills, or generate a project's own from its history.
     ///
-    /// These are mined from your local session store — never from CLAUDE.md
-    /// or memory — and are always project-scoped unless you ask otherwise.
+    /// Generated skills are mined from your local session store — never from
+    /// CLAUDE.md or memory — and are always project-scoped unless you ask
+    /// otherwise.
     #[command(hide = true)]
     Skills(SkillsArgs),
     /// Launch the staxtrace dashboard.
@@ -398,46 +395,31 @@ pub enum Command {
     #[command(hide = true)]
     Worktrees(WorktreesArgs),
     // ── T2v3 (this leg) — appended at the tail, never interleaved ────────────
-    /// Inspect / maintain the discovery citation-feedback telemetry.
+    /// Which search results agents were given, and which of them they used.
     #[command(hide = true)]
     Discovery(DiscoveryArgs),
-    /// Run the ETL pipeline (raw messages → events → marts).
+    /// Whether new sessions are being read, and what the store holds.
     #[command(hide = true)]
     Etl(EtlArgs),
     /// Inspect model pricing health (read-only).
     #[command(hide = true)]
     Pricing(PricingArgs),
-    /// Rebuild the session store from scratch.
+    /// Read new sessions into the store.
+    ///
+    /// The dashboard does this while it runs, and a report does it when the
+    /// store is over six hours old. Nothing is read twice, and nothing is
+    /// removed.
     #[command(hide = true)]
     Reindex(ReindexArgs),
     // ── TELEPHONE (this leg) — appended at the tail, never interleaved ───────
-    /// Agent telephone — leave word for another machine's agents (and read
-    /// yours).
+    /// Leave a message for the agents on another machine, and read yours.
     ///
-    /// Store-and-forward, not chat: `msg send` writes one small JSON file into
-    /// the RECIPIENT's data dir over ssh (same transport as `sync`); the
-    /// recipient's injection hooks surface unseen messages into the next live
-    /// agent turn (UserPromptSubmit / PreToolUse), exactly once. No broker, no
-    /// daemon.
+    /// `msg send` writes one small file into the other machine's data folder
+    /// over ssh. If the hooks are installed there (`stax hooks install
+    /// --inject`), the next agent that gets a prompt or uses a tool is given
+    /// it, once.
     #[command(hide = true)]
     Msg(MsgArgs),
-    /// Pull PR / CI data into the local store (REST backfill + webhook
-    /// receiver).
-    ///
-    /// The `about` attribute below WINS over this doc comment for clap, and
-    /// that is the point: this text is for `cargo doc`, the attribute is for
-    /// `--help`. Same split the `Config` variant uses.
-    ///
-    // Only `webhook serve` is registered. `ingest github` needs a TLS client
-    // (DIV-199, an open architect manifest decision) and this campaign's brief
-    // forbids live network, so it is ABSENT rather than stubbed — see
-    // `ingest.rs`'s module docs for what of it is ported and differed.
-    //
-    // `about` is set explicitly, and the note above is a `//` comment rather
-    // than a doc one, for the reason the root `Cli` gives: Click prints the
-    // FIRST LINE of the docstring as the group summary and `help-tree.sh`
-    // compares it. A doc comment explaining the port's own gap would put text
-    // in the tree the reference does not have — measured, on the first run.
     /// Per-session static-analysis pass.
     #[command(
         about = "Per-session static-analysis pass — complexity / lint / type-completeness deltas.",
@@ -447,25 +429,20 @@ pub enum Command {
     Analyze(crate::analyze::AnalyzeArgs),
     /// PR / CI ingest group.
     #[command(
-        about = "Pull PR / CI data into the local store (REST backfill + webhook receiver).",
+        about = "Fetch a repository's pull requests and CI runs into the store.",
         long_about = None
     )]
     #[command(hide = true)]
     Ingest(IngestArgs),
     // ── RS-8-101 (the import leg) — appended at the tail ────────────────────
-    /// Import external agent history via a user-supplied export command.
+    /// Import the sessions of a tool staxtrace can't read, from a command of
+    /// yours that prints them.
     ///
-    /// For sources with no local transcript (cloud-gated tools), you supply an
-    /// export command in a `staxtrace-history-plugin.json` manifest; we own
-    /// only the `staxtrace-history-jsonl-v1` stream format. The command is
-    /// run with **no shell**, a cleared + allowlisted environment, and byte + time
-    /// caps; its stream is validated whole and upserted under the `custom`
-    /// provider (namespaced by the manifest's `source_id`). Resumption uses an
-    /// opaque cursor we store and replay but never interpret.
-    ///
-    /// Fail-closed: a non-zero exit, a timeout, or a malformed line aborts the
-    /// whole import and leaves the stored cursor un-advanced. Re-running an
-    /// unchanged export is an idempotent no-op (content-addressed ids).
+    /// The command is named in a `staxtrace-history-plugin.json` manifest and
+    /// prints one JSON object per line. It runs without a shell, with a nearly
+    /// empty environment, and with limits on time and output. If it fails or a
+    /// line is malformed, nothing is imported. Importing the same again changes
+    /// nothing. The format is described in docs/history-source-format.md.
     #[command(hide = true)]
     Import(ImportArgs),
     // ── agent-remotes Phases 1+2 — appended at the tail ─────────────────────

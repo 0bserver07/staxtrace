@@ -26,7 +26,7 @@ use stax_core::settings;
 
 use crate::memory::{
     MemoryEnv, MemoryOptions, NO_SEARCH_INTENT, Output, emit_sessions, envelope_line, memory_fail,
-    query_echo, rows, search_has_intent, set_project,
+    query_echo, rows, scope, search_has_intent, set_project,
 };
 
 /// Click's usage line for this command, minus the program name.
@@ -107,33 +107,16 @@ pub fn run_ask_with(
         ));
     }
     let cwd = paths::path_to_string(&env.cwd);
-    // `--project ''` is `slug = ''` in Python: not `None`, so the cwd fallback
-    // is skipped, and falsy, so every `if project:` guard downstream drops the
-    // filter. The equivalent here is "no scope, no cwd detection"; the echo is
-    // restored to `''` below, because that is the string Python prints.
-    let empty_project = options.project.as_deref() == Some("");
-    // M5 of the 2026-11-13 review: resolve the cwd scope HERE, so a directory
-    // no recorded project contains answers with nothing instead of the engine
-    // searching every project. `--project ''` still means every project.
-    let detected = match options.project.as_deref() {
-        None => match stax_core::queries::detect_cwd_project_slug(conn, &cwd) {
-            Some(slug) => Some(slug),
-            None => {
-                return Ok(crate::memory::unrecorded_scope(
-                    "ask",
-                    echo,
-                    budget.tokens,
-                    json_mode,
-                ));
-            }
-        },
-        Some(_) => None,
+    let project = match scope(conn, "ask", &echo, budget.tokens, options, env, USAGE) {
+        Ok(slug) => slug,
+        Err(output) => return Ok(output),
     };
+    // The engine takes "every project" as no scope and no look at the current
+    // directory; the echo is `''` again below.
+    let empty_project = project.is_empty();
     let request = ask::AskRequest {
         question,
-        project: detected
-            .as_deref()
-            .or_else(|| options.project.as_deref().filter(|slug| !slug.is_empty())),
+        project: Some(project.as_str()).filter(|slug| !slug.is_empty()),
         since: options.since.as_deref(),
         // Saturating, not [`stax_core::queries::Limit`]: nothing on `ask`'s path
         // binds `--limit` into SQL (the FTS half binds `candidate_k`, a
@@ -566,9 +549,13 @@ mod tests {
         let mut scoped = options(true);
         scoped.project = Some("-not-a-project".to_owned());
         let output = run_ask_with(&conn, "cache", &scoped, &env(), &HybridEnv::disabled())
-            .expect("an empty, correctly scoped answer");
+            .expect("an answer that nothing was searched");
         let parsed: Value = serde_json::from_str(&output.stdout).expect("valid JSON");
-        assert_eq!(parsed["query"]["project"], "-not-a-project");
-        assert_eq!(parsed["result_count"], 0);
+        assert_eq!(output.code, 1);
+        let error = parsed["error"].as_str().expect("the reason");
+        assert!(
+            error.starts_with("no project named '-not-a-project'"),
+            "{error}"
+        );
     }
 }

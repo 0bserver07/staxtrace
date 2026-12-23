@@ -173,8 +173,9 @@ pub fn shipped_skills_source_dir() -> PathBuf {
 /// machine's checkout path: on a release or Homebrew binary that path is the CI
 /// runner's and does not exist, so nothing installed; where it did exist and
 /// another account could write to it, whatever sat there was installed as a
-/// skill. Kept in step with `rust/assets/skills/` by a test.
-const SHIPPED_SKILLS: [(&str, &str); 4] = [
+/// skill. Kept in step with `rust/assets/skills/` by a test; the last one is
+/// the skill of the plugins, which have their own folder.
+const SHIPPED_SKILLS: &[(&str, &str)] = &[
     (
         "check-prior-work",
         include_str!("../../../assets/skills/check-prior-work/SKILL.md"),
@@ -190,6 +191,10 @@ const SHIPPED_SKILLS: [(&str, &str); 4] = [
     (
         "resume-agent-sessions",
         include_str!("../../../assets/skills/resume-agent-sessions/SKILL.md"),
+    ),
+    (
+        "staxtrace-memory",
+        include_str!("../../../../skills/staxtrace-memory/SKILL.md"),
     ),
 ];
 
@@ -334,13 +339,15 @@ mod tests {
             .iter()
             .map(|(name, _)| (*name).to_owned())
             .collect();
+        let (memory, others) = embedded.split_last().expect("skills");
+        assert_eq!(memory, "staxtrace-memory");
         assert_eq!(
-            on_disk, embedded,
+            on_disk, others,
             "add or remove the skill in SHIPPED_SKILLS too"
         );
-        for (name, body) in SHIPPED_SKILLS {
+        for (name, body) in &SHIPPED_SKILLS[..others.len()] {
             let file = std::fs::read_to_string(src.join(name).join("SKILL.md")).expect("read");
-            assert_eq!(file, body, "{name}");
+            assert_eq!(&file, body, "{name}");
         }
 
         let scratch = Scratch::new("embedded");

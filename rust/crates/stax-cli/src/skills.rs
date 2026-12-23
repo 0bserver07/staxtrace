@@ -1,8 +1,8 @@
 //! `stax skills` — `cli.py:4228`–`:4392` over [`crate::skill_synth`].
 //!
-//! Three verbs: `generate` mines the store and writes `SKILL.md` files, `list`
-//! reports the generated ones already on disk, `clean` removes them. The
-//! interesting parts are all in the seams:
+//! `install` writes the skills that come with staxtrace. `generate` mines the
+//! store and writes `SKILL.md` files, `list` reports the generated ones already
+//! on disk, `clean` removes them. The interesting parts are all in the seams:
 //!
 //! * **`clean` previews unless you say `--yes`.** `preview = dry_run or not
 //!   assume_yes`, so the *default* invocation deletes nothing and prints
@@ -28,21 +28,23 @@
 //! line would make the divergence invisible to the harness. Every parity row
 //! therefore runs on a seeded home whose store already exists.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use rusqlite::Connection;
 use stax_core::queries::pyjson::{self, Value};
-use stax_core::queries::pytime;
+use stax_core::queries::{detect_cwd_project_slug, pytime};
 
 use crate::click::{Output, UsageError};
 use crate::clickx::usage_error;
+use crate::init;
+use crate::project_name;
 use crate::skill_synth::{
     self, ALL_PATTERN_KINDS, DEFAULT_MIN_OCCURRENCES, DEFAULT_WINDOW, SkillCandidate,
 };
 
-/// `stax skills` — generate / list / clean project-specific skills.
+/// `stax skills` — the skills that come with staxtrace, and a project's own.
 #[derive(Debug, Args)]
 pub struct SkillsArgs {
     /// The subcommand.
@@ -53,6 +55,8 @@ pub struct SkillsArgs {
 /// The `skills` verbs.
 #[derive(Debug, Subcommand)]
 pub enum SkillsVerb {
+    /// Install the skills that come with staxtrace.
+    Install(InstallArgs),
     /// Mine session patterns and emit auto-generated SKILL.md files.
     Generate(GenerateArgs),
     /// List the auto-generated skills present in the skills directory.
@@ -61,19 +65,30 @@ pub enum SkillsVerb {
     Clean(CleanArgs),
 }
 
+/// `skills install`.
+#[derive(Debug, Args)]
+pub struct InstallArgs {
+    /// Where the agent looks for skills. Default: ~/.claude/skills/.
+    #[arg(long = "dest", value_name = "DIRECTORY")]
+    pub dest: Option<PathBuf>,
+    /// Also replace a SKILL.md that was changed after it was installed.
+    #[arg(long = "force")]
+    pub force: bool,
+}
+
 /// `skills generate`.
 #[derive(Debug, Args)]
 pub struct GenerateArgs {
-    /// Project slug to mine. Default: the project the current directory
-    /// belongs to (for --scope project).
+    /// Project to look at, by the name the reports show or its folder. Default:
+    /// the current directory's (for --scope project).
     // `allow_hyphen_values`: every project slug starts with `-` (it is the
     // absolute path with each non-alphanumeric character replaced), so without
     // this clap reads the slug as a flag and Click reads it as a value —
     // a divergence on the single most common way this verb is invoked.
     #[arg(long = "project", value_name = "TEXT", allow_hyphen_values = true)]
     pub project: Option<String>,
-    /// Comma-separated slugs for cross-project mining (required for --scope
-    /// user when --project is not given).
+    /// Several projects, separated by commas (required for --scope user when
+    /// --project is not given).
     #[arg(long = "projects", value_name = "TEXT", allow_hyphen_values = true)]
     pub projects: Option<String>,
     /// project → ./.claude/skills/ ; user → ~/.claude/skills/ (global;
@@ -87,6 +102,10 @@ pub struct GenerateArgs {
     /// Restrict to these pattern kinds (repeatable). Default: all.
     #[arg(long = "kind", value_name = "KIND", value_parser = ALL_PATTERN_KINDS)]
     pub kinds: Vec<String>,
+    /// Only the pattern with this id, as `stax recommend skills` gives it
+    /// (repeatable).
+    #[arg(long = "pattern", value_name = "ID")]
+    pub patterns: Vec<String>,
     /// Only consider sessions newer than this ('90d'/'1w'/ISO; 'all' or empty
     /// for no bound).
     #[arg(long = "window", default_value = DEFAULT_WINDOW, allow_hyphen_values = true)]
@@ -179,6 +198,7 @@ pub fn run_skills(args: &SkillsArgs) -> Result<Output> {
 /// As [`run_skills`].
 pub fn run_skills_with(args: &SkillsArgs, env: &SkillsEnv) -> Result<Output> {
     match &args.verb {
+        SkillsVerb::Install(install) => run_install(install, env),
         SkillsVerb::Generate(generate) => run_generate(generate, env),
         SkillsVerb::List(list) => Ok(run_list(list, env)),
         SkillsVerb::Clean(clean) => run_clean(clean, env),
@@ -211,56 +231,23 @@ pub fn split_csv(value: Option<&str>) -> Option<Vec<String>> {
     if out.is_empty() { None } else { Some(out) }
 }
 
-/// `_detect_cwd_project_slug`.
+/// The project called `name`, or the one of the current folder.
 ///
 /// # Errors
-/// Never — `except Exception: return None` covers the whole query, and so does
-/// this.
-#[must_use]
-pub fn detect_cwd_project_slug(conn: &Connection, cwd: &Path) -> Option<String> {
-    let cwd_text = cwd.to_string_lossy().to_string();
-    let cwd_slug: String = cwd_text
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
-        .collect();
-    let mut statement = conn
-        .prepare("SELECT DISTINCT slug, path FROM projects")
-        .ok()?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<String>>(1)?,
-            ))
-        })
-        .ok()?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .ok()?;
-    let mut best_slug: Option<String> = None;
-    let mut best_score: i64 = -1;
-    for (slug, path) in rows {
-        let Some(slug) = slug.filter(|value| !value.is_empty()) else {
-            continue;
-        };
-        let (matched, score) = match path.filter(|value| !value.is_empty()) {
-            Some(path) => {
-                let anchor = path.trim_end_matches('/');
-                (
-                    cwd_text == anchor || cwd_text.starts_with(&format!("{anchor}/")),
-                    i64::try_from(anchor.chars().count()).unwrap_or(i64::MAX),
-                )
-            }
-            None => (
-                cwd_slug == slug || cwd_slug.starts_with(&format!("{slug}-")),
-                i64::try_from(slug.chars().count()).unwrap_or(i64::MAX),
-            ),
-        };
-        if matched && score > best_score {
-            best_score = score;
-            best_slug = Some(slug);
-        }
+/// What to tell the user if there is no such project.
+pub(crate) fn project_or_here(
+    conn: &Connection,
+    name: Option<&str>,
+    env: &SkillsEnv,
+) -> std::result::Result<String, String> {
+    match name {
+        Some(name) => project_name::find(conn, name, env.home.as_deref(), &env.cwd),
+        None => detect_cwd_project_slug(conn, &env.cwd.to_string_lossy()).ok_or_else(|| {
+            "no recorded project contains the current directory; pass --project NAME \
+             (`stax report --period all` lists them)."
+                .to_owned()
+        }),
     }
-    best_slug
 }
 
 /// `_open_store`, minus the create-and-migrate half (DIV-291).
@@ -280,6 +267,25 @@ pub fn open_store(env: &SkillsEnv) -> Result<Connection> {
     // saw two files Python never left behind. The guard refuses the live dataset
     // by path, which is the campaign's write-side rule (spec §5).
     stax_etl::ingest::guard::open_read_write(&env.store)
+}
+
+// ── `skills install` ─────────────────────────────────────────────────────────
+
+fn run_install(args: &InstallArgs, env: &SkillsEnv) -> Result<Output> {
+    let dest = args
+        .dest
+        .clone()
+        .unwrap_or_else(|| default_skills_out("user", env));
+    let report = init::install_embedded_skills(&dest, args.force)?;
+    let (stdout, stderr) = init::render_report(&report, &dest);
+    // The report is that of `stax init --install-skills`, whose option for the
+    // same thing has another name.
+    let own = |text: String| text.replace("--skills-force", "--force");
+    Ok(Output {
+        stdout: own(stdout),
+        stderr: own(stderr),
+        code: 0,
+    })
 }
 
 // ── `skills generate` ────────────────────────────────────────────────────────
@@ -308,19 +314,19 @@ fn run_generate(args: &GenerateArgs, env: &SkillsEnv) -> Result<Output> {
     };
 
     let conn = open_store(env)?;
-    let mut project = args.project.clone();
-    if project.is_none() && projects_list.is_none() {
-        project = detect_cwd_project_slug(&conn, &env.cwd);
-        if project.is_none() {
-            return Ok(usage_error(
-                PATH,
-                SPEC,
-                "could not infer a project for the current directory — pass --project \
-                 SLUG (see `stax find-sessions-in-path .`).",
-            ));
-        }
-    }
-    let candidates = match skill_synth::synthesize_skills(
+    // Neither named means the current folder's project.
+    let project = (args.project.is_some() || projects_list.is_none())
+        .then(|| project_or_here(&conn, args.project.as_deref(), env))
+        .transpose();
+    let named = projects_list.map(|names| {
+        let slug = |name: &String| project_or_here(&conn, Some(name), env);
+        names.iter().map(slug).collect::<Result<Vec<_>, _>>()
+    });
+    let (project, projects_list) = match (project, named.transpose()) {
+        (Ok(project), Ok(named)) => (project, named),
+        (Err(why), _) | (_, Err(why)) => return Ok(usage_error(PATH, SPEC, &why)),
+    };
+    let mut candidates = match skill_synth::synthesize_skills(
         &conn,
         project.as_deref(),
         projects_list.as_deref(),
@@ -339,6 +345,9 @@ fn run_generate(args: &GenerateArgs, env: &SkillsEnv) -> Result<Output> {
             return Ok(usage_error(PATH, SPEC, &message));
         }
     };
+    if !args.patterns.is_empty() {
+        candidates.retain(|candidate| args.patterns.contains(&candidate.pattern_id));
+    }
 
     let out_dir = args
         .out_path
@@ -520,7 +529,7 @@ fn run_clean(args: &CleanArgs, env: &SkillsEnv) -> Result<Output> {
 mod tests {
     use super::*;
 
-    fn env(cwd: &Path) -> SkillsEnv {
+    fn env(cwd: &std::path::Path) -> SkillsEnv {
         SkillsEnv {
             cwd: cwd.to_path_buf(),
             home: Some(PathBuf::from("/home/tester")),
@@ -531,14 +540,14 @@ mod tests {
 
     #[test]
     fn the_default_out_dir_follows_the_scope() {
-        let env = env(Path::new("/work/repo"));
+        let env = env(std::path::Path::new("/work/repo"));
         assert_eq!(
             default_skills_out("project", &env),
-            Path::new("/work/repo/.claude/skills")
+            std::path::Path::new("/work/repo/.claude/skills")
         );
         assert_eq!(
             default_skills_out("user", &env),
-            Path::new("/home/tester/.claude/skills")
+            std::path::Path::new("/home/tester/.claude/skills")
         );
     }
 
@@ -563,6 +572,7 @@ mod tests {
                 scope: "user".to_string(),
                 min_occurrences: 5,
                 kinds: Vec::new(),
+                patterns: Vec::new(),
                 window: DEFAULT_WINDOW.to_string(),
                 out_path: None,
                 dry_run: false,
@@ -575,6 +585,37 @@ mod tests {
             "Error: --scope user is global; pass --project SLUG or --projects A,B,C \
              explicitly. There is no implicit all-projects mode.\n"
         ));
+    }
+
+    #[test]
+    fn the_shipped_skills_are_installed_and_a_changed_one_is_kept() {
+        let dir = tempdir();
+        let dest = dir.join("agent/skills");
+        let install = |force| {
+            let verb = SkillsVerb::Install(InstallArgs {
+                dest: Some(dest.clone()),
+                force,
+            });
+            run_skills_with(&SkillsArgs { verb }, &env(&dir)).expect("installed")
+        };
+        let memory = dest.join("staxtrace-memory/SKILL.md");
+        assert!(
+            install(false)
+                .stdout
+                .contains("+ installed skill: staxtrace-memory")
+        );
+        let shipped = std::fs::read_to_string(&memory).expect("a skill");
+
+        std::fs::write(&memory, "mine").expect("write");
+        let kept = install(false);
+        assert!(
+            kept.stderr.contains("Re-run with --force"),
+            "{}",
+            kept.stderr
+        );
+        assert_eq!(std::fs::read_to_string(&memory).expect("read"), "mine");
+        assert!(install(true).stdout.contains("overwrote skill (--force)"));
+        assert_eq!(std::fs::read_to_string(&memory).expect("read"), shipped);
     }
 
     #[test]

@@ -67,8 +67,8 @@ use stax_memory::{ProviderBlock, ResumeEnvelope, ResumeSession, ResumeTemplate};
 /// precedence over an `Args` struct's), which carries the Python docstring.
 #[derive(Debug, Args)]
 pub struct ResumeArgs {
-    /// Run against a registered remote's dataset instead of the local store
-    /// (agent-remotes Phase 1; see `stax remote ls`).
+    /// Ask another machine's store instead of this one's, by its name in
+    /// `stax remote ls`.
     #[arg(long = "at", value_name = "REMOTE")]
     pub at: Option<String>,
 

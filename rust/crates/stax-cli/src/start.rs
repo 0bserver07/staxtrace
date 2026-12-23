@@ -82,8 +82,9 @@ pub struct StartArgs {
     #[arg(long = "no-lock")]
     pub no_lock: bool,
     /// Serve a dataset from somewhere other than the default data folder
-    /// (~/.staxtrace) — a store copied off another machine, or the state
-    /// folder inside a backup. Same as setting STAXTRACE_HOME.
+    /// (~/.staxtrace) — a store copied from another machine or out of a
+    /// backup. New sessions of this machine are added to it unless
+    /// --no-watcher is given. Same as setting STAXTRACE_HOME.
     #[arg(long = "data-dir", value_name = "DIRECTORY")]
     pub data_dir: Option<PathBuf>,
 }

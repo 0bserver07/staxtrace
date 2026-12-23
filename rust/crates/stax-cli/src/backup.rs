@@ -92,10 +92,10 @@ pub struct BackupArgs {
 pub enum BackupVerb {
     /// Set up or remove daily automatic backups via launchd (macOS) or cron.
     Auto {
-        /// Enable or disable daily backups
+        /// Make a backup every day
         #[arg(long, overrides_with = "disable")]
         enable: bool,
-        /// Enable or disable daily backups
+        /// Stop making them
         #[arg(long, overrides_with = "enable")]
         disable: bool,
     },

@@ -64,10 +64,10 @@ pub struct OptimizeArgs {
     #[arg(long = "format", value_name = "FMT", default_value = "text",
           value_parser = ["text", "json"])]
     pub format: String,
-    /// Include only this project slug (repeatable).
+    /// Include only this project, by the name shown or its folder (repeatable).
     #[arg(long = "project", value_name = "PROJECT", allow_hyphen_values = true)]
     pub include: Vec<String>,
-    /// Exclude this project slug (repeatable).
+    /// Exclude this project, by the name shown or its folder (repeatable).
     #[arg(long = "exclude", value_name = "EXCLUDE", allow_hyphen_values = true)]
     pub exclude: Vec<String>,
     /// `--ingest` / `--auto-ingest`.

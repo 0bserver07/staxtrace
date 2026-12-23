@@ -59,28 +59,23 @@ pub struct EtlArgs {
 /// `etl`'s two leaves.
 #[derive(Debug, Subcommand)]
 pub enum EtlVerb {
-    /// Convert all existing messages into usage_events, then refresh marts.
+    /// Work out tokens and costs of stored messages that have none yet, and
+    /// bring the summaries up to them.
     ///
-    /// Default mode is incremental: messages already converted on a prior
-    /// run are skipped via the `uniq_events_msg` UNIQUE index.
-    ///
-    /// `--force` first wipes `usage_events` + `mart_watermark`,
-    /// rebuilds every mart from scratch, and then runs the normalize
-    /// pass fresh — useful after a normalizer change or a model rate
-    /// update.
+    /// Reading sessions does this by itself. It is needed only if that was cut
+    /// short. With `--force` everything is worked out again from the stored
+    /// messages, which takes minutes on a large store.
     Backfill(BackfillArgs),
-    /// Show ETL pipeline health: watcher, marts, events, lag.
+    /// What is stored, and whether new sessions are being read.
     ///
-    /// Reads the live store and renders a one-screen snapshot — the same
-    /// payload `GET /api/etl/status` returns. Works without a running
-    /// server (the CLI opens its own connection to `~/.staxtrace/store.db`).
+    /// Needs no running dashboard. `GET /api/etl/status` answers the same.
     Status(StatusArgs),
 }
 
 /// `etl backfill`.
 #[derive(Debug, Args)]
 pub struct BackfillArgs {
-    /// Drop events + marts + watermarks and rebuild from scratch.
+    /// Forget the tokens, costs and summaries, and work all of them out again.
     #[arg(long = "force", default_value_t = false)]
     pub force: bool,
 }
@@ -193,6 +188,13 @@ pub fn render_etl_status_text(payload: &Value) -> String {
     let mut out = String::new();
 
     let health = str_or(payload.get("health"), "unknown");
+    let health = match health.as_str() {
+        "live" => "up to date",
+        "syncing" => "reading new sessions",
+        "stale" => "not being updated",
+        "error" => "the last backfill failed",
+        other => other,
+    };
     let watcher = block(payload, "watcher");
     // `watcher.get("seconds_since_refresh")` — `is not None`, so a `0` prints
     // "last refresh 0s ago" rather than falling through to the else.
@@ -200,7 +202,7 @@ pub fn render_etl_status_text(payload: &Value) -> String {
         Some(Value::Null) | None => "no refresh observed".to_owned(),
         Some(value) => format!("last refresh {}s ago", py_scalar(value)),
     };
-    out.push_str(&format!("ETL pipeline — {health} ({refresh_phrase})\n"));
+    out.push_str(&format!("Stored data: {health} ({refresh_phrase})\n"));
     out.push('\n');
 
     // ── events ───────────────────────────────────────────────────────────────
@@ -420,7 +422,7 @@ mod tests {
         assert_eq!(
             render_etl_status_text(&empty_payload()),
             concat!(
-                "ETL pipeline — stale (no refresh observed)\n",
+                "Stored data: not being updated (no refresh observed)\n",
                 "\n",
                 "  Events:        0 total (0 max id)\n",
                 "\n",
@@ -546,7 +548,7 @@ mod tests {
         payload["watcher"]["seconds_since_refresh"] = json!(0);
         assert!(
             render_etl_status_text(&payload)
-                .starts_with("ETL pipeline — stale (last refresh 0s ago)\n")
+                .starts_with("Stored data: not being updated (last refresh 0s ago)\n")
         );
     }
 

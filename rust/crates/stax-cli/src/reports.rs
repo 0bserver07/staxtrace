@@ -21,8 +21,9 @@ use anyhow::{Context, Result};
 use clap::Args;
 use rusqlite::Connection;
 use stax_core::queries::paths;
+use stax_etl::ingest::SystemClock;
 use stax_etl::ingest::lock::{self, Doing, LockHandle};
-use stax_etl::ingest::{SystemClock, watcher};
+use stax_etl::ingest::watcher::{self, CycleReport};
 use stax_etl::normalize::NormalizeContext;
 use stax_reports::aggregate::{Report, build_report_for};
 use stax_reports::render::{self, py_thousands};
@@ -102,10 +103,10 @@ pub struct PeriodArgs {
     #[arg(long = "format", value_name = "FMT", default_value = "text",
           value_parser = ["text", "json"])]
     pub format: String,
-    /// Filter by project slug (repeatable).
+    /// Include only this project, by the name shown or its folder (repeatable).
     #[arg(long = "project", value_name = "PROJECT", allow_hyphen_values = true)]
     pub include: Vec<String>,
-    /// Exclude this project slug (repeatable).
+    /// Exclude this project, by the name shown or its folder (repeatable).
     #[arg(long = "exclude", value_name = "EXCLUDE", allow_hyphen_values = true)]
     pub exclude: Vec<String>,
     /// `--ingest` / `--auto-ingest`.
@@ -332,7 +333,12 @@ pub fn guard_refresh(conn: &Connection, ingest: &IngestFlags) -> Result<()> {
     Ok(())
 }
 
-fn read_new_sessions(conn: &Connection, lock: &mut LockHandle) -> Result<()> {
+/// Read what is new and put right what an earlier version stored, saying on
+/// stderr how far it is.
+///
+/// # Errors
+/// When the logs could not be read.
+pub(crate) fn read_new_sessions(conn: &Connection, lock: &mut LockHandle) -> Result<CycleReport> {
     let engine = engine_for_cli(package_dir().as_deref())?;
     let on_terminal = std::io::stderr().is_terminal();
     let mut said = std::time::Instant::now();
@@ -370,10 +376,10 @@ fn read_new_sessions(conn: &Connection, lock: &mut LockHandle) -> Result<()> {
     if on_terminal {
         eprint!("\x1b[K");
     }
-    done.map(|_| ())
+    done
 }
 
-fn grouped(n: usize) -> String {
+pub(crate) fn grouped(n: usize) -> String {
     py_thousands(i64::try_from(n).unwrap_or(i64::MAX))
 }
 

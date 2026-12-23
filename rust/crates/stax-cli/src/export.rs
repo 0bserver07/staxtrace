@@ -64,10 +64,10 @@ pub struct ExportArgs {
     /// Filter by provider (e.g. claude, codex, cursor).
     #[arg(long = "provider", value_name = "PROVIDER")]
     pub provider: Option<String>,
-    /// Include only this project slug (repeatable).
+    /// Include only this project, by the name shown or its folder (repeatable).
     #[arg(long = "project", value_name = "PROJECT", allow_hyphen_values = true)]
     pub include: Vec<String>,
-    /// Exclude this project slug (repeatable).
+    /// Exclude this project, by the name shown or its folder (repeatable).
     #[arg(long = "exclude", value_name = "EXCLUDE", allow_hyphen_values = true)]
     pub exclude: Vec<String>,
     /// Overwrite the output file if it already exists.

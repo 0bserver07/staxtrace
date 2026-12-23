@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""A fake ``amp-export`` command emitting a ``stackunderflow-history-jsonl-v1``
+"""A fake ``amp-export`` command emitting a ``staxtrace-history-jsonl-v1``
 stream, used to exercise the external history-source import contract (#12).
 
 It stands in for a real cloud-gated export tool: it streams our JSONL to
 stdout, resumes from the opaque cursor handed to it via
-``STACKUNDERFLOW_HISTORY_CURSOR``, and reports a new cursor at the end.
+``STAXTRACE_HISTORY_CURSOR``, and reports a new cursor at the end.
 
 Behaviour is parameterised so one script drives every test scenario:
 
@@ -20,7 +20,7 @@ Behaviour is parameterised so one script drives every test scenario:
 
 The emitted stream content is FIXED (independent of the incoming cursor) so a
 re-run is a byte-identical no-op — that is what makes the idempotency test
-meaningful. Deliberately stdlib-only and free of any stackunderflow import.
+meaningful. Deliberately stdlib-only and free of any staxtrace import.
 """
 
 from __future__ import annotations
@@ -90,7 +90,7 @@ def _records() -> None:
 def _log_invocation(log_path: str, mode: str) -> None:
     entry = {
         "mode": mode,
-        "cursor_in": os.environ.get("STACKUNDERFLOW_HISTORY_CURSOR"),
+        "cursor_in": os.environ.get("STAXTRACE_HISTORY_CURSOR"),
         # Recorded so a test can prove the env allowlist works: a var listed in
         # the manifest's env_passthrough is visible, one that isn't is dropped.
         "passthrough_token": os.environ.get("FAKE_EXPORT_TOKEN"),

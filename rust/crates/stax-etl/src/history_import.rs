@@ -74,9 +74,9 @@ pub fn import_history_source(
     // cursor is a stored cursor (it is `is not None`, not truthiness).
     let effective_cursor = cursor_before.clone().or_else(|| manifest.cursor.clone());
 
-    // `cwd=manifest_dir` — the export command runs beside its own manifest, so
-    // a plugin can ship a script next to the JSON and name it relatively.
-    let manifest_dir = manifest.path.as_deref().and_then(Path::parent);
+    // The export command runs beside its own manifest, so a plugin can ship a
+    // script next to the JSON and name it relatively.
+    let manifest_dir = manifest.path.as_deref().map(folder_of);
     let raw = runner(&manifest, effective_cursor.as_deref(), manifest_dir)?;
 
     // Fail-closed: this returns before any store write.
@@ -105,6 +105,15 @@ pub fn import_history_source(
         after - before,
         cursor_before,
     ))
+}
+
+/// The folder a file is in. Of a bare file name that is the current one, for
+/// which `Path::parent` says "", and no command can be started there.
+fn folder_of(file: &Path) -> &Path {
+    match file.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    }
 }
 
 /// `_message_count` — the `after - before` delta IS `messages_ingested`, which
@@ -179,6 +188,16 @@ mod tests {
 
     fn ctx() -> NormalizeContext {
         NormalizeContext::new(crate::pricing::PricingEngine::embedded())
+    }
+
+    #[test]
+    fn a_command_is_started_in_the_folder_of_its_manifest() {
+        assert_eq!(
+            folder_of(Path::new("/srv/tool/m.json")),
+            Path::new("/srv/tool")
+        );
+        assert_eq!(folder_of(Path::new("tool/m.json")), Path::new("tool"));
+        assert_eq!(folder_of(Path::new("m.json")), Path::new("."));
     }
 
     const STREAM: &str = concat!(

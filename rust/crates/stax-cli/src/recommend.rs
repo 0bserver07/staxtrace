@@ -30,7 +30,7 @@ use stax_core::queries::pyjson;
 use crate::click::Output;
 use crate::clickx::usage_error;
 use crate::skill_rec::{self, DEFAULT_THRESHOLD, DEFAULT_WINDOW_DAYS, RecommendEnv};
-use crate::skills::{SkillsEnv, detect_cwd_project_slug, open_store};
+use crate::skills::{SkillsEnv, open_store, project_or_here};
 
 /// `stax recommend`.
 #[derive(Debug, Args)]
@@ -87,8 +87,8 @@ pub struct ModeArgs {
 /// `recommend skills`.
 #[derive(Debug, Args)]
 pub struct RecommendSkillsArgs {
-    /// Project slug to scan. Default: the project the current directory
-    /// belongs to.
+    /// Project to look at, by the name the reports show or its folder. Default:
+    /// the current directory's.
     // Every project slug starts with `-`; see `skills::GenerateArgs`.
     #[arg(long = "project", value_name = "TEXT", allow_hyphen_values = true)]
     pub project: Option<String>,
@@ -212,17 +212,9 @@ fn run_skills(
     const SPEC: &str = "[OPTIONS]";
 
     let conn = open_store(env)?;
-    let project = match args.project.clone() {
-        Some(project) => Some(project),
-        None => detect_cwd_project_slug(&conn, &env.cwd),
-    };
-    let Some(project) = project else {
-        return Ok(usage_error(
-            PATH,
-            SPEC,
-            "could not infer a project for the current directory — pass --project \
-             SLUG (see `stax find-sessions-in-path .`).",
-        ));
+    let project = match project_or_here(&conn, args.project.as_deref(), env) {
+        Ok(project) => project,
+        Err(why) => return Ok(usage_error(PATH, SPEC, &why)),
     };
 
     #[allow(clippy::cast_precision_loss, reason = "epoch micros fit a double")]

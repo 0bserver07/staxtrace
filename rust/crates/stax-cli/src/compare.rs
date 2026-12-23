@@ -47,7 +47,7 @@ pub struct CompareArgs {
     pub provider: Option<String>,
     // `allow_hyphen_values`: every project slug starts with `-`. Same rule
     // `reports.rs` and `skills.rs` carry, and the same DIV-290 that found it.
-    /// Restrict to this project slug (repeatable).
+    /// Include only this project, by the name shown or its folder (repeatable).
     #[arg(long = "project", value_name = "PROJECT", allow_hyphen_values = true)]
     pub project: Vec<String>,
     /// Output format.

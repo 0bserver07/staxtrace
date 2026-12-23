@@ -169,7 +169,7 @@ pub struct YieldArgs {
     #[arg(short = 'p', long = "period", value_name = "PERIOD", default_value = "month",
           value_parser = ["today", "week", "month", "all", "7days", "30days"])]
     pub period: String,
-    /// Filter by project slug (repeatable)
+    /// Include only this project, by the name shown or its folder (repeatable).
     #[arg(long = "project", value_name = "PROJECT", allow_hyphen_values = true)]
     pub include: Vec<String>,
     /// Output format.

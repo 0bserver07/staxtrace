@@ -22,14 +22,19 @@
 //! terminal, so the header is plain text. `len()` is characters, and so is
 //! `ljust`'s width.
 
+use std::path::Path;
+
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use serde_json::Value;
+use stax_core::queries::folder_of_project;
 use stax_reports::scope::Instant;
 use stax_reports::worktrees::{SystemHost, assemble_worktrees_payload, attribute_fragments};
 
 use crate::click::Output;
+use crate::clickx::usage_error;
 use crate::compare::sort_keys;
+use crate::project_name;
 use crate::reports::open_store;
 
 /// `stax worktrees`.
@@ -62,7 +67,8 @@ pub enum WorktreesVerb {
 /// `worktrees list`.
 #[derive(Debug, Args)]
 pub struct ListArgs {
-    /// Project log path or repo root to scan; omit to scan every known root.
+    /// Project to look at, by the name the reports show or its folder. Default:
+    /// all.
     #[arg(long = "project", value_name = "PROJECT", allow_hyphen_values = true)]
     pub project: Option<String>,
     /// Output format (text or json).
@@ -99,13 +105,19 @@ fn run_list(args: &ListArgs) -> Result<Output> {
     // true: an eagerly-evaluated `Instant::now_utc()` here would be read before
     // the assembler had opened its first `git`, which is what this comment used
     // to claim it was not (DIV-378).
-    let payload = assemble_worktrees_payload(
-        &conn,
-        args.project.as_deref(),
-        &SystemHost,
-        currency,
-        || Instant::now_utc().isoformat(),
-    );
+    let root = match args.project.as_deref() {
+        // A repository, or a project by any of its names.
+        Some(name) if !name.is_empty() && !Path::new(name).is_dir() => {
+            match project_name::given(&conn, Some(name)) {
+                Ok(slug) => slug.map(|slug| folder_of_project(&conn, &slug)),
+                Err(why) => return Ok(usage_error("worktrees list", "[OPTIONS]", &why)),
+            }
+        }
+        root => root.map(str::to_owned),
+    };
+    let payload = assemble_worktrees_payload(&conn, root.as_deref(), &SystemHost, currency, || {
+        Instant::now_utc().isoformat()
+    });
     drop(conn);
 
     if args.format == "json" {
