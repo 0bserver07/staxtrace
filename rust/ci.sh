@@ -119,11 +119,9 @@ gate() {
 # to compile from a clean checkout while every in-tree run stayed green. The
 # working tree's opinion of itself is not evidence.
 #
-# The extraction set is the Rust workspace plus the contracts exercised by its
-# tests. All compile-time data, migrations, skills and UI files live under
-# `rust/assets/`, so archiving the entire workspace is both complete and hard to
-# make stale when a new embedded asset class is added. `git archive` takes only
-# tracked files: a build that accidentally depends on an untracked source or
+# Everything that is tracked is extracted: what is built in comes from several
+# folders of the repository, and a list of them goes stale. `git archive` takes
+# only tracked files: a build that accidentally depends on an untracked source or
 # asset therefore fails here even when an in-tree build succeeds.
 #
 # The archive path is unique on every run, so Cargo sees new path-package IDs
@@ -164,9 +162,9 @@ run_clean_checkout_gate() {
         return 1
     fi
 
-    if ! (cd "$repo_root" && git archive --format=tar HEAD -- rust contracts) \
+    if ! (cd "$repo_root" && git archive --format=tar HEAD) \
         | tar -x -C "$_cc_tmp"; then
-        echo "GATE 0 FAILED: could not extract tracked Rust build inputs" >&2
+        echo "GATE 0 FAILED: could not extract the tracked files" >&2
         return 1
     fi
 
