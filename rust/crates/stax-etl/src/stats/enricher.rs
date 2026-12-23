@@ -433,7 +433,7 @@ pub struct Interaction {
     pub is_continuation: bool,
     /// Accumulated `tools_used`, deduplicated by step 4.
     pub tools_used: Vec<ToolRef>,
-    /// `any(t.get("name") == "Task" for t in deduped)`.
+    /// Whether a sub-agent was started: `Agent`, once called `Task`.
     pub has_task_tool: bool,
 }
 
@@ -716,7 +716,7 @@ fn deduplicate(interactions: Vec<Interaction>, records: &[Record]) -> Vec<Intera
         ix.has_task_tool = deduped.iter().any(|t| {
             t.block
                 .as_ref()
-                .is_some_and(|b| b.name.as_str() == Some("Task"))
+                .is_some_and(|b| matches!(b.name.as_str(), Some("Task" | "Agent")))
         });
         ix.tools_used = deduped;
     }

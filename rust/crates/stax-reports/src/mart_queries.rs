@@ -685,8 +685,8 @@ pub fn message_tool_oversized(
 
 /// `message_tool_invoked_agents` — the distinct `subagent_type` set.
 ///
-/// The mart stores each `Task` call's `subagent_type` in the `file_path`
-/// column. Yes, really: one column, two meanings, keyed off `tool_name`.
+/// The mart stores the `subagent_type` of each `Agent` call (once `Task`) in the
+/// `file_path` column. Yes, really: one column, two meanings, keyed off `tool_name`.
 ///
 /// # Errors
 /// Any SQLite error other than a missing `message_tool_mart`, which is empty.
@@ -699,7 +699,7 @@ pub fn message_tool_invoked_agents(
         return Ok(HashSet::new());
     }
     let mut sql = "SELECT DISTINCT file_path FROM message_tool_mart \
-                   WHERE tool_name = 'Task' AND file_path IS NOT NULL"
+                   WHERE tool_name IN ('Task', 'Agent') AND file_path IS NOT NULL"
         .to_owned();
     let mut params: Vec<SqlValue> = Vec::new();
     push_day_window(&mut sql, &mut params, since_iso, until_iso, "day");
@@ -920,12 +920,13 @@ mod tests {
                  (1, 's1', 1, 'Task', 'Explore', NULL, '2026-07-01'),
                  (1, 's1', 2, 'Task', 'Explore', NULL, '2026-07-02'),
                  (1, 's1', 3, 'Task', '', NULL, '2026-07-02'),
+                 (1, 's1', 5, 'Agent', 'Plan', NULL, '2026-07-02'),
                  (1, 's1', 4, 'Read', '/x.rs', NULL, '2026-07-02');",
         )
         .expect("rows");
         let set = message_tool_invoked_agents(&conn, None, None).expect("query");
-        assert_eq!(set.len(), 1, "empty string is dropped, Read is not a Task");
-        assert!(set.contains("Explore"));
+        assert_eq!(set.len(), 2, "empty string is dropped, Read is not a Task");
+        assert!(set.contains("Explore") && set.contains("Plan"));
     }
 
     /// Nearly all of what Claude Code sends goes through the cache, so a session

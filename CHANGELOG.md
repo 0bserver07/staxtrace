@@ -72,6 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The chat answers.** It looks things up in your store, shows each lookup, names conversations by their first question, and says so when a model can't call tools. It stays folded until you open it.
 - **Sessions are called by what you first typed**, and each shows its prompts, replies and tool calls. Those in which nothing was said are left out.
 - **The Commands tab lists your prompts** with their cost, steps and tools.
+- **"Top error commands" shows the errors of each prompt.** The number next to it was that of its tool calls.
+- **The Health tab names the files and commands that fail.** It never found the call an error belongs to, so both lists were empty.
 - **The Q&A tab shows your questions and what was answered.** Most of its questions were the output of a tool, and most answers the name of one. Press Reindex once to collect them again.
 - **Tags say what you asked for.** Topics and intents came from everything the agent read as well.
 - **`stax benchmark` and `stax recommend mode` go by what you asked for** in a session, not by the note that `/clear` leaves at the start of its log.
@@ -87,6 +89,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`stax reindex`** says what it read, and **`stax etl status`** whether everything is.
 - **`stax backup`** keeps the logs of every agent, works without Claude Code and before the first backup folder exists, and `auto --enable` no longer looks for a program that is gone.
 - **`stax doctor` answers in seconds** on a large store. It read the whole file twice, over 4 minutes for one of 14 GB. `--full` still does.
+- **`stax optimize` knows which sub-agents you use.** It advised deleting all of them, because it looked for their tool under its earlier name.
 - **`stax start` stops at once** on Ctrl-C, when its terminal closes and when a service manager asks it to.
 - **Settings from the environment** are read under the names the docs give, `STAXTRACE_…`, the secrets of the webhook receivers included.
 - **The docs, README and `--help` describe staxtrace**, not the Python tool it replaced. The option tables of the reference come from the program, the API reference has every endpoint with a real answer, and the pictures show an invented history.

@@ -910,7 +910,7 @@ fn detect_ghost_agents(
     }
     let since_iso = lookback_since(scope, fallback_since);
 
-    // Fast path: the mart carries each Task call's `subagent_type` exactly.
+    // Fast path: the mart carries the `subagent_type` of each call exactly.
     if mart_queries::mart_has_message_tool_rows(conn)? {
         let invoked = mart_queries::message_tool_invoked_agents(conn, Some(&since_iso), None)?;
         let ghost: Vec<(String, PathBuf)> = agents
@@ -921,12 +921,12 @@ fn detect_ghost_agents(
         return Ok(ghost_agents_finding(engine, &ghost));
     }
 
-    // Wave-5 short-circuit: `tool_mart` populated and zero Task calls in window
+    // Wave-5 short-circuit: `tool_mart` populated and no such call in window
     // means every registered agent is a ghost, with no raw_json scan.
     if mart_queries::mart_has_tool_rows(conn)? {
         let task_calls = mart_queries::tool_call_count_in_window(
             conn,
-            &["Task"],
+            &["Task", "Agent"],
             Some(&since_iso),
             None,
             None,
@@ -946,7 +946,7 @@ fn detect_ghost_agents(
     }
     // The LIKE is appended AFTER the timestamp bind, so the parameter order is
     // (since,) and the LIKE carries no parameter at all.
-    sql.push_str(" AND tools_json LIKE '%Task%'");
+    sql.push_str(" AND (tools_json LIKE '%\"Task\"%' OR tools_json LIKE '%\"Agent\"%')");
 
     let mut invoked: HashSet<String> = HashSet::new();
     let mut stmt = conn.prepare(&sql)?;

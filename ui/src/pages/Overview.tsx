@@ -68,7 +68,7 @@ function formatDate(ts: number): string {
 
 // #60: token/cost formatting comes from the shared services/format module —
 // this page used to carry its own uppercase-`K` formatTokens clone.
-import { formatCost, formatModelName, formatTokens } from '../services/format'
+import { counted, formatCost, formatModelName, formatTokens } from '../services/format'
 import FilterBar from '../components/common/FilterBar'
 import ReadingBanner from '../components/common/ReadingBanner'
 import { useEtlStatus } from '../hooks/useEtlStatus'
@@ -450,7 +450,7 @@ export default function Overview() {
         <div>
           <h1 className="text-xl font-bold text-gray-900 dark:text-gray-100">Projects Overview</h1>
           <p className="text-sm text-gray-500 mt-0.5">
-            {filteredStats.projectCount} project{filteredStats.projectCount === 1 ? '' : 's'} {dateRange !== 'all' ? `active in last ${dateRange.replace('d', ' days')}` : 'analyzed'}
+            {counted(filteredStats.projectCount, 'project')} {dateRange !== 'all' ? `active in last ${dateRange.replace('d', ' days')}` : 'analyzed'}
             {dateRange === 'all' && firstUseDate && (
               <> &middot; since {new Date(firstUseDate).toLocaleDateString(undefined, { month: 'short', year: 'numeric' })}</>
             )}
@@ -674,7 +674,7 @@ export default function Overview() {
                         ))}
                         {!p.provider && <ProviderChip provider={undefined} />}
                       </div>
-                      <div className="text-xs text-gray-500">{p.file_count} sessions</div>
+                      <div className="text-xs text-gray-500">{counted(p.file_count, 'session')}</div>
                     </td>
                     <td className="px-4 py-3 text-gray-600 dark:text-gray-400 text-xs">
                       {formatDate(p.last_modified)}

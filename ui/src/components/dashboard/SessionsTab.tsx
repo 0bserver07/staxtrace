@@ -875,7 +875,7 @@ export default function SessionsTab({ projectName }: SessionsTabProps) {
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <div className="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400">
           <IconHash size={14} />
-          <span><span className="text-gray-900 dark:text-gray-100 font-medium">{visibleFiles.length}</span> sessions</span>
+          <span><span className="text-gray-900 dark:text-gray-100 font-medium">{visibleFiles.length}</span> session{visibleFiles.length === 1 ? '' : 's'}</span>
           {compareMode && (
             <span className="text-xs text-indigo-400">
               · {comparePair.length}/2 selected

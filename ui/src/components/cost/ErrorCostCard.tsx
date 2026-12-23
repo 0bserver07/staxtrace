@@ -15,7 +15,7 @@ const COLLAPSED_TOOL_COUNT = 6
 
 // #60: formatTokens comes from the shared services/format module — this
 // card used to carry its own uppercase-`K` clone.
-import { formatCost, formatTokens } from '../../services/format'
+import { counted, formatCost, formatTokens } from '../../services/format'
 import { useCurrency } from '../../services/currency'
 
 function truncate(s: string, max = 64): string {
@@ -57,7 +57,6 @@ interface TopErrorCommandRowProps {
 
 function TopErrorCommandRow({ cmd }: TopErrorCommandRowProps) {
   const { currency } = useCurrency()
-  const errorCount = cmd.tool_count ?? 0
   const cost = cmd.cost ?? 0
   return (
     <button
@@ -75,7 +74,7 @@ function TopErrorCommandRow({ cmd }: TopErrorCommandRowProps) {
         {truncate(cmd.prompt_preview ?? '(no prompt)', 72)}
       </span>
       <span className="text-[10px] text-red-700 dark:text-red-300 tabular-nums whitespace-nowrap">
-        {errorCount} err
+        {counted(cmd.error_count ?? 0, 'error')}
       </span>
       <span className="text-[10px] text-gray-600 dark:text-gray-400 tabular-nums whitespace-nowrap w-14 text-right">
         {formatCost(cost, currency)}

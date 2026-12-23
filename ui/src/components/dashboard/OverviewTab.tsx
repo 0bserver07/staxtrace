@@ -4,7 +4,7 @@ import {
   IconMessages,
   IconRobot,
   IconTool,
-  IconMessage,
+  IconAlertTriangle,
 } from '@tabler/icons-react'
 import type { DashboardStats } from '../../types/api'
 import StatsCards from '../analytics/StatsCards'
@@ -96,8 +96,8 @@ export default function OverviewTab({ stats, projectSlug }: OverviewTabProps) {
   const messageTypes = stats.overview.message_types ?? {}
 
   const assistantMessages = messageTypes['assistant'] ?? 0
-  const toolUseMessages = messageTypes['tool_use'] ?? 0
-  const toolResultMessages = messageTypes['tool_result'] ?? 0
+  // One reply can call several tools, so the messages with a call are fewer.
+  const toolCalls = Object.values(stats.tools?.usage_counts ?? {}).reduce((sum, calls) => sum + calls, 0)
 
   return (
     <div className="space-y-6">
@@ -149,14 +149,14 @@ export default function OverviewTab({ stats, projectSlug }: OverviewTabProps) {
         <MiniStatCard
           icon={<IconTool size={14} />}
           label="Tool Calls"
-          value={formatNumber(toolUseMessages)}
+          value={formatNumber(toolCalls)}
           color="text-amber-400"
         />
         <MiniStatCard
-          icon={<IconMessage size={14} />}
-          label="Tool Results"
-          value={formatNumber(toolResultMessages)}
-          color="text-cyan-400"
+          icon={<IconAlertTriangle size={14} />}
+          label="Errors"
+          value={formatNumber(stats.errors?.total ?? 0)}
+          color="text-red-400"
         />
       </div>
 

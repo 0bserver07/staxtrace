@@ -648,7 +648,8 @@ Everything the Cost tab shows for one project.
         "prompt_preview": "The product page takes three seconds, make it faster",
         "tool_count": 11,
         "step_count": 12,
-        "cost": 0.09187
+        "cost": 0.09187,
+        "error_count": 2
       }
     ]
   },

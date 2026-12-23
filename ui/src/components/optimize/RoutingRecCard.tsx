@@ -1,7 +1,7 @@
 import { IconArrowRight, IconTrendingDown, IconTrendingUp } from '@tabler/icons-react'
 import type { CurrencyInfo, RoutingRecommendation } from '../../types/api'
 import Badge from '../common/Badge'
-import { formatCost, formatNumber } from '../../services/format'
+import { counted, formatCost } from '../../services/format'
 
 // ---------------------------------------------------------------------------
 // RoutingRecCard — one "route work-type X to model Y" prescription.
@@ -63,8 +63,8 @@ export default function RoutingRecCard({ rec, currency }: Props) {
           window: {formatCost(rec.window_cost_usd, currency)} →{' '}
           {formatCost(rec.candidate_window_cost_usd, currency)}
         </span>
-        <span>{formatNumber(rec.evidence.events)} replies</span>
-        <span>{formatNumber(rec.evidence.sessions)} sessions</span>
+        <span>{counted(rec.evidence.events, 'request')}</span>
+        <span>{counted(rec.evidence.sessions, 'session')}</span>
         {rec.evidence.reasoning_tokens > 0 && (
           <span>{(rec.evidence.reasoning_share * 100).toFixed(1)}% reasoning</span>
         )}

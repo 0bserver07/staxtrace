@@ -73,6 +73,11 @@ export function formatNumber(n: number): string {
   return n.toLocaleString()
 }
 
+/** `1 session`, `2 sessions`, `1.2k sessions`. */
+export function counted(count: number, noun: string): string {
+  return `${formatNumber(count)} ${noun}${count === 1 ? '' : 's'}`
+}
+
 /**
  * Token-specific shortcut. Identical policy to `formatNumber` today; kept as
  * its own export so future per-domain tweaks (e.g. dropping decimals on whole

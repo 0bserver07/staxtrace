@@ -97,8 +97,9 @@ const TOP_N_HINTS: usize = 3;
 const MAX_ERROR_ROWS: i64 = 20_000;
 /// `MAX_TOOL_ROWS = 500_000`.
 const MAX_TOOL_ROWS: i64 = 500_000;
-/// `_ATTRIBUTION_HOPS = 5`.
-const ATTRIBUTION_HOPS: i64 = 5;
+/// How many replies with a tool call are looked at for the one that failed.
+/// Claude Code writes calls made at once as a line each.
+const ATTRIBUTION_HOPS: i64 = 20;
 
 /// `_WRITE_TOOLS`.
 const WRITE_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
@@ -782,16 +783,14 @@ fn project_filter(column: &str, project_ids: Option<&[i64]>) -> String {
     }
 }
 
-/// [`project_filter`] for `messages m`. That is a view over monthly tables, and
-/// only a filter on its own column keeps SQLite from reading all of them.
+/// [`project_filter`] for `messages m`, in the sessions with a message since `?1`.
+/// `messages` is a view over monthly tables, and only a filter on its own column
+/// keeps SQLite from reading all of them.
 fn session_filter(project_ids: Option<&[i64]>) -> String {
-    match project_ids.filter(|ids| !ids.is_empty()) {
-        None => String::new(),
-        Some(ids) => format!(
-            "AND m.session_fk IN (SELECT id FROM sessions WHERE project_id IN ({})) ",
-            vec!["?"; ids.len()].join(",")
-        ),
-    }
+    format!(
+        "AND m.session_fk IN (SELECT id FROM sessions WHERE last_ts >= ?1 {}) ",
+        project_filter("project_id", project_ids)
+    )
 }
 
 fn project_params(project_ids: Option<&[i64]>) -> Vec<i64> {
@@ -877,7 +876,7 @@ fn load_error_rows(
                 m.seq AS seq, m.timestamp AS timestamp, m.raw_json AS raw_json \
          FROM messages m \
          JOIN sessions s ON s.id = m.session_fk \
-         WHERE m.timestamp >= ? \
+         WHERE m.timestamp >= ?1 AND m.role <> 'assistant' \
            AND (m.raw_json LIKE '%\"is_error\": true%' \
                 OR m.raw_json LIKE '%\"is_error\":true%') {}\
          ORDER BY 2, m.session_fk, m.seq LIMIT ?",
@@ -927,7 +926,7 @@ fn load_interruptions(
         "SELECT s.session_id AS session_id, COUNT(*) AS n \
          FROM messages m \
          JOIN sessions s ON s.id = m.session_fk \
-         WHERE m.timestamp >= ? AND {LISTED} \
+         WHERE m.timestamp >= ?1 AND {LISTED} \
            AND (m.content_text LIKE ? OR m.content_text LIKE ?) {}\
          GROUP BY s.session_id",
         session_filter(project_ids)
@@ -1019,17 +1018,17 @@ fn error_bodies(payload: &Value) -> Vec<(Option<String>, String)> {
     out
 }
 
-/// One entry from an assistant message's `tools_json`.
+/// One `tool_use` block of a reply.
 #[derive(Clone)]
 struct ResolvedCall {
     name: String,
     input: Value,
 }
 
-/// `_CallResolver` — match a `tool_use_id` back to its call, memoising parses.
+/// `_CallResolver`: match a `tool_use_id` back to its call, memoising parses.
 ///
-/// Parallel tool calls share one assistant message, so the memo makes a burst of
-/// sibling errors cost a single parse.
+/// The calls are read from the logged line. The reference took them from
+/// `tools_json`, which holds only the names, so nothing ever matched.
 struct CallResolver<'a> {
     conn: &'a Connection,
     parsed: HashMap<(i64, i64), HashMap<String, ResolvedCall>>,
@@ -1049,91 +1048,55 @@ impl<'a> CallResolver<'a> {
         seq: i64,
         tool_use_id: Option<&str>,
     ) -> Option<ResolvedCall> {
-        // `if not tool_use_id: return None` — truthiness, so `""` too.
+        // `if not tool_use_id: return None`: truthiness, so `""` too.
         let tool_use_id = tool_use_id.filter(|id| !id.is_empty())?;
-        for hop in 0..ATTRIBUTION_HOPS {
-            let (row_seq, tools_json) = self.hop(session_fk, seq, hop).ok()??;
-            let calls = self.calls_for(session_fk, row_seq, tools_json.as_deref());
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT seq, raw_json FROM messages \
+                 WHERE session_fk = ? AND seq < ? AND role = 'assistant' \
+                   AND tools_json != '[]' \
+                 ORDER BY seq DESC LIMIT ?",
+            )
+            .ok()?;
+        let mut rows = stmt
+            .query(rusqlite::params![session_fk, seq, ATTRIBUTION_HOPS])
+            .ok()?;
+        while let Some(row) = rows.next().ok()? {
+            let at: i64 = row.get(0).ok()?;
+            let calls = self.parsed.entry((session_fk, at)).or_insert_with(|| {
+                row.get_ref(1)
+                    .ok()
+                    .and_then(|raw| raw.as_str().ok())
+                    .map(calls_of)
+                    .unwrap_or_default()
+            });
             if let Some(hit) = calls.get(tool_use_id) {
                 return Some(hit.clone());
             }
         }
         None
     }
+}
 
-    /// One `LIMIT 1 OFFSET hop` step back through the assistant messages that
-    /// actually carry tools. `Ok(None)` is Python's `row is None` (stop);
-    /// `Err(_)` is its `except sqlite3.Error: return None`.
-    fn hop(
-        &self,
-        session_fk: i64,
-        seq: i64,
-        hop: i64,
-    ) -> rusqlite::Result<Option<(i64, Option<String>)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT seq, tools_json FROM messages \
-             WHERE session_fk = ? AND seq < ? AND role = 'assistant' \
-               AND tools_json != '[]' \
-             ORDER BY seq DESC LIMIT 1 OFFSET ?",
-        )?;
-        let mut rows = stmt.query(rusqlite::params![session_fk, seq, hop])?;
-        match rows.next()? {
-            Some(row) => Ok(Some((
-                row.get::<_, Option<i64>>(0)?.unwrap_or(0),
-                row.get::<_, Option<String>>(1)?,
-            ))),
-            None => Ok(None),
-        }
-    }
-
-    fn calls_for(
-        &mut self,
-        session_fk: i64,
-        seq: i64,
-        tools_json: Option<&str>,
-    ) -> &HashMap<String, ResolvedCall> {
-        self.parsed.entry((session_fk, seq)).or_insert_with(|| {
-            let entries = tools_json
-                .filter(|text| !text.is_empty())
-                .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                .unwrap_or(Value::Null);
-            let mut calls = HashMap::new();
-            let Some(entries) = entries.as_array() else {
-                return calls;
+/// The calls of a logged reply, by their id.
+fn calls_of(raw_json: &str) -> HashMap<String, ResolvedCall> {
+    let line: Value = serde_json::from_str(raw_json).unwrap_or(Value::Null);
+    let blocks = line["message"]["content"].as_array();
+    blocks
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "tool_use")
+        .filter_map(|block| {
+            let id = block["id"].as_str().filter(|id| !id.is_empty())?;
+            let name = block["name"].as_str().filter(|name| !name.is_empty());
+            let call = ResolvedCall {
+                name: name.unwrap_or("Unknown").to_owned(),
+                input: block["input"].clone(),
             };
-            for entry in entries {
-                let Some(entry) = entry.as_object() else {
-                    continue;
-                };
-                let Some(tid) = entry.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
-                if tid.is_empty() {
-                    continue;
-                }
-                calls.insert(
-                    tid.to_owned(),
-                    ResolvedCall {
-                        // `t.get("name") or "Unknown"` — falsy becomes the
-                        // placeholder. A truthy non-string is kept by Python as
-                        // the raw object and is rendered here instead; it can
-                        // only ever be compared against a tool-name literal.
-                        name: match entry.get("name") {
-                            Some(Value::String(name)) if !name.is_empty() => name.clone(),
-                            Some(other) if py_truthy(other) => py_str(other),
-                            _ => "Unknown".to_owned(),
-                        },
-                        input: entry
-                            .get("input")
-                            .filter(|value| value.is_object())
-                            .cloned()
-                            .unwrap_or_else(|| Value::Object(Map::new())),
-                    },
-                );
-            }
-            calls
+            Some((id.to_owned(), call))
         })
-    }
+        .collect()
 }
 
 /// `_file_path_from_input` — the first of three keys holding a non-empty string.
@@ -2431,11 +2394,19 @@ mod tests {
                  project_id INTEGER, session_id TEXT, day TEXT, ts TEXT,
                  tool_name TEXT, file_path TEXT, message_id TEXT, call_index INTEGER);
              INSERT INTO projects VALUES (1, 'proj');
-             INSERT INTO sessions (id, session_id, project_id, message_count)
-             VALUES (10, 'sess-a', 1, 1), (11, 'sess-b', 1, 1);",
+             INSERT INTO sessions (id, session_id, project_id, last_ts, message_count)
+             VALUES (10, 'sess-a', 1, '2026-07-30T12:00:00+00:00', 1),
+                    (11, 'sess-b', 1, '2026-07-30T12:00:00+00:00', 1);",
         )
         .expect("schema");
         conn
+    }
+
+    fn tool_call(id: &str, name: &str, input: &Value) -> String {
+        serde_json::json!({
+            "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}
+        })
+        .to_string()
     }
 
     fn tool_result_error(tool_use_id: &str, body: &str) -> String {
@@ -2490,14 +2461,14 @@ mod tests {
         // Two sessions, each: an assistant Bash call, then its errored result.
         for (fk, session) in [(10, "sess-a"), (11, "sess-b")] {
             conn.execute(
-                "INSERT INTO messages_part VALUES (?, 1, '2026-07-30T00:00:00+00:00', 'assistant', NULL, ?, NULL)",
+                "INSERT INTO messages_part VALUES (?, 1, '2026-07-30T00:00:00+00:00', 'assistant', ?, '[\"Bash\"]', NULL)",
                 rusqlite::params![
                     fk,
-                    serde_json::json!([{
-                        "id": format!("tu-{session}"), "name": "Bash",
-                        "input": {"command": "cd /repo && npm install --save x"}
-                    }])
-                    .to_string()
+                    tool_call(
+                        &format!("tu-{session}"),
+                        "Bash",
+                        &serde_json::json!({"command": "cd /repo && npm install --save x"})
+                    )
                 ],
             )
             .expect("assistant row");
@@ -2549,11 +2520,8 @@ mod tests {
     fn a_signature_in_one_session_only_is_not_recurring() {
         let conn = store();
         conn.execute(
-            "INSERT INTO messages_part VALUES (10, 1, '2026-07-30T00:00:00+00:00', 'assistant', NULL, ?, NULL)",
-            rusqlite::params![
-                serde_json::json!([{"id": "tu-1", "name": "Read", "input": {"file_path": "/a.py"}}])
-                    .to_string()
-            ],
+            "INSERT INTO messages_part VALUES (10, 1, '2026-07-30T00:00:00+00:00', 'assistant', ?, '[\"Read\"]', NULL)",
+            [tool_call("tu-1", "Read", &serde_json::json!({"file_path": "/a.py"}))],
         )
         .expect("assistant row");
         conn.execute(
@@ -2655,12 +2623,8 @@ mod tests {
     fn file_risk_falls_back_to_a_unique_suffix_match() {
         let conn = store();
         conn.execute(
-            "INSERT INTO messages_part VALUES (10, 1, '2026-07-30T00:00:00+00:00', 'assistant', NULL, ?, NULL)",
-            rusqlite::params![
-                serde_json::json!([{"id": "tu-1", "name": "Edit",
-                                    "input": {"file_path": "/repo/src/auth.py"}}])
-                    .to_string()
-            ],
+            "INSERT INTO messages_part VALUES (10, 1, '2026-07-30T00:00:00+00:00', 'assistant', ?, '[\"Edit\"]', NULL)",
+            [tool_call("tu-1", "Edit", &serde_json::json!({"file_path": "/repo/src/auth.py"}))],
         )
         .expect("assistant row");
         conn.execute(

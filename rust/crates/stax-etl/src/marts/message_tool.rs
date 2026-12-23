@@ -7,8 +7,8 @@
 //! v008 turned `messages` into a UNION-ALL view.
 //!
 //! * `file_path` — `input.file_path` / `input.path` / `input.notebook_path`,
-//!   or for `Task` the `subagent_type` (so the ghost-agent detector reads
-//!   invoked agents straight off the mart).
+//!   or for `Agent`, once called `Task`, the `subagent_type` (so the ghost-agent
+//!   detector reads invoked agents straight off the mart).
 //! * `byte_count` — for write-family tools the payload written; for
 //!   output-producing tools the size of the *result*, matched on `tool_use_id`
 //!   against the immediately-following message's `tool_result` blocks.
@@ -38,7 +38,7 @@ use super::{MartBuilder, lookup, max_event_id};
 const WINDOW_SLICE: i64 = 256;
 
 /// Tools whose `file_path` slot is the subagent being spawned, not a path.
-const TASK_TOOLS: &[&str] = &["Task"];
+const TASK_TOOLS: &[&str] = &["Task", "Agent"];
 
 /// How many characters of a command are kept: enough to find it by, and not all
 /// of a script that was given to a shell.
@@ -94,8 +94,10 @@ impl MartBuilder for MessageToolMartBuilder {
                 tool_name, file_path, byte_count, call_index, command
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (message_id, tool_name, call_index)
-            DO UPDATE SET command = excluded.command
-             WHERE command IS NULL AND excluded.command IS NOT NULL
+            DO UPDATE SET command = COALESCE(command, excluded.command),
+                          file_path = COALESCE(file_path, excluded.file_path)
+             WHERE (command IS NULL AND excluded.command IS NOT NULL)
+                OR (file_path IS NULL AND excluded.file_path IS NOT NULL)
             ",
         )?;
 
@@ -688,10 +690,12 @@ mod tests {
     #[test]
     fn task_tools_record_the_subagent_not_a_path() {
         let raw = r#"{"message":{"content":[
-            {"type":"tool_use","name":"Task","input":{"subagent_type":"Explore","file_path":"/x"}}
+            {"type":"tool_use","name":"Task","input":{"subagent_type":"Explore","file_path":"/x"}},
+            {"type":"tool_use","name":"Agent","input":{"subagent_type":"Plan"}}
         ]}}"#;
         let calls = parse_tool_calls(Some(raw), &HashMap::new());
         assert_eq!(calls[0].file_path.as_deref(), Some("Explore"));
+        assert_eq!(calls[1].file_path.as_deref(), Some("Plan"));
     }
 
     #[test]
@@ -745,21 +749,25 @@ mod tests {
         assert_eq!(long.chars().count(), COMMAND_LIMIT);
     }
 
-    /// A call recorded by an earlier build has no command, and gets it when the
+    /// A call recorded by an earlier build has no command, nor the kind of the
+    /// sub-agent if the tool is called `Agent`, and gets it when the
     /// mart is filled again.
     #[test]
     fn a_second_pass_adds_the_missing_command() {
         let c = window_fixture();
         MessageToolMartBuilder.refresh(&c, 0).unwrap();
         let state = || -> (i64, i64) {
-            let sql = "SELECT COUNT(*), COUNT(command) FROM message_tool_mart";
+            let sql = "SELECT COUNT(*), COUNT(command) + COUNT(file_path) FROM message_tool_mart";
             c.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
                 .unwrap()
         };
         let (calls, commands) = state();
         assert!(commands > 0);
-        c.execute("UPDATE message_tool_mart SET command = NULL", [])
-            .unwrap();
+        c.execute(
+            "UPDATE message_tool_mart SET command = NULL, file_path = NULL",
+            [],
+        )
+        .unwrap();
         MessageToolMartBuilder.refresh(&c, 0).unwrap();
         assert_eq!(state(), (calls, commands));
     }

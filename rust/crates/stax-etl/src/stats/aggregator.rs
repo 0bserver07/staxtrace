@@ -1435,7 +1435,11 @@ impl ErrorCostCollector {
         let top: Vec<Value> = ranked
             .iter()
             .take(10)
-            .map(|&(_, i)| interaction_to_outlier_command(&ds.interactions[i], ds, engine))
+            .map(|&(errors, i)| {
+                let mut row = interaction_to_outlier_command(&ds.interactions[i], ds, engine);
+                row["error_count"] = ji(errors);
+                row
+            })
             .collect();
 
         let mut map = Map::new();
@@ -2346,6 +2350,8 @@ mod tests {
         // The error's tool is attributed through `tool_use_id`, which only
         // works because `raw_data` survives a `Detail::Full` build.
         assert_eq!(stats["error_cost"]["errors_by_tool"], json!({"Read": 1}));
+        let worst = &stats["error_cost"]["top_error_commands"][0];
+        assert_eq!(worst["error_count"], json!(1));
         assert_eq!(stats["cache"]["hit_rate"], json!(49.4));
         assert_eq!(stats["cache"]["tokens_saved"], json!(100));
         assert_eq!(stats["cache"]["break_even_achieved"], json!(true));

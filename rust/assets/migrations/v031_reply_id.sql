@@ -22,7 +22,8 @@ ALTER TABLE usage_events ADD COLUMN cache_create_1h_tokens INTEGER NOT NULL DEFA
 ALTER TABLE usage_events ADD COLUMN agent TEXT;
 
 -- The first characters of the command, '' if there was none. NULL for a tool
--- that takes none. The calls on record get theirs when the mart is filled again.
+-- that takes none. The calls on record get theirs when the mart is filled again,
+-- and those that started a sub-agent its kind.
 ALTER TABLE message_tool_mart ADD COLUMN command TEXT;
 DELETE FROM mart_watermark WHERE mart_name = 'message_tool';
 

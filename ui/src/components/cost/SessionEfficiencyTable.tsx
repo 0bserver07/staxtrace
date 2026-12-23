@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState } from 'react'
 import { IconChevronUp, IconChevronDown } from '@tabler/icons-react'
 import Badge from '../common/Badge'
 import type { SessionEfficiency } from '../../types/api'
+import { counted } from '../../services/format'
 import { openSession } from '../../services/navigation'
 
 type SortDir = 'asc' | 'desc'
@@ -219,7 +220,7 @@ export default function SessionEfficiencyTable({ data, loading, titles }: Sessio
         Session Efficiency
         <span className="ml-2 text-xs text-gray-500 font-normal">
           {filtered.length === rows.length
-            ? `${rows.length} session${rows.length === 1 ? '' : 's'}`
+            ? counted(rows.length, 'session')
             : `${filtered.length} of ${rows.length} sessions`}
         </span>
       </h3>
@@ -405,7 +406,7 @@ export default function SessionEfficiencyTable({ data, loading, titles }: Sessio
         data-testid="session-efficiency-footer"
       >
         <span>
-          {rows.length} session{rows.length === 1 ? '' : 's'}
+          {counted(rows.length, 'session')}
           {summary ? `: ${summary}` : ''}
         </span>
         {sorted.length > FIRST_ROWS && (
