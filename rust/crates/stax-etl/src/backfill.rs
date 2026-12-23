@@ -134,6 +134,8 @@ pub fn backfill(
         return Ok(report);
     }
 
+    crate::ingest::request_copies::remove(conn, None, &|| true)?;
+
     let pass_report = pass::run(conn, ctx)?;
     report.events_inserted = pass_report.events_inserted;
     report.events_skipped_duplicate = pass_report.events_skipped_duplicate;

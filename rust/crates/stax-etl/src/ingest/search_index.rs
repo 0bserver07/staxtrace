@@ -74,6 +74,32 @@ CREATE INDEX IF NOT EXISTS idx_messages_role ON messages(role);
 CREATE INDEX IF NOT EXISTS idx_messages_model ON messages(model);
 ";
 
+/// Drop what the index holds without a time from these sessions; how many rows.
+///
+/// # Errors
+/// The index cannot be opened or written.
+pub fn remove_untimed<'a>(
+    index_path: &Path,
+    sessions: impl Iterator<Item = &'a str>,
+) -> Result<usize> {
+    let index = open(index_path)?;
+    let sessions = serde_json::to_string(&sessions.collect::<Vec<_>>())?;
+    Ok(index.execute(
+        "DELETE FROM messages WHERE timestamp = '' \
+            AND session_id IN (SELECT value FROM json_each(?))",
+        [sessions],
+    )?)
+}
+
+fn open(index_path: &Path) -> Result<Connection> {
+    let index = Connection::open(index_path)
+        .with_context(|| format!("opening {}", index_path.display()))?;
+    index.busy_timeout(std::time::Duration::from_secs(10))?;
+    index.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+    index.execute_batch(SCHEMA)?;
+    Ok(index)
+}
+
 /// Index every user and assistant message `store` gained since the last call;
 /// the number added.
 ///
@@ -81,11 +107,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_model ON messages(model);
 /// The index cannot be opened or written, or the store cannot be read. What
 /// earlier windows added stays: the next call continues from there.
 pub fn refresh(store: &Connection, index_path: &Path) -> Result<u64> {
-    let mut index = Connection::open(index_path)
-        .with_context(|| format!("opening {}", index_path.display()))?;
-    index.busy_timeout(std::time::Duration::from_secs(10))?;
-    index.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
-    index.execute_batch(SCHEMA)?;
+    let mut index = open(index_path)?;
 
     let last: i64 = store
         .query_row(NEWEST_ID_SQL, [], |row| row.get(0))

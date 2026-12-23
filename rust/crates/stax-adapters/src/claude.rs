@@ -467,16 +467,31 @@ fn parse_line(obj: &Value, session: &SessionRef, seq: i64) -> Option<Record> {
     })
 }
 
+/// The `type` of a line that repeats messages which have lines of their own.
+///
+/// Recent versions of Claude Code also log each message of a request as it was
+/// sent: the replies, tool calls and tool results the file already holds, and
+/// the system text around them. Such a line has a role, a hash, and no time or
+/// id. Read as messages, they count nearly everything twice.
+pub const REQUEST_COPY: &str = "api-request-blob";
+
+/// Whether `line` is a [`REQUEST_COPY`].
+#[must_use]
+pub fn is_request_copy(line: &Value) -> bool {
+    line.get("type").and_then(Value::as_str) == Some(REQUEST_COPY)
+}
+
 /// The conversational role, or `None` when the line is not a message
 /// (`_role_from`).
 ///
 /// `summary` / `compact_summary` lines are explicitly not conversational
-/// records; anything else falls back to `message.role`.
+/// records, and neither is a [`REQUEST_COPY`]; anything else falls back to
+/// `message.role`.
 fn role_from(obj: &serde_json::Map<String, Value>, msg: Option<&Value>) -> Option<String> {
     match obj.get("type").and_then(Value::as_str) {
         Some("user") => return Some("user".to_string()),
         Some("assistant") => return Some("assistant".to_string()),
-        Some("summary" | "compact_summary") => return None,
+        Some("summary" | "compact_summary" | REQUEST_COPY) => return None,
         _ => {}
     }
     match msg.and_then(|msg| msg.get("role")).and_then(Value::as_str) {
@@ -672,5 +687,17 @@ mod tests {
             resolve_legacy_log_dir(Some("codex"), Some("/stored"), "-a-b", Some(root)),
             "/stored"
         );
+    }
+
+    #[test]
+    fn a_copy_of_a_request_is_not_a_message() {
+        let line = |kind: &str| {
+            serde_json::json!({"type": kind, "sessionId": "s", "hash": "abc",
+                   "message": {"role": "user", "content": "go"}})
+        };
+        let role = |line: &Value| role_from(line.as_object().unwrap(), line.get("message"));
+        assert_eq!(role(&line("human")).as_deref(), Some("user"));
+        assert_eq!(role(&line(REQUEST_COPY)), None);
+        assert!(is_request_copy(&line(REQUEST_COPY)) && !is_request_copy(&line("user")));
     }
 }

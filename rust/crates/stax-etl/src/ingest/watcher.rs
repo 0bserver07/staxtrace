@@ -777,16 +777,28 @@ fn refresh_search_index(conn: &Connection, path: Option<&std::path::Path>) {
     }
 }
 
-/// What a store can need after an upgrade: summaries an earlier build counted
-/// twice, and events stored before the rate card knew their model. A store that
-/// needs neither pays for one look, so once per start is enough.
-fn put_right(conn: &Connection, ctx: &NormalizeContext, stop: &AtomicBool) {
+/// What a store can need after an upgrade: messages an earlier build stored
+/// twice, summaries one counted twice, and events stored before the rate card
+/// knew their model. A store that needs none of it pays for one look, so once
+/// per start is enough.
+fn put_right(
+    conn: &Connection,
+    ctx: &NormalizeContext,
+    search_index: Option<&std::path::Path>,
+    stop: &AtomicBool,
+) {
+    let keep_going = || !stop.load(Ordering::SeqCst);
+    match super::request_copies::remove(conn, search_index, &keep_going) {
+        Ok(0) => {}
+        Ok(n) => eprintln!("  store: {n} messages were second copies, removed"),
+        Err(err) => eprintln!("  store: could not remove second copies: {err:#}"),
+    }
     match crate::marts::watermark::recount_if_off(conn) {
         Ok(true) => eprintln!("  summaries: some days had been counted twice, recounted"),
         Ok(false) => {}
         Err(err) => eprintln!("  summaries: could not recount: {err:#}"),
     }
-    match crate::reprice::reprice_unknown(conn, ctx, &|| !stop.load(Ordering::SeqCst)) {
+    match crate::reprice::reprice_unknown(conn, ctx, &keep_going) {
         Ok(done) if done.events > 0 => eprintln!(
             "  pricing: {} earlier events had no price, now +${:.2}",
             done.events, done.added_usd
@@ -935,7 +947,7 @@ where
                     Err(err) => eprintln!("  watcher: catch-up failed: {err}"),
                 }
                 refresh_search_index(&conn, config.search_index.as_deref());
-                put_right(&conn, &ctx, &stop_clone);
+                put_right(&conn, &ctx, config.search_index.as_deref(), &stop_clone);
             }
             while !stop_clone.load(Ordering::SeqCst) {
                 match rx.recv_timeout(config.poll_interval) {
