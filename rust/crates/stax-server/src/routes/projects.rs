@@ -42,6 +42,7 @@ use serde_json::{Map, Value};
 // Python's `round(x, n)` — correct decimal rounding, ties to even, via CPython's
 // `_Py_dg_dtoa`. One home, in the crate that owns the CPython numerics; this
 // file used to carry a private copy.
+use stax_etl::pricing::{PricingEngine, Tokens};
 use stax_etl::stats::aggregator::round_py as round_half_even;
 
 use crate::currency::active_currency_payload;
@@ -376,12 +377,18 @@ fn resolve_project_by_dir(state: &AppState, dir_name: &str) -> Result<ResolvedPr
 
     if let Some(row) = project_row {
         // Registered: bypass the filesystem entirely.
-        let log_path = resolve_legacy_log_dir(
+        let mut log_path = resolve_legacy_log_dir(
             Some(&row.provider),
             row.path.as_deref(),
             dir_name,
             Some(&claude_projects_root()),
         );
+        // Only Claude Code keeps a folder per project. Every tab finds the
+        // project by the last part of this path, so for the others its name is
+        // the whole path; an empty one means that no project is selected.
+        if log_path.is_empty() {
+            log_path = dir_name.to_owned();
+        }
         let project_path = match row.path.as_deref() {
             Some(path) if !path.is_empty() => path.to_owned(),
             _ => decode_slug(dir_name),
@@ -952,14 +959,12 @@ fn global_stats_raw_scan(
         }
     }
 
-    // Scan 3 — per-(day, provider, model, speed). `speed` is in the GROUP BY so
-    // the Anthropic priority multiplier reaches the right subset of tokens; the
-    // `models` map still aggregates across speeds because the public shape has
-    // no speed dimension.
+    // Scan 3 — per-(day, model, speed), which is what a price depends on. The
+    // `models` map still adds up across speeds because the public shape has no
+    // speed dimension.
     let engine = crate::pricing::engine(conn, state.package_dir())?;
     let mut stmt = conn.prepare(
-        "SELECT substr(m.timestamp,1,10) AS day, \
-                p.provider AS provider, \
+        "SELECT COALESCE(substr(m.timestamp,1,10),'') AS day, \
                 COALESCE(m.model,'') AS model, \
                 COALESCE(m.speed,'standard') AS speed, \
                 SUM(m.input_tokens) AS inp, SUM(m.output_tokens) AS out, \
@@ -967,41 +972,23 @@ fn global_stats_raw_scan(
                 SUM(m.cache_read_tokens) AS cache_read, \
                 COUNT(*) AS n \
          FROM messages m \
-         JOIN sessions s ON s.id = m.session_fk \
-         JOIN projects p ON p.id = s.project_id \
-         GROUP BY day, provider, model, speed ORDER BY day",
+         GROUP BY day, model, speed ORDER BY day",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let day: String = row.get(0)?;
-        let provider: Option<String> = row.get(1)?;
-        let model: String = row.get(2)?;
-        let speed: String = row.get(3)?;
-        let inp: i64 = row.get::<_, Option<i64>>(4)?.unwrap_or(0);
-        let out: i64 = row.get::<_, Option<i64>>(5)?.unwrap_or(0);
-        let cache_create: i64 = row.get::<_, Option<i64>>(6)?.unwrap_or(0);
-        let cache_read_row: i64 = row.get::<_, Option<i64>>(7)?.unwrap_or(0);
-        let n: i64 = row.get(8)?;
+        let model: String = row.get(1)?;
+        let speed: String = row.get(2)?;
+        let inp: i64 = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
+        let out: i64 = row.get::<_, Option<i64>>(4)?.unwrap_or(0);
+        let cache_create: i64 = row.get::<_, Option<i64>>(5)?.unwrap_or(0);
+        let cache_read_row: i64 = row.get::<_, Option<i64>>(6)?.unwrap_or(0);
+        let n: i64 = row.get(7)?;
 
-        let provider = engine.resolve_pricing_provider(provider.as_deref(), &model);
-        let cost = if model.is_empty() {
-            0.0
-        } else {
-            engine
-                .compute_cost(
-                    &stax_etl::pricing::RawTokens::canonical(
-                        inp,
-                        out,
-                        cache_create,
-                        cache_read_row,
-                    ),
-                    &model,
-                    &provider,
-                    &speed,
-                    None,
-                )
-                .total_cost
-        };
+        let tokens = Tokens::new(inp, out, cache_create, cache_read_row);
+        let cost = engine
+            .compute_cost(&tokens, &model, &speed, &day)
+            .total_cost;
         // The reference does NOT touch `daily_token_usage` in this loop — scan 2
         // already owns it — so only the cost half is accumulated here.
         stats.add_cost(&day, &model, n, cost);
@@ -1353,10 +1340,6 @@ fn compute_projects_payload(state: &AppState, params: &ProjectsParams) -> anyhow
         "has_more".to_owned(),
         Value::Bool(offset.saturating_add(limit) < total_count),
     );
-    let mut cache_status = Map::new();
-    cache_status.insert("cached_count".to_owned(), Value::from(0));
-    cache_status.insert("total_projects".to_owned(), Value::from(total_count));
-    payload.insert("cache_status".to_owned(), Value::Object(cache_status));
     payload.insert("currency".to_owned(), currency);
     Ok(Value::Object(payload))
 }
@@ -1381,7 +1364,6 @@ fn project_to_json(project: &AssembledProject) -> Value {
         "display_name".to_owned(),
         Value::from(project.display_name.clone()),
     );
-    obj.insert("in_cache".to_owned(), Value::Bool(false));
     obj.insert("url_slug".to_owned(), Value::from(project.dir_name.clone()));
     obj.insert(
         "stats".to_owned(),
@@ -1536,7 +1518,7 @@ fn annotate_worktree_fragments(
 /// `_fragment_costs_usd` — mart-first, scoped bulk fallback, never a fabricated 0.0.
 fn fragment_costs_usd(
     conn: &Connection,
-    engine: &stax_etl::pricing::costs::PricingEngine,
+    engine: &PricingEngine,
     folded: &[(String, Vec<AssembledProject>)],
     mart_rows: &mut HashMap<i64, MartRow>,
     cost_by_pid: &mut HashMap<i64, f64>,
@@ -1643,7 +1625,7 @@ fn dir_size_mb(log_dir: &str, cache: &mut HashMap<(String, i64, i64), f64>) -> f
 // ── project_mart + bulk helpers ──────────────────────────────────────────────
 
 /// The `project_mart` columns this module reads.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct MartRow {
     project_id: i64,
     first_ts: Option<String>,
@@ -1655,6 +1637,7 @@ struct MartRow {
     total_cache_create: i64,
     total_cost_usd: f64,
     total_commands: i64,
+    total_command_steps: i64,
     total_records: i64,
 }
 
@@ -1676,7 +1659,7 @@ fn list_project_mart(
     }
     let mut sql = "SELECT project_id, first_ts, last_ts, total_messages, total_input_tokens, \
                           total_output_tokens, total_cache_read, total_cache_create, \
-                          total_cost_usd, total_commands, total_records \
+                          total_cost_usd, total_commands, total_command_steps, total_records \
                    FROM project_mart"
         .to_owned();
     let mut clauses: Vec<String> = Vec::new();
@@ -1724,7 +1707,8 @@ fn list_project_mart(
             total_cache_create: row.get(7)?,
             total_cost_usd: row.get(8)?,
             total_commands: row.get(9)?,
-            total_records: row.get(10)?,
+            total_command_steps: row.get(10)?,
+            total_records: row.get(11)?,
         })
     })?;
     rows.collect()
@@ -1838,68 +1822,35 @@ fn bulk_project_lite_stats(
     Ok(out)
 }
 
-/// `queries.bulk_project_cost`, scoped — tokens per (project, provider, model,
-/// speed), priced with the same engine the reference prices with.
+/// What projects without a mart row yet cost, from their messages.
 fn bulk_project_cost(
     conn: &Connection,
-    engine: &stax_etl::pricing::costs::PricingEngine,
+    engine: &PricingEngine,
     project_ids: &[i64],
 ) -> rusqlite::Result<HashMap<i64, f64>> {
-    let base_where = "WHERE m.model IS NOT NULL AND m.model != '' AND m.model != '<synthetic>'";
     let mut cost_by_pid: HashMap<i64, f64> = HashMap::new();
     for chunk in id_chunks(project_ids) {
-        let sql = format!(
-            "SELECT s.project_id, \
-                    p.provider, \
-                    COALESCE(m.model, ''), \
-                    COALESCE(m.speed, 'standard'), \
-                    SUM(m.input_tokens), SUM(m.output_tokens), \
-                    SUM(m.cache_read_tokens), SUM(m.cache_create_tokens) \
+        let mut stmt = conn.prepare(&format!(
+            "SELECT s.project_id, m.model, \
+                    COALESCE(m.speed, 'standard') AS speed, \
+                    COALESCE(substr(m.timestamp, 1, 10), '') AS day, \
+                    SUM(COALESCE(m.input_tokens, 0)), SUM(COALESCE(m.output_tokens, 0)), \
+                    SUM(COALESCE(m.cache_create_tokens, 0)), \
+                    SUM(COALESCE(m.cache_read_tokens, 0)) \
              FROM messages m \
              JOIN sessions s ON s.id = m.session_fk \
-             JOIN projects p ON p.id = s.project_id \
-             {base_where}{scope} \
-             GROUP BY s.project_id, p.provider, m.model, m.speed",
+             WHERE m.model IS NOT NULL{scope} \
+             GROUP BY s.project_id, m.model, speed, day",
             scope = scope_clause(chunk.len())
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let params: Vec<&dyn rusqlite::ToSql> =
-            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-        let rows = stmt.query_map(params.as_slice(), |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                row.get::<_, Option<i64>>(5)?.unwrap_or(0),
-                row.get::<_, Option<i64>>(6)?.unwrap_or(0),
-                row.get::<_, Option<i64>>(7)?.unwrap_or(0),
-            ))
-        })?;
-        for row in rows {
-            let (pid, provider, model, speed, input, output, cache_read, cache_create) = row?;
-            // `projects.provider` is the TOOL that wrote the transcript, not the
-            // vendor whose rate card applies.
-            let pricing_provider = engine.resolve_pricing_provider(provider.as_deref(), &model);
-            let speed = speed
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "standard".to_owned());
-            let mut tokens = stax_etl::pricing::RawTokens::default();
-            tokens.set("input", input);
-            tokens.set("output", output);
-            tokens.set("cache_read", cache_read);
-            tokens.set("cache_creation", cache_create);
-            // `compute_cost(...) if model else None` — an empty model costs 0.0
-            // and never reaches the pricer.
-            let usd = if model.is_empty() {
-                0.0
-            } else {
-                engine
-                    .compute_cost(&tokens, &model, &pricing_provider, &speed, None)
-                    .total_cost
-            };
-            *cost_by_pid.entry(pid).or_insert(0.0) += usd;
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
+        while let Some(row) = rows.next()? {
+            let (model, speed, day): (String, String, String) =
+                (row.get(1)?, row.get(2)?, row.get(3)?);
+            let tokens = Tokens::new(row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?);
+            *cost_by_pid.entry(row.get(0)?).or_insert(0.0) += engine
+                .compute_cost(&tokens, &model, &speed, &day)
+                .total_cost;
         }
     }
     Ok(cost_by_pid)
@@ -1916,6 +1867,7 @@ struct StatsPart {
     total_cache_read: i64,
     total_cache_write: i64,
     total_commands: Option<i64>,
+    total_steps: i64,
     first_message_date: Option<String>,
     last_message_date: Option<String>,
     total_cost: f64,
@@ -1949,10 +1901,11 @@ impl StatsPart {
             "total_commands".to_owned(),
             self.total_commands.map_or(Value::Null, Value::from),
         );
-        // Aggregator-only fields: integer zeros, matching every producer.
-        obj.insert("avg_tokens_per_command".to_owned(), Value::from(0));
-        obj.insert("avg_steps_per_command".to_owned(), Value::from(0));
-        obj.insert("compact_summary_count".to_owned(), Value::from(0));
+        let commands = self.total_commands.unwrap_or(0).max(1) as f64;
+        obj.insert(
+            "avg_steps_per_command".to_owned(),
+            Value::from(round_half_even(self.total_steps as f64 / commands, 2)),
+        );
         obj.insert(
             "first_message_date".to_owned(),
             self.first_message_date.map_or(Value::Null, Value::from),
@@ -1974,6 +1927,7 @@ fn mart_row_to_stats(row: &MartRow) -> StatsPart {
         total_cache_read: row.total_cache_read,
         total_cache_write: row.total_cache_create,
         total_commands: Some(row.total_commands),
+        total_steps: row.total_command_steps,
         first_message_date: row.first_ts.clone(),
         last_message_date: row.last_ts.clone(),
         total_cost: row.total_cost_usd,
@@ -2003,6 +1957,8 @@ fn bulk_lite_merge(
         total_cache_read: parts.iter().map(|p| p.total_cache_read).sum(),
         total_cache_write: parts.iter().map(|p| p.total_cache_write).sum(),
         total_commands: Some(parts.iter().map(|p| p.total_commands).sum()),
+        // Counted with the project's summary, which these do not have yet.
+        total_steps: 0,
         first_message_date: min_present(parts.iter().map(|p| p.first_message_date.clone())),
         last_message_date: max_present(parts.iter().map(|p| p.last_message_date.clone())),
         // `sum(cost_by_pid.get(pid, 0.0) for pid in project_ids)` — over the
@@ -2067,6 +2023,7 @@ fn stats_for_ids(
         total_cache_read: parts.iter().map(|p| p.total_cache_read).sum(),
         total_cache_write: parts.iter().map(|p| p.total_cache_write).sum(),
         total_commands,
+        total_steps: parts.iter().map(|p| p.total_steps).sum(),
         first_message_date: min_present(parts.iter().map(|p| p.first_message_date.clone())),
         last_message_date: max_present(parts.iter().map(|p| p.last_message_date.clone())),
         // Summed in part order — Python's `sum(...)` over the same sequence.
@@ -2314,6 +2271,7 @@ mod tests {
             total_cache_create: 0,
             total_cost_usd: 0.0,
             total_commands: 0,
+            total_command_steps: 0,
             total_records: 12,
         };
         assert!(mart_row_is_placeholder(&seed));
@@ -2335,8 +2293,26 @@ mod tests {
         let value = bulk_lite_merge(&[7], &HashMap::new(), &HashMap::new()).into_value();
         assert_eq!(
             stax_memory::pyjson::dumps_http(&value),
-            r#"{"total_input_tokens":0,"total_output_tokens":0,"total_cache_read":0,"total_cache_write":0,"total_commands":0,"avg_tokens_per_command":0,"avg_steps_per_command":0,"compact_summary_count":0,"first_message_date":null,"last_message_date":null,"total_cost":0.0}"#
+            r#"{"total_input_tokens":0,"total_output_tokens":0,"total_cache_read":0,"total_cache_write":0,"total_commands":0,"avg_steps_per_command":0.0,"first_message_date":null,"last_message_date":null,"total_cost":0.0}"#
         );
+    }
+
+    #[test]
+    fn a_project_of_two_agents_has_the_steps_of_both() {
+        let row = |project_id, total_commands, total_command_steps| MartRow {
+            project_id,
+            total_commands,
+            total_command_steps,
+            ..MartRow::default()
+        };
+        let rows = HashMap::from([(1, row(1, 2, 30)), (2, row(2, 1, 2))]);
+        let steps = |ids: &[i64]| {
+            let stats = stats_for_ids(ids, &rows, &HashMap::new(), &HashMap::new());
+            stats["avg_steps_per_command"].as_f64()
+        };
+        assert_eq!(steps(&[1]), Some(15.0));
+        assert_eq!(steps(&[1, 2]), Some(10.67));
+        assert_eq!(steps(&[7]), Some(0.0), "not counted yet");
     }
 
     #[test]

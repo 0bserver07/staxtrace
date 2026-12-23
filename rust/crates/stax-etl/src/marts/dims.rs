@@ -33,10 +33,11 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::Result;
 use rusqlite::Connection;
-use serde_json::Value;
 
+use super::command;
+use super::watermark::{get_watermark, set_watermark};
 use crate::stats::command_analysis::{CommandAnalysis, command_analysis};
-use crate::stats::dataset::{Row, Window, entry, expected, walk};
+use crate::stats::dataset::{Row, Window, expected, walk};
 use crate::stats::enricher::{Builder, Detail, EnrichedDataset, Record, assemble};
 use crate::stats::pytext::{py_char_prefix, py_json_dumps_counter};
 
@@ -261,7 +262,7 @@ fn count(
             messages += 1;
         }
         last_id = last_id.max(row.id);
-        push(&mut records, row);
+        push(conn, &mut records, row)
     })?;
 
     let dataset = records.finish_in_time_order();
@@ -355,40 +356,56 @@ pub fn refresh_message_dims(conn: &Connection, project_ids: &[i64]) -> Result<()
     Ok(())
 }
 
-fn push(records: &mut Builder, row: Row<'_>) {
-    if let Some(payload) = parse(row.raw_json) {
-        let timestamp = row.timestamp.as_deref();
-        let entry = entry(payload, timestamp, row.session_id, row.provider);
-        records.push_row(row.id, timestamp, entry);
-    }
+/// Which way of reading a message the stored counts come from. Raise it when
+/// that changes, and every project is counted again, once.
+const READING: i64 = 2;
+
+/// The row of `mart_watermark` with the [`READING`] of a store.
+const COUNTED_BY: &str = "message_counts";
+
+/// Take note that every project was counted by this [`READING`].
+pub(super) fn all_counted(conn: &Connection, now: &str) -> Result<()> {
+    set_watermark(conn, COUNTED_BY, READING, now)
 }
 
-/// One row's payload, its text dropped. `None` skips the row.
+/// Count every project's messages again if they were last counted by a build that
+/// read them differently. Returns whether there was a need to.
 ///
-/// Both Python counters open with the identical guard, so one filter serves
-/// both:
-///
-/// ```text
-/// try:
-///     payload = json.loads(rj) if rj else {}
-/// except (json.JSONDecodeError, TypeError, ValueError):
-///     continue
-/// if not isinstance(payload, dict):
-///     continue
-/// ```
-///
-/// The `if rj else {}` is not a convenience — a NULL or empty `raw_json` is
-/// **processed as an empty dict**, not skipped, and an empty dict has no
-/// `type` and no `message.role`, so DIV-002's fall-through files it as an
-/// *assistant message*. It then also counts as an assistant step of whatever
-/// command precedes it. A port that treats "nothing to parse" as "nothing to
-/// count" reads the same and moves four columns.
-fn parse(raw_json: Option<String>) -> Option<Value> {
-    let payload = match raw_json.as_deref() {
-        None | Some("") => Value::Object(serde_json::Map::new()),
-        Some(text) => super::json::loads(Some(text))?,
-    };
-    payload.is_object().then_some(payload)
+/// # Errors
+/// Any SQLite error. The next call starts over, as it does after a stop.
+pub(crate) fn recount_if_read_differently(
+    conn: &Connection,
+    now: &str,
+    keep_going: &dyn Fn() -> bool,
+) -> Result<bool> {
+    if get_watermark(conn, COUNTED_BY)? == READING {
+        return Ok(false);
+    }
+    let projects: Vec<i64> = conn
+        .prepare("SELECT project_id FROM project_mart")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for project_id in projects {
+        if !keep_going() {
+            return Ok(true);
+        }
+        refresh_message_dims(conn, &[project_id])?;
+        command::recount_days(conn, project_id)?;
+    }
+    all_counted(conn, now)?;
+    Ok(true)
+}
+
+/// Add a row's record. A message without a line of its own counts as a reply; a
+/// line that can't be read counts for nothing.
+fn push(conn: &Connection, records: &mut Builder, mut row: Row<'_>) -> rusqlite::Result<()> {
+    if row.raw_json.as_deref().unwrap_or_default().is_empty() {
+        row.raw_json = Some("{}".to_owned());
+    }
+    if let Some(entry) = row.entry(conn)? {
+        records.push_row(row.id, row.timestamp.as_deref(), entry);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -429,6 +446,7 @@ mod tests {
             let mut walked: Vec<(Option<String>, i64)> = Vec::new();
             walk(&conn, &[*pid], Window::default(), |row| {
                 walked.push((row.timestamp, row.id));
+                Ok(())
             })
             .unwrap();
             walked.sort_by(|a, b| a.0.cmp(&b.0));
@@ -509,9 +527,10 @@ mod tests {
     }
 
     fn count_rows(rows: Vec<Row<'_>>) -> Totals {
+        let conn = Connection::open_in_memory().unwrap();
         let mut records = Builder::new(Detail::Lean);
         for row in rows {
-            push(&mut records, row);
+            push(&conn, &mut records, row).unwrap();
         }
         Totals::of(&records.finish_in_time_order())
     }
@@ -710,6 +729,40 @@ mod tests {
         assert_eq!(totals.analysis.total_assistant_steps, 1);
         assert_eq!(totals.analysis.commands_followed_by_interruption, 1);
         assert_eq!(totals.records, 3);
+    }
+
+    #[test]
+    fn prompts_taken_for_replies_are_counted_again_once() {
+        let c = Connection::open_in_memory().unwrap();
+        stax_core::schema::apply(&c).unwrap();
+        let prompt = r#"{"type":"response_item","payload":{"type":"message","role":"user"}}"#;
+        c.execute_batch(&format!(
+            "INSERT INTO projects (id, provider, slug, display_name, first_seen, last_modified) \
+             VALUES (1, 'codex', 'p', 'p', 0, 0);
+             INSERT INTO sessions (id, project_id, session_id) VALUES (1, 1, 's');
+             INSERT INTO messages_unknown (id, session_fk, seq, timestamp, role, content_text, \
+             tools_json, raw_json) VALUES (1, 1, 1, '2026-09-01T00:00:00Z', 'user', 'go', '[]', \
+             '{prompt}');
+             INSERT INTO project_mart (project_id, provider, slug, display_name, \
+             total_assistant_messages) VALUES (1, 'codex', 'p', 'p', 1);"
+        ))
+        .unwrap();
+        let counted = || -> (i64, i64, i64) {
+            c.query_row(
+                "SELECT total_user_messages, total_assistant_messages, \
+                 (SELECT SUM(command_count) FROM command_day_mart) FROM project_mart",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert!(recount_if_read_differently(&c, "t", &|| false).unwrap());
+        assert!(
+            recount_if_read_differently(&c, "t", &|| true).unwrap(),
+            "stopped before it was done"
+        );
+        assert_eq!(counted(), (1, 0, 1));
+        assert!(!recount_if_read_differently(&c, "t", &|| true).unwrap());
     }
 
     #[test]

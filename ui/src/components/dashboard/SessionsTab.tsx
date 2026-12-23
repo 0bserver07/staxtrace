@@ -102,7 +102,7 @@ function relativeTime(ts: number): string {
 const ROLE_STYLES: Record<string, { icon: typeof IconUser; color: string; bg: string; label: string }> = {
   human:     { icon: IconUser,  color: 'text-blue-400',   bg: 'bg-blue-500/10',   label: 'You' },
   user:      { icon: IconUser,  color: 'text-blue-400',   bg: 'bg-blue-500/10',   label: 'You' },
-  assistant: { icon: IconRobot, color: 'text-emerald-400', bg: 'bg-emerald-500/10', label: 'Claude' },
+  assistant: { icon: IconRobot, color: 'text-emerald-400', bg: 'bg-emerald-500/10', label: 'Assistant' },
   tool_use:  { icon: IconTool,  color: 'text-purple-400', bg: 'bg-purple-500/10',  label: 'Tool Call' },
   tool_result: { icon: IconCode, color: 'text-amber-400', bg: 'bg-amber-500/10',  label: 'Tool Result' },
 }
@@ -645,7 +645,7 @@ function SessionViewer({
         >
           <option value="all">Conversation</option>
           <option value="human">Your prompts</option>
-          <option value="assistant">Claude responses</option>
+          <option value="assistant">Assistant replies</option>
           <option value="tool_result">Tool results</option>
           <option value="hide_subagent">Hide sub-agents</option>
         </select>

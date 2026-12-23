@@ -15,12 +15,6 @@
 //! aggregator's string-timestamp assumption cannot handle those. That
 //! overwrite is reproduced verbatim — without it, every codex/grok project's
 //! `daily_stats` would be empty and its session durations zero.
-//!
-//! # Pricing is injected, not global
-//!
-//! Python reaches the rate card through module state. Here every caller hands
-//! one in. [`default_engine`] is the checked-in manifest with no alias map, no
-//! overlay and no price book (DIV-016), for the tests and the parity binary.
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
@@ -28,31 +22,9 @@ use serde_json::Value;
 
 use super::classifier::RawEntry;
 use super::enricher::{Builder, Detail, EnrichedDataset, Interaction, group};
+use super::line::{is_logged_too, line};
 use super::{aggregator, formatter};
-use crate::marts::json::loads;
-use crate::pricing::{Manifest, PricingEngine};
-
-/// The checked-in rate card, embedded rather than located at run time.
-///
-/// Every other consumer in this workspace resolves `data/models.toml` from
-/// `CARGO_MANIFEST_DIR`, which works for tests and parity binaries and does not
-/// work for a shipped server binary that has no source tree beside it.
-///
-/// The `include_str!` moved to [`crate::pricing::EMBEDDED_MANIFEST`] in wave 10
-/// when `stax_reports::pricing` needed the same bytes: one owner per copy, or
-/// there are two build-time copies to keep true instead of one.
-use crate::pricing::EMBEDDED_MANIFEST;
-
-/// The pricing state a freshly imported `stackunderflow` process is in.
-///
-/// # Errors
-/// When the embedded manifest does not parse, which is a build-time-detectable
-/// bug rather than a runtime condition.
-pub fn default_engine() -> Result<PricingEngine> {
-    let manifest = Manifest::from_str_manifest(EMBEDDED_MANIFEST)
-        .map_err(|e| anyhow::anyhow!("parsing the embedded data/models.toml: {e}"))?;
-    Ok(PricingEngine::from_manifest(manifest))
-}
+use crate::pricing::PricingEngine;
 
 /// `adapters/claude.py::resolve_legacy_log_dir` — stored path, or claude's
 /// legacy slug→dir fallback, claude ONLY.
@@ -114,19 +86,6 @@ fn claude_home() -> String {
     format!("{}/.claude", home.trim_end_matches('/'))
 }
 
-/// How many `raw_json` blobs failed to parse this process.
-///
-/// Python calls `json.loads` here with **no** `try`, so a poison blob raises
-/// and the whole request 500s. This port skips the row and counts it (DIV-064):
-/// a store that has one is a store the Python side cannot serve at all, so the
-/// two implementations can only be compared where this counter is zero.
-#[must_use]
-pub fn unparseable_raw_json_count() -> u64 {
-    UNPARSEABLE.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-static UNPARSEABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// Which messages to read. The default is all of them.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Window<'a> {
@@ -139,13 +98,52 @@ pub struct Window<'a> {
     pub first_id: Option<i64>,
 }
 
-/// One message, as [`walk`] hands it over.
-pub(crate) struct Row<'a> {
-    pub(crate) id: i64,
-    pub(crate) session_id: &'a str,
-    pub(crate) provider: Option<&'a str>,
-    pub(crate) timestamp: Option<String>,
-    pub(crate) raw_json: Option<String>,
+/// One message as it is stored.
+#[derive(Debug, Clone)]
+pub struct Row<'a> {
+    /// `messages.id`.
+    pub id: i64,
+    /// `sessions.session_id`.
+    pub session_id: &'a str,
+    /// `projects.provider`.
+    pub provider: Option<&'a str>,
+    /// `messages.timestamp`.
+    pub timestamp: Option<String>,
+    /// `messages.raw_json`.
+    pub raw_json: Option<String>,
+}
+
+impl Row<'_> {
+    /// The entry the message stands for. `None` for one that counts for nothing:
+    /// its line can't be read, or it is a past prompt that is stored twice.
+    ///
+    /// The authoritative clean timestamp lives in the column. Python's
+    /// `if r["timestamp"]:` is a truthiness check, so an empty string leaves the
+    /// payload's own alone.
+    ///
+    /// # Errors
+    /// Any SQLite failure.
+    pub fn entry(&self, conn: &Connection) -> rusqlite::Result<Option<RawEntry>> {
+        let raw_json = self.raw_json.as_deref();
+        let Some(mut payload) = line(conn, self.provider, self.id, raw_json)? else {
+            return Ok(None);
+        };
+        if is_logged_too(conn, self.id, &payload)? {
+            return Ok(None);
+        }
+        if let Some(time) = self.timestamp.as_deref().filter(|time| !time.is_empty()) {
+            payload["timestamp"] = time.into();
+        }
+        Ok(Some(RawEntry {
+            payload,
+            session_id: self.session_id.to_owned(),
+            // `provider=r["provider"] or "anthropic"`
+            provider: match self.provider {
+                Some(p) if !p.is_empty() => p.to_owned(),
+                _ => "anthropic".to_owned(),
+            },
+        }))
+    }
 }
 
 /// Hand over a project's messages one at a time, session by session, each
@@ -171,7 +169,7 @@ pub(crate) fn walk(
     conn: &Connection,
     project_ids: &[i64],
     window: Window<'_>,
-    mut visit: impl FnMut(Row<'_>),
+    mut visit: impl FnMut(Row<'_>) -> rusqlite::Result<()>,
 ) -> rusqlite::Result<()> {
     // `project_id IN (…)` visits the ids in ascending order, once each.
     let mut project_ids = project_ids.to_vec();
@@ -224,7 +222,7 @@ pub(crate) fn walk(
                     provider: provider.as_deref(),
                     timestamp: r.get(2)?,
                     raw_json: r.get(3)?,
-                });
+                })?;
             }
         }
     }
@@ -248,33 +246,6 @@ pub(crate) fn expected(conn: &Connection, project_ids: &[i64]) -> usize {
         .sum()
 }
 
-/// The entry a stored message stands for.
-///
-/// The authoritative clean timestamp lives in the column. Python's
-/// `if r["timestamp"]:` is a truthiness check, so an empty string leaves the
-/// payload's own alone.
-pub(crate) fn entry(
-    mut payload: Value,
-    timestamp: Option<&str>,
-    session_id: &str,
-    provider: Option<&str>,
-) -> RawEntry {
-    if let Some(ts) = timestamp.filter(|ts| !ts.is_empty())
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert("timestamp".to_string(), Value::String(ts.to_string()));
-    }
-    RawEntry {
-        payload,
-        session_id: session_id.to_string(),
-        // `provider=r["provider"] or "anthropic"`
-        provider: match provider {
-            Some(p) if !p.is_empty() => p.to_string(),
-            _ => "anthropic".to_string(),
-        },
-    }
-}
-
 /// The projects' messages inside `window`, in time order, keeping what `detail`
 /// asks for. `store/queries.py::build_enriched_dataset`, a row at a time.
 ///
@@ -296,13 +267,10 @@ pub fn load(
     };
     let mut builder = Builder::with_capacity(detail, expected);
     walk(conn, project_ids, window, |row| {
-        let Some(payload) = loads(row.raw_json.as_deref()) else {
-            UNPARSEABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return;
-        };
-        let timestamp = row.timestamp.as_deref();
-        let entry = entry(payload, timestamp, row.session_id, row.provider);
-        builder.push_row(row.id, timestamp, entry);
+        if let Some(entry) = row.entry(conn)? {
+            builder.push_row(row.id, row.timestamp.as_deref(), entry);
+        }
+        Ok(())
     })
     .context("reading the project's messages")?;
     Ok(builder.finish_in_time_order())
@@ -413,20 +381,21 @@ pub fn interaction(
     let mut message =
         conn.prepare_cached("SELECT timestamp, raw_json FROM messages WHERE id = ?")?;
     for record in wanted.into_iter().map(|i| &found.records[i]) {
-        let row: Option<(Option<String>, Option<String>)> = message
-            .query_row([record.row_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        let row = message
+            .query_row([record.row_id], |r| {
+                Ok(Row {
+                    id: record.row_id,
+                    session_id: &record.session_id,
+                    provider: Some(&record.provider),
+                    timestamp: r.get(0)?,
+                    raw_json: r.get(1)?,
+                })
+            })
             .optional()?;
-        let Some((timestamp, raw_json)) = row else {
-            continue;
-        };
-        if let Some(payload) = loads(raw_json.as_deref()) {
-            let timestamp = timestamp.as_deref();
-            builder.push(entry(
-                payload,
-                timestamp,
-                &record.session_id,
-                Some(&record.provider),
-            ));
+        if let Some(row) = row
+            && let Some(entry) = row.entry(conn)?
+        {
+            builder.push(entry);
         }
     }
     let dataset = builder.finish();
@@ -443,27 +412,7 @@ mod tests {
     use super::*;
 
     fn stats_of(conn: &Connection, ids: &[i64]) -> (Vec<Value>, Value) {
-        get_project_stats_with(conn, ids, 0, &default_engine().unwrap()).unwrap()
-    }
-
-    #[test]
-    fn the_embedded_manifest_is_the_one_on_disk() {
-        // Not a tautology: it catches an `include_str!` path that silently
-        // resolves to some other TOML, and it catches the manifest gaining a
-        // construct `toml_lite` cannot read.
-        let engine = default_engine().expect("the checked-in models.toml parses");
-        let on_disk =
-            PricingEngine::from_manifest_path(&crate::pricing::test_support::manifest_path())
-                .expect("loads");
-        let tokens = crate::pricing::RawTokens::canonical(1_000, 1_000, 1_000, 1_000);
-        for model in ["claude-opus-4-8", "claude-sonnet-4-5", "gpt-5"] {
-            let a = engine.compute_cost(&tokens, model, "anthropic", "standard", None);
-            let b = on_disk.compute_cost(&tokens, model, "anthropic", "standard", None);
-            assert!(
-                (a.total_cost - b.total_cost).abs() < f64::EPSILON,
-                "{model} priced differently from the embedded manifest"
-            );
-        }
+        get_project_stats_with(conn, ids, 0, &PricingEngine::embedded()).unwrap()
     }
 
     #[test]
@@ -511,7 +460,7 @@ mod tests {
              CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER, session_id TEXT);
              CREATE TABLE messages (id INTEGER PRIMARY KEY, session_fk INTEGER,
                                     seq INTEGER, timestamp TEXT, raw_json TEXT);
-             INSERT INTO projects VALUES (1, '/logs/proj', 'proj', 'codex');
+             INSERT INTO projects VALUES (1, '/logs/proj', 'proj', 'claude');
              INSERT INTO sessions VALUES (1, 1, 'sess-a');
              -- raw_json carries epoch millis; the column carries the real thing.
              INSERT INTO messages VALUES (1, 1, 0, '2026-03-04T05:06:07+00:00',
@@ -522,7 +471,7 @@ mod tests {
         assert_eq!(log_dir(&conn, &[1]).as_deref(), Some("/logs/proj"));
         let ds = load(&conn, &[1], Detail::Full, Window::default()).expect("query runs");
         assert_eq!(ds.records[0].timestamp, "2026-03-04T05:06:07+00:00");
-        assert_eq!(&*ds.records[0].provider, "codex");
+        assert_eq!(&*ds.records[0].provider, "claude");
 
         let (messages, stats) = stats_of(&conn, &[1]);
         assert_eq!(messages.len(), 1);
@@ -547,7 +496,7 @@ mod tests {
              CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER, session_id TEXT,
                                     message_count INTEGER);
              CREATE UNIQUE INDEX by_name ON sessions(project_id, session_id);
-             INSERT INTO projects VALUES (1, '/p', 'p', 'claude'), (2, '/p', 'p', 'codex');
+             INSERT INTO projects VALUES (1, '/p', 'p', 'claude'), (2, '/p', 'p', 'anthropic');
              INSERT INTO sessions VALUES (10, 1, 'zeta', 3), (11, 1, 'alpha', 3), (20, 2, 'c', 1);",
         )
         .unwrap();
@@ -723,7 +672,7 @@ mod tests {
                 .map(|(i, line)| (i as i64, 10, i as i64, Some(&*times[i]), line))
                 .collect::<Vec<_>>(),
         );
-        let engine = default_engine().unwrap();
+        let engine = PricingEngine::embedded();
         let (_, whole) = get_project_stats_with(&c, &[1], 0, &engine).unwrap();
         let light = project_stats(&c, &[1], 0, &engine).unwrap();
         for (section, value) in whole.as_object().unwrap() {

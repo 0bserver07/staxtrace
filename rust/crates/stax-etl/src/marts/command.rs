@@ -107,6 +107,11 @@ pub(super) fn replace_days(
 /// Both tables again for one project, whose messages changed under them.
 pub(crate) fn recount_project(conn: &Connection, project_id: i64) -> Result<()> {
     replace(conn, Rows::Project(project_id))?;
+    recount_days(conn, project_id)
+}
+
+/// `command_day_mart` again for one project.
+pub(super) fn recount_days(conn: &Connection, project_id: i64) -> Result<()> {
     if command_day_table_exists(conn)? {
         refresh_command_day_mart(conn, &[project_id])?;
     }

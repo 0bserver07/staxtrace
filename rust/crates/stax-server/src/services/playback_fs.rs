@@ -54,7 +54,7 @@ use stax_etl::stats::pydatetime::PyDateTime;
 use stax_etl::stats::pytext::{is_py_space, py_strip, py_truthy};
 
 use crate::services::playback::{
-    content_blocks, each_message, envelope, find_results, loads, parse_iso, resolve_session,
+    content_blocks, each_message, find_results, loads, parse_iso, resolve_session,
 };
 
 /// `_FS_TOOLS` — everything else (Bash, Glob, Grep, …) is read-only or off-FS.
@@ -543,9 +543,8 @@ fn read_ops(
         if !ts_le(row.timestamp.as_deref(), cutoff) {
             return ControlFlow::Continue(());
         }
-        let env = envelope(row.raw_json.as_deref());
         let ts = row.timestamp.take().unwrap_or_default();
-        for block in content_blocks(&env) {
+        for block in content_blocks(&row.line) {
             let Value::Object(map) = block else { continue };
             if map.get("type").and_then(Value::as_str) != Some("tool_use") {
                 continue;
@@ -1024,7 +1023,8 @@ mod tests {
     fn seeded() -> Connection {
         let conn = Connection::open_in_memory().expect("open");
         conn.execute_batch(
-            "CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER,
+            "CREATE TABLE projects (id INTEGER PRIMARY KEY, provider TEXT);
+             CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER,
                  session_id TEXT, last_ts TEXT);
              CREATE TABLE messages (id INTEGER PRIMARY KEY, session_fk INTEGER,
                  seq INTEGER, timestamp TEXT, role TEXT, raw_json TEXT);
@@ -1165,7 +1165,8 @@ mod tests {
     fn a_read_with_no_matching_result_warns_and_leaves_the_file_empty() {
         let conn = Connection::open_in_memory().expect("open");
         conn.execute_batch(
-            "CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER,
+            "CREATE TABLE projects (id INTEGER PRIMARY KEY, provider TEXT);
+             CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER,
                  session_id TEXT, last_ts TEXT);
              CREATE TABLE messages (id INTEGER PRIMARY KEY, session_fk INTEGER,
                  seq INTEGER, timestamp TEXT, role TEXT, raw_json TEXT);

@@ -778,12 +778,13 @@ fn refresh_search_index(conn: &Connection, path: Option<&std::path::Path>) {
 }
 
 /// What a store can need after an upgrade: messages an earlier build stored
-/// twice, summaries one counted twice, and events stored before the rate card
-/// knew their model. A store that needs none of it pays for one look, so once
-/// per start is enough.
+/// twice, summaries one counted twice, events priced from an earlier price table,
+/// and prompts one took for replies. A store that needs none of it pays for one
+/// look, so once per start is enough.
 fn put_right(
     conn: &Connection,
     ctx: &NormalizeContext,
+    now: &str,
     search_index: Option<&std::path::Path>,
     stop: &AtomicBool,
 ) {
@@ -798,13 +799,20 @@ fn put_right(
         Ok(false) => {}
         Err(err) => eprintln!("  summaries: could not recount: {err:#}"),
     }
-    match crate::reprice::reprice_unknown(conn, ctx, &keep_going) {
+    match crate::reprice::reprice(conn, ctx, &keep_going) {
         Ok(done) if done.events > 0 => eprintln!(
-            "  pricing: {} earlier events had no price, now +${:.2}",
-            done.events, done.added_usd
+            "  pricing: {} earlier events now cost what the price table says ({}${:.2})",
+            done.events,
+            if done.added_usd < 0.0 { '-' } else { '+' },
+            done.added_usd.abs()
         ),
         Ok(_) => {}
         Err(err) => eprintln!("  pricing: could not price earlier events: {err:#}"),
+    }
+    match crate::marts::dims::recount_if_read_differently(conn, now, &keep_going) {
+        Ok(true) => eprintln!("  summaries: every project's prompts and replies recounted"),
+        Ok(false) => {}
+        Err(err) => eprintln!("  summaries: could not recount prompts and replies: {err:#}"),
     }
 }
 
@@ -946,8 +954,9 @@ where
                     // "never crash the daemon": watching goes on without it.
                     Err(err) => eprintln!("  watcher: catch-up failed: {err}"),
                 }
-                refresh_search_index(&conn, config.search_index.as_deref());
-                put_right(&conn, &ctx, config.search_index.as_deref(), &stop_clone);
+                let search_index = config.search_index.as_deref();
+                refresh_search_index(&conn, search_index);
+                put_right(&conn, &ctx, &clock.iso_utc(), search_index, &stop_clone);
             }
             while !stop_clone.load(Ordering::SeqCst) {
                 match rx.recv_timeout(config.poll_interval) {

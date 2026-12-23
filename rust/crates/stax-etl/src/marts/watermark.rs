@@ -7,7 +7,7 @@
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 
-use super::{all, command, daily, max_event_id, model_day, provider_day, tool};
+use super::{all, command, daily, dims, max_event_id, model_day, provider_day, tool};
 use crate::marts::MartBuilder as _;
 
 /// `watermark.get_watermark` — the current `last_event_id`, `0` when unset.
@@ -69,6 +69,10 @@ pub fn refresh_all_marts(conn: &Connection, now: &str) -> Result<Vec<(String, i6
         let old = get_watermark(conn, name)?;
         let new = mart.refresh(conn, old)?;
         set_watermark(conn, name, new, now)?;
+        // From the start means every project, by today's reading.
+        if name == "project" && old == 0 {
+            dims::all_counted(conn, now)?;
+        }
         out.push((name.to_string(), (new - old).max(0)));
     }
     Ok(out)
@@ -120,9 +124,8 @@ pub fn recount_if_off(conn: &Connection) -> Result<bool> {
 /// DELETEs** — the marts are rebuilt from the `usage_events` already in the
 /// store rather than from a re-normalised event stream. That separation is what
 /// makes the gate a *mart* gate: `usage_events.cost_usd` is frozen at
-/// normalisation time (DIV-001), so leaving the events untouched holds the rate
-/// card fixed by construction and no price-book state — primed or unprimed
-/// (DIV-016) — can reach a mart column.
+/// normalisation time (DIV-001), so leaving the events untouched holds the prices
+/// fixed.
 ///
 /// The watermark is stamped afterwards with the value `refresh` returned, which
 /// is what `refresh_all_marts` would have persisted; `rebuild_from_scratch`

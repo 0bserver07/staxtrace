@@ -72,7 +72,7 @@ use rusqlite::Connection;
 use serde_json::{Map, Value};
 use stax_etl::pricing::PricingEngine;
 use stax_etl::stats::aggregator::{jf, ji, summarise_session_costs};
-use stax_etl::stats::classifier::RawEntry;
+use stax_etl::stats::dataset;
 use stax_etl::stats::enricher::{Builder, Detail};
 
 /// One row of `SELECT id, session_id, project_id FROM sessions …`.
@@ -230,7 +230,7 @@ pub fn session_costs_for_sessions(
 
     // NO `ORDER BY` — see the module docs. The statement is Python's, verbatim.
     let sql = format!(
-        "SELECT session_fk, raw_json, timestamp FROM messages \
+        "SELECT session_fk, raw_json, timestamp, id FROM messages \
          WHERE session_fk IN ({})",
         placeholders(fks.len())
     );
@@ -240,40 +240,16 @@ pub fn session_costs_for_sessions(
         let mut rows = stmt.query(rusqlite::params_from_iter(fks.iter()))?;
         while let Some(row) = rows.next()? {
             let session_fk: i64 = row.get(0)?;
-            let raw_json: Option<String> = row.get(1)?;
-            let timestamp: Option<String> = row.get(2)?;
-
-            // `sid = fk_to_sid.get(r["session_fk"], "")` — a `messages` row
-            // whose `session_fk` is not in the map takes the EMPTY session id
-            // rather than being dropped. Unreachable through this statement;
-            // ported anyway.
-            let sid = fk_to_sid.get(&session_fk).copied().unwrap_or("");
-            // DIV: `_json.loads` has no `try` on the Python side. See the module
-            // docs — skipping matches `routes/data.rs` and DIV-064.
-            let Some(mut payload) = raw_json
-                .as_deref()
-                .and_then(|text| serde_json::from_str::<Value>(text).ok())
-            else {
-                continue;
+            let stored = dataset::Row {
+                id: row.get(3)?,
+                session_id: fk_to_sid.get(&session_fk).copied().unwrap_or(""),
+                provider: fk_to_provider.get(&session_fk).copied(),
+                timestamp: row.get(2)?,
+                raw_json: row.get(1)?,
             };
-            // The authoritative clean timestamp lives in the column; `raw_json`
-            // may hold epoch-millis ints from non-Claude adapters.
-            // `if r["timestamp"]:` is a truthiness check, so an empty string
-            // leaves the payload alone.
-            if let Some(ts) = timestamp.filter(|ts| !ts.is_empty())
-                && let Some(obj) = payload.as_object_mut()
-            {
-                obj.insert("timestamp".to_owned(), Value::String(ts));
+            if let Some(entry) = stored.entry(conn)? {
+                builder.push(entry);
             }
-            builder.push(RawEntry {
-                payload,
-                session_id: sid.to_owned(),
-                provider: fk_to_provider
-                    .get(&session_fk)
-                    .copied()
-                    .unwrap_or("anthropic")
-                    .to_owned(),
-            });
         }
     }
 

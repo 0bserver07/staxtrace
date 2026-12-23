@@ -147,12 +147,7 @@ pub fn count(conn: &Connection, table: &str) -> i64 {
     .unwrap_or_else(|err| panic!("counting {table}: {err}"))
 }
 
-/// The unprimed pricing context — `etl backfill`'s state (DIV-016).
-///
-/// Delegates to `normalize::test_support::ctx` rather than locating
-/// `models.toml` again: DIV-035's lesson is that a second copy of a shared thing
-/// manufactures differences, and a second copy of the rate-card *path* would let
-/// the ingest tests price against a manifest the normalizer tests never see.
+/// The shipped price table, from the one place the normalizer tests take it.
 pub fn ctx() -> NormalizeContext {
     crate::normalize::test_support::ctx()
 }
