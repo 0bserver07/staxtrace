@@ -147,7 +147,8 @@ jobs:
             if ldd "$BIN/stax" 2>&1 | grep -q 'libc\.'; then echo "::error::not static"; exit 1; fi ;;
           esac
           ${RUN[@]+"${RUN[@]}"} "$BIN/stax" --version
-          ${RUN[@]+"${RUN[@]}"} "$BIN/stax-hooks" 2>&1 | grep -q usage
+          # Without a hook's name it prints its usage, and exits with 2.
+          { ${RUN[@]+"${RUN[@]}"} "$BIN/stax-hooks" 2>&1 || true; } | grep -q usage
           ${RUN[@]+"${RUN[@]}"} "$BIN/stax" start --headless --port 8099 > "$W/log" 2>&1 & PID=$!
           for _ in $(seq 1 30); do
             curl -fs -o "$W/page" http://127.0.0.1:8099/ && break; sleep 1
