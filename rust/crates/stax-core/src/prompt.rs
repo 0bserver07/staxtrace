@@ -42,11 +42,32 @@ fn is_marked(line: &Value) -> bool {
     is("isMeta") || is("isCompactSummary") || from.is_some_and(|from| from != "human")
 }
 
+/// `text` without what an agent put around the user's words. Droid adds notes: on
+/// the system before the first prompt, on a folder after one that names it. Grok
+/// puts each prompt between two tags.
+#[must_use]
+pub fn own_words(text: &str) -> &str {
+    const NOTE: (&str, &str) = ("<system-reminder>", "</system-reminder>");
+    let mut text = text.trim();
+    while let Some(end) = text.strip_prefix(NOTE.0).and_then(|note| note.find(NOTE.1)) {
+        text = text[NOTE.0.len() + end + NOTE.1.len()..].trim_start();
+    }
+    while let Some(start) = text
+        .strip_suffix(NOTE.1)
+        .and_then(|note| note.rfind(NOTE.0))
+    {
+        text = text[..start].trim_end();
+    }
+    text.strip_prefix("<user_query>")
+        .and_then(|text| text.strip_suffix("</user_query>"))
+        .map_or(text, str::trim)
+}
+
 /// A prompt the way the user saw it. The log has a slash command as tags, and a
 /// pasted text between two.
 #[must_use]
 pub fn as_typed(text: &str) -> Cow<'_, str> {
-    let text = text.trim();
+    let text = own_words(text);
     if !text.starts_with('<') {
         return Cow::Borrowed(text);
     }
@@ -110,6 +131,31 @@ mod tests {
     fn a_slash_command_is_a_prompt_if_the_model_answers_it() {
         assert!(is_typed(&json!({}), REVIEW));
         assert!(!is_typed(&json!({}), CLEAR));
+    }
+
+    #[test]
+    fn notes_of_the_agent_are_not_part_of_a_prompt() {
+        let note = "<system-reminder>\nToday is Monday\n</system-reminder>\n";
+        for (text, said) in [
+            (format!("{note}{note}fix it"), "fix it"),
+            (format!("fix it\n{note}{note}"), "fix it"),
+            (format!("{note}fix it\n\n{note}"), "fix it"),
+            ("<user_query>\nfix it\n</user_query>".to_owned(), "fix it"),
+            (format!("{note}<user_query>fix it</user_query>"), "fix it"),
+        ] {
+            assert!(is_typed(&json!({}), &text), "{text}");
+            assert_eq!(as_typed(&text), said, "{text}");
+        }
+        for text in [
+            format!("{note}{note}"),
+            format!("{note}<task-notification>done</task-notification>"),
+            "<system-reminder>cut off".to_owned(),
+        ] {
+            assert!(!is_typed(&json!({}), &text), "{text}");
+        }
+        // In the middle it is what the user wrote about.
+        let about = "why does <system-reminder>x</system-reminder> show up?";
+        assert_eq!(own_words(about), about);
     }
 
     #[test]

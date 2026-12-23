@@ -56,13 +56,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # `latest`, as GitHub retires the numbered ones: waiting for macos-13
+          # hung the v1.0.0 run for 24 h, and macos-14 went next. `publish` needs
+          # every leg, so one that never starts blocks the release.
           - target: aarch64-apple-darwin
-            os: macos-14
-          # Cross-built on Apple silicon: the macos-13 (Intel) runner is
-          # retired, and waiting for it hung the v1.0.0 run for 24 h. `publish`
-          # needs every leg, so a leg that never starts would block the release.
+            os: macos-latest
+          # Cross-built on Apple silicon.
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-latest
           # Static, so they run on any Linux. The v1.0.0 archives were linked
           # against the runner's glibc (2.39) and failed on Debian 12 and on
           # Ubuntu 23.10 and older.
@@ -146,13 +147,27 @@ jobs:
             if ldd "$BIN/stax" 2>&1 | grep -q 'libc\.'; then echo "::error::not static"; exit 1; fi ;;
           esac
           ${RUN[@]+"${RUN[@]}"} "$BIN/stax" --version
-          ${RUN[@]+"${RUN[@]}"} "$BIN/stax-hooks" 2>&1 | grep -q usage
+          # Without a hook's name it prints its usage, and exits with 2.
+          { ${RUN[@]+"${RUN[@]}"} "$BIN/stax-hooks" 2>&1 || true; } | grep -q usage
           ${RUN[@]+"${RUN[@]}"} "$BIN/stax" start --headless --port 8099 > "$W/log" 2>&1 & PID=$!
           for _ in $(seq 1 30); do
             curl -fs -o "$W/page" http://127.0.0.1:8099/ && break; sleep 1
           done
           grep -qi '<title' "$W/page" || { cat "$W/log"; exit 1; }
           curl -fs http://127.0.0.1:8099/api/projects > /dev/null
+          kill "$PID"; wait "$PID" || true
+
+          # Open to the network, it answers only those who have its token.
+          STAX_ALLOWED_HOSTS=localhost ${RUN[@]+"${RUN[@]}"} \
+            "$BIN/stax" start --headless --host 0.0.0.0 --port 8098 > "$W/log" 2>&1 & PID=$!
+          CODE=000
+          for _ in $(seq 1 30); do
+            CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8098/api/projects || true)"
+            [ "$CODE" = 000 ] || break; sleep 1
+          done
+          [ "$CODE" = 401 ] || { echo "::error::answered $CODE without the token"; cat "$W/log"; exit 1; }
+          curl -fs -H "Authorization: Bearer $(cat "$HOME/.staxtrace/access-token")" \
+            http://127.0.0.1:8098/api/projects > /dev/null
           kill "$PID"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -250,6 +265,11 @@ jobs:
             version "${TAG#v}"
             license "MIT"
 
+            livecheck do
+              url :homepage
+              strategy :github_latest
+            end
+
             on_macos do
               on_arm do
           $(block aarch64-apple-darwin)
@@ -266,11 +286,6 @@ jobs:
               on_intel do
           $(block x86_64-unknown-linux-musl)
               end
-            end
-
-            livecheck do
-              url :homepage
-              strategy :github_latest
             end
 
             def install
@@ -299,4 +314,6 @@ jobs:
           cd tap
           git config user.name staxtrace-release
           git config user.email release@users.noreply.github.com
-          git commit -qam "staxtrace ${TAG#v}" && git push -q || echo "formula already current"
+          if git diff --quiet; then echo "formula already current"; exit 0; fi
+          git commit -qam "staxtrace ${TAG#v}"
+          git push -q
