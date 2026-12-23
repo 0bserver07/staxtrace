@@ -20,6 +20,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::Args;
 use rusqlite::Connection;
+use stax_core::queries::paths;
 use stax_etl::ingest::lock::{self, Doing, LockHandle};
 use stax_etl::ingest::{SystemClock, watcher};
 use stax_etl::normalize::NormalizeContext;
@@ -201,7 +202,12 @@ pub fn emit_report(report: &Report, format: &str) -> Output {
     if format == "json" {
         return Output::ok(format!("{}\n", render::render_json(&report.to_value())));
     }
-    Output::ok(render::render_text(report, console_width()))
+    let home = paths::home_dir();
+    Output::ok(render::render_text(
+        report,
+        console_width(),
+        home.as_deref(),
+    ))
 }
 
 /// `Console.width` — `$COLUMNS`, else 80.
@@ -232,12 +238,29 @@ pub fn build(
 ) -> Result<Report> {
     let conn = open_store()?;
     guard_refresh(&conn, ingest)?;
-    // `list(include) or None` — an EMPTY tuple becomes `None`, which is not the
-    // same as an empty list: `build_report` treats `[]` as "keep nothing" and
-    // `None` as "keep everything". Python's truthiness is the filter here.
-    let include = (!include.is_empty()).then_some(include);
-    let exclude = (!exclude.is_empty()).then_some(exclude);
-    build_report_for(&conn, scope, provider, include, exclude).context("build_report")
+    let (include, exclude) = (called(include), called(exclude));
+    build_report_for(
+        &conn,
+        scope,
+        provider,
+        include.as_deref(),
+        exclude.as_deref(),
+    )
+    .context("build_report")
+}
+
+/// The projects given with `--project`, by every name they may have
+/// ([`paths::names_of`]). None given is no filter.
+#[must_use]
+pub fn called(projects: &[String]) -> Option<Vec<String>> {
+    let home = paths::home_dir();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    (!projects.is_empty()).then(|| {
+        projects
+            .iter()
+            .flat_map(|name| paths::names_of(name, home.as_deref(), &cwd))
+            .collect()
+    })
 }
 
 /// `_open_store()` — `db.connect(deps.store_path)` + `schema.apply(conn)`.

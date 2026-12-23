@@ -30,7 +30,7 @@ use stax_reports::render::{self, py_thousands};
 use stax_reports::scope::Instant;
 
 use crate::click::Output;
-use crate::reports::{IngestFlags, guard_refresh, open_store};
+use crate::reports::{IngestFlags, called, guard_refresh, open_store};
 
 /// The `Console(width=160)` literal in `_render_compare_table`.
 const COMPARE_CONSOLE_WIDTH: usize = 160;
@@ -69,13 +69,12 @@ pub fn run_compare(args: &CompareArgs) -> Result<Output> {
     let conn = open_store()?;
     guard_refresh(&conn, &args.ingest)?;
 
-    // No `--project` is no filter.
-    let project_filter = (!args.project.is_empty()).then_some(args.project.as_slice());
+    let project_filter = called(&args.project);
 
     let payload = build_compare_payload(
         &conn,
         &args.period,
-        project_filter,
+        project_filter.as_deref(),
         args.provider.as_deref(),
         Instant::now_utc(),
         now_unix_seconds,

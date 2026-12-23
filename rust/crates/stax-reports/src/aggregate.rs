@@ -23,6 +23,7 @@ use rusqlite::Connection;
 use serde_json::{Map, Value};
 
 use crate::scope::Scope;
+use crate::worktrees::is_worktree_slug;
 
 /// One row of `by_project`. Key order is the dict-literal order.
 #[derive(Debug, Clone, PartialEq)]
@@ -169,15 +170,27 @@ pub fn build_report_for(
 
     let per_slug = per_slug(conn, provider, since, until)?;
 
-    // `{k: v for k, v in per_slug.items() if k in include}` — a comprehension,
-    // so the surviving entries keep the map's order, not the filter list's.
-    let mut rows = per_slug.order;
-    if let Some(include) = include {
-        rows.retain(|(slug, _)| include.iter().any(|wanted| wanted == slug));
+    // What was done in a worktree belongs to its project, unless somebody asks
+    // for the worktree itself.
+    let on = |names: Option<&[String]>, slug: &str| {
+        names.is_some_and(|names| names.iter().any(|name| name == slug))
+    };
+    let mut merged = PerSlug::default();
+    for (slug, data) in per_slug.order {
+        let project = is_worktree_slug(&slug).unwrap_or(&slug);
+        if include.is_some() && !on(include, &slug) && !on(include, project)
+            || on(exclude, &slug)
+            || on(exclude, project)
+        {
+            continue;
+        }
+        let name = if on(include, &slug) { &slug } else { project };
+        let entry = merged.entry(name);
+        entry.cost += data.cost;
+        entry.messages += data.messages;
+        entry.sessions += data.sessions;
     }
-    if let Some(exclude) = exclude {
-        rows.retain(|(slug, _)| !exclude.iter().any(|skipped| skipped == slug));
-    }
+    let rows = merged.order;
 
     let mut per_project: Vec<ProjectRow> = Vec::with_capacity(rows.len());
     // `total_cost = 0.0` — a FLOAT seed, so an empty report still renders
@@ -416,6 +429,50 @@ mod tests {
         assert_eq!(
             stax_memory::pyjson::dumps_http(&report.to_value()),
             r#"{"scope_label":"plan-period","total_cost":0.0,"total_messages":0,"total_sessions":0,"by_project":[]}"#
+        );
+    }
+
+    #[test]
+    fn work_in_a_worktree_counts_for_its_project() {
+        let conn = fixture();
+        conn.execute_batch(
+            "INSERT INTO projects (id, slug) VALUES
+                 (3, '-c-shop'), (4, '-c-shop--worktrees-a'), (5, '-c-shop--claude-worktrees-b');
+             INSERT INTO usage_events (project_id, session_id, ts, cost_usd) VALUES
+                 (1, 'a', '2026-07-01T00:00:00', 2.0),
+                 (3, 'b', '2026-07-01T00:00:00', 1.0),
+                 (4, 'c', '2026-07-01T00:00:00', 4.0),
+                 (5, 'd', '2026-07-01T00:00:00', 8.0);",
+        )
+        .expect("rows");
+        let listed = |include: &[&str], exclude: &[&str]| -> Vec<(String, f64, i64)> {
+            let owned = |names: &[&str]| {
+                names
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect::<Vec<_>>()
+            };
+            let (include, exclude) = (owned(include), owned(exclude));
+            let include = (!include.is_empty()).then_some(include.as_slice());
+            build_report(&conn, &all_time(), include, Some(&exclude))
+                .expect("report")
+                .by_project
+                .into_iter()
+                .map(|row| (row.name, row.cost, row.sessions))
+                .collect()
+        };
+        let shop = |cost, sessions| ("-c-shop".to_owned(), cost, sessions);
+        let alpha = || ("alpha".to_owned(), 2.0, 1);
+        assert_eq!(listed(&[], &[]), [shop(13.0, 3), alpha()]);
+        assert_eq!(listed(&["-c-shop"], &[]), [shop(13.0, 3)]);
+        assert_eq!(listed(&[], &["-c-shop"]), [alpha()]);
+        assert_eq!(
+            listed(&[], &["-c-shop--worktrees-a"]),
+            [shop(9.0, 2), alpha()]
+        );
+        assert_eq!(
+            listed(&["-c-shop--worktrees-a"], &[]),
+            [("-c-shop--worktrees-a".to_owned(), 4.0, 1)]
         );
     }
 

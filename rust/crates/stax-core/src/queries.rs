@@ -1324,6 +1324,39 @@ pub mod paths {
             .collect()
     }
 
+    /// The name of a project for people: a folder in `home` without the part
+    /// that every one of them has.
+    #[must_use]
+    pub fn short_name<'a>(slug: &'a str, home: Option<&Path>) -> &'a str {
+        match below(slug, home) {
+            Some("") => "~",
+            Some(rest) => rest.strip_prefix('-').unwrap_or(slug),
+            None => slug,
+        }
+    }
+
+    /// The names a project may have that somebody calls `name`: its own, its
+    /// [`short_name`], or the path of its folder.
+    #[must_use]
+    pub fn names_of(name: &str, home: Option<&Path>, cwd: &Path) -> Vec<String> {
+        let mut names = vec![name.to_owned()];
+        if name.starts_with(['/', '~', '.']) {
+            names.push(flatten(&resolve_input_path_with(name, home, cwd)));
+        } else if let Some(home) = home {
+            names.push(flatten(&path_to_string(&home.join(name))));
+        }
+        names
+    }
+
+    /// What follows the name of `home` in `slug`.
+    fn below<'a>(slug: &'a str, home: Option<&Path>) -> Option<&'a str> {
+        let home = flatten(&path_to_string(home?));
+        if home.trim_matches('-').is_empty() {
+            return None;
+        }
+        slug.strip_prefix(home.as_str())
+    }
+
     /// `path` and the folders it is in, by [`flatten`]ed name. Not the root.
     #[must_use]
     pub fn folders_down_to(path: &str) -> HashMap<String, String> {
@@ -4684,6 +4717,42 @@ mod tests {
     }
 
     // ── pyjson ───────────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_project_has_a_short_name_and_is_found_by_it() {
+        let home = Some(std::path::Path::new("/Users/anna"));
+        for (slug, short) in [
+            ("-Users-anna-code-shop", "code-shop"),
+            ("-Users-anna", "~"),
+            ("-Users-annabel-shop", "-Users-annabel-shop"),
+            ("-srv-www", "-srv-www"),
+            ("cursor", "cursor"),
+        ] {
+            assert_eq!(paths::short_name(slug, home), short);
+            assert_eq!(paths::short_name(slug, None), slug);
+        }
+        assert_eq!(
+            paths::short_name("-srv", Some(std::path::Path::new("/"))),
+            "-srv"
+        );
+
+        let cwd = std::path::Path::new("/Users/anna/code");
+        for name in [
+            "code-shop",
+            "code/shop",
+            "~/code/shop",
+            "/Users/anna/code/shop/",
+            "./shop",
+            "-Users-anna-code-shop",
+        ] {
+            let names = paths::names_of(name, home, cwd);
+            assert!(
+                names.iter().any(|name| name == "-Users-anna-code-shop"),
+                "{name}: {names:?}"
+            );
+        }
+        assert!(paths::names_of("cursor", home, cwd).contains(&"cursor".to_owned()));
+    }
 
     #[test]
     fn float_repr_matches_cpython() {

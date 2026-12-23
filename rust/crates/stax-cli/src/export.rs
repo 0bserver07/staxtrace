@@ -39,7 +39,7 @@ use stax_reports::export::{ExportError, WriteError, run_export, safe_write_text}
 use stax_reports::scope::Instant;
 
 use crate::click::Output;
-use crate::reports::{IngestFlags, click_exception, guard_refresh, open_store};
+use crate::reports::{IngestFlags, called, click_exception, guard_refresh, open_store};
 
 /// `stax export`.
 #[derive(Debug, Args)]
@@ -88,17 +88,15 @@ pub fn run_export_cmd(args: &ExportArgs) -> Result<Output> {
     let conn = open_store()?;
     guard_refresh(&conn, &args.ingest)?;
 
-    // `list(include) or None` / `list(exclude) or None`.
-    let include = (!args.include.is_empty()).then_some(args.include.as_slice());
-    let exclude = (!args.exclude.is_empty()).then_some(args.exclude.as_slice());
+    let (include, exclude) = (called(&args.include), called(&args.exclude));
 
     let export = match run_export(
         &conn,
         &args.format,
         args.period.as_deref(),
         args.provider.as_deref(),
-        include,
-        exclude,
+        include.as_deref(),
+        exclude.as_deref(),
         &Instant::now_utc,
     ) {
         Ok(export) => export,
