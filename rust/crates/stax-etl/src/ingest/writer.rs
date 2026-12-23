@@ -49,6 +49,7 @@ use stax_adapters::base::{Record, SessionRef, SourceAdapter, SourceKind};
 
 use super::pyraw;
 use super::{Clock, guard};
+use crate::normalize::pass::MESSAGE_COLUMNS;
 use crate::normalize::{self, MsgRow, NormalizeContext};
 
 /// Columns every partition table exposes — kept in sync with the migration's
@@ -863,7 +864,11 @@ fn normalize_new_messages(
         let rows: Vec<MsgRow> = stmt
             .query_map(params_from_iter(chunk.iter().copied()), |row| {
                 let mut out = MsgRow::new();
-                for (index, name) in crate::normalize::pass::SELECTED_COLUMNS.iter().enumerate() {
+                let columns =
+                    MESSAGE_COLUMNS
+                        .iter()
+                        .chain(&["session_id", "project_id", "provider"]);
+                for (index, name) in columns.enumerate() {
                     out.insert(
                         *name,
                         crate::normalize::pass::sqlite_to_py(row.get_ref(index)?),

@@ -50,9 +50,7 @@ pub mod qwen;
 pub mod row;
 pub mod text;
 
-pub use base::{
-    CostArgs, CostSource, EventSpec, NormalizeContext, Normalizer, UsageEvent, day_from_ts,
-};
+pub use base::{CostSource, EventSpec, NormalizeContext, Normalizer, UsageEvent, day_from_ts};
 pub use row::{MsgRow, PyRaise};
 
 use claude::ClaudeNormalizer;
@@ -138,17 +136,6 @@ pub fn get(provider: &str) -> Option<&'static dyn Normalizer> {
         .map(|(_, normalizer)| *normalizer)
 }
 
-/// `normalize.registered_providers()` — the keys, sorted.
-///
-/// `backfill._run_normalizers` builds its `WHERE p.provider IN (…)` list from
-/// exactly this, so the order is part of the SQL the two implementations issue.
-#[must_use]
-pub fn registered_providers() -> Vec<&'static str> {
-    let mut keys: Vec<&'static str> = REGISTRY.iter().map(|(key, _)| *key).collect();
-    keys.sort_unstable();
-    keys
-}
-
 #[cfg(test)]
 pub(crate) mod test_support {
     //! Fixtures shared by the per-provider unit tests.
@@ -158,11 +145,9 @@ pub(crate) mod test_support {
     use super::base::NormalizeContext;
     use super::row::MsgRow;
 
-    /// The context `stax etl backfill` runs in — real
-    /// `data/models.toml`, no price book (DIV-016).
+    /// The context `stax etl backfill` runs in without aliases.
     pub fn ctx() -> NormalizeContext {
-        NormalizeContext::unprimed(&crate::pricing::test_support::manifest_path())
-            .expect("the checked-in models.toml parses")
+        NormalizeContext::new(crate::pricing::PricingEngine::embedded())
     }
 
     /// A joined row with the columns `_run_normalizers` selects, tokens zeroed.
@@ -197,8 +182,8 @@ mod tests {
     #[test]
     fn twenty_keys_over_seventeen_transforms() {
         assert_eq!(REGISTRY.len(), 20);
-        assert_eq!(registered_providers().len(), 20);
-        let mut keys = registered_providers();
+        let mut keys: Vec<&str> = all().into_iter().map(|(key, _)| key).collect();
+        keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), 20, "no key may be registered twice");
     }
@@ -209,7 +194,7 @@ mod tests {
             assert_eq!(get(key).expect("registered").provider_name(), key);
         }
         // The Pi alias is the exception: `omp` resolves to a normalizer whose
-        // `provider_name` — and therefore whose pricer key — is `pi`.
+        // `provider_name` is `pi`.
         assert_eq!(get("omp").expect("registered").provider_name(), "pi");
         assert_eq!(get("pi").expect("registered").provider_name(), "pi");
     }
@@ -220,11 +205,7 @@ mod tests {
             if key == "omp" {
                 continue;
             }
-            assert_eq!(
-                normalizer.provider_name(),
-                key,
-                "{key} must route through its own pricer"
-            );
+            assert_eq!(normalizer.provider_name(), key);
         }
     }
 

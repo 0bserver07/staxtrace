@@ -1,31 +1,16 @@
 //! The normalize pass — `messages → usage_events` over a whole store.
 //!
-//! This is the **events half** of `etl/backfill.py`: the streaming join, the
-//! per-chunk transaction, the `INSERT OR IGNORE` idempotence, the WAL
-//! checkpoint, and the poison-row `except`. It is deliberately not the whole
-//! orchestrator — `refresh_all_marts`, `rebuild_from_scratch`, the watermarks
-//! and the progress plumbing belong to RS-3-001 and to the mart items, and
-//! stubbing them here would put two owners on one file.
-//!
-//! Everything the events half does is load-bearing for parity:
-//!
-//! * **The SQL shape.** `messages` is a UNION-ALL view over sixteen monthly
-//!   partitions and SQLite does not push join predicates into the arms (§6b).
-//!   The `m.id > ? … ORDER BY m.id LIMIT ?` keyset walk is what makes the scan
-//!   linear; a `LIMIT/OFFSET` rewrite would re-detonate the July hangs.
-//! * **The provider filter.** `tuple(sorted(normalizers))` — twenty keys — so a
-//!   provider with no normalizer (antigravity) is filtered in SQL, not skipped
-//!   in Python. 412 antigravity rows on the maintainer's store never reach a
-//!   normalizer on either side.
-//! * **`uniq_events_msg`.** The UNIQUE index on `source_message_fk` is the
-//!   idempotence contract: `INSERT OR IGNORE` turns an already-converted
-//!   message into a counted *skip*, which is what makes a re-run a no-op and an
-//!   interrupted run resumable. [`tests::a_second_pass_inserts_nothing_and_
-//!   counts_every_row_as_a_skip`] pins it.
-//! * **The poison-row swallow.** A normalizer that raises costs the row, not
-//!   the run.
+//! * **A message is converted once.** `INSERT OR IGNORE` against the unique
+//!   index on `source_message_fk` turns an already-converted message into a
+//!   counted skip, which makes a second run a no-op and an interrupted run
+//!   resumable.
+//! * **A line that cannot be read costs that line, not the run.** It is counted
+//!   in [`PassReport::rows_raised`].
+//! * **Messages of an agent without a normalizer are passed over.**
 
-use rusqlite::{Connection, Result as SqlResult, params_from_iter};
+use std::collections::HashMap;
+
+use rusqlite::{Connection, Result as SqlResult};
 use stax_core::queries::pyjson::Value as PyValue;
 
 use super::base::UsageEvent;
@@ -40,8 +25,9 @@ pub const CHUNK_SIZE: i64 = 5_000;
 /// interrupted `--force`, which then degraded every reader).
 pub const CHECKPOINT_EVERY_CHUNKS: u64 = 5;
 
-/// The columns `_run_normalizers` selects, in its order.
-pub(crate) const SELECTED_COLUMNS: [&str; 20] = [
+/// The message's own columns a normalizer is given. Its session's id, its
+/// project and its provider come after them.
+pub(crate) const MESSAGE_COLUMNS: [&str; 17] = [
     "id",
     "session_fk",
     "seq",
@@ -59,9 +45,6 @@ pub(crate) const SELECTED_COLUMNS: [&str; 20] = [
     "uuid",
     "parent_uuid",
     "speed",
-    "session_id",
-    "project_id",
-    "provider",
 ];
 
 /// What one pass did — the events half of `BackfillReport`.
@@ -79,88 +62,37 @@ pub struct PassReport {
     pub rows_raised: u64,
 }
 
-/// Run the normalize pass over `conn`. Port of `backfill._run_normalizers`.
+/// Read every message once and store the usage it reports.
 ///
 /// # Errors
 /// Any SQLite error. A chunk that fails is rolled back; earlier chunks stay
-/// committed and the next pass resumes through `uniq_events_msg`, exactly as
-/// Python's `except: ROLLBACK; raise` leaves things.
+/// committed and the next pass resumes through `uniq_events_msg`.
 pub fn run(conn: &Connection, ctx: &NormalizeContext) -> SqlResult<PassReport> {
-    let registry = super::all();
-    let providers = super::registered_providers();
+    let sessions = sessions(conn)?;
     let mut report = PassReport::default();
-    if providers.is_empty() {
-        return Ok(report);
-    }
-
-    let placeholders = vec!["?"; providers.len()].join(",");
-    let select_sql = format!(
-        "SELECT m.id            AS id,
-                m.session_fk    AS session_fk,
-                m.seq           AS seq,
-                m.timestamp     AS timestamp,
-                m.role          AS role,
-                m.model         AS model,
-                m.input_tokens  AS input_tokens,
-                m.output_tokens AS output_tokens,
-                m.cache_read_tokens AS cache_read_tokens,
-                m.cache_create_tokens AS cache_create_tokens,
-                m.content_text  AS content_text,
-                m.tools_json    AS tools_json,
-                m.raw_json      AS raw_json,
-                m.is_sidechain  AS is_sidechain,
-                m.uuid          AS uuid,
-                m.parent_uuid   AS parent_uuid,
-                m.speed         AS speed,
-                s.session_id    AS session_id,
-                s.project_id    AS project_id,
-                p.provider      AS provider
-           FROM messages m
-           JOIN sessions s ON s.id = m.session_fk
-           JOIN projects p ON p.id = s.project_id
-          WHERE p.provider IN ({placeholders})
-            AND m.id > ?
-          ORDER BY m.id
-          LIMIT ?"
-    );
-
     let mut last_id: i64 = 0;
     let mut chunks_done: u64 = 0;
 
     loop {
-        let chunk = fetch_chunk(conn, &select_sql, &providers, last_id)?;
-        if chunk.is_empty() {
+        let chunk = fetch_chunk(conn, last_id)?;
+        let Some((id, ..)) = chunk.last() else {
             break;
-        }
-        let chunk_len = chunk.len() as i64;
+        };
+        last_id = *id;
 
         conn.execute_batch("BEGIN")?;
         let outcome = (|| -> SqlResult<()> {
-            for row in &chunk {
-                last_id = match row.get("id") {
-                    Some(PyValue::Int(id)) => *id,
-                    // `int(msg_row["id"])` — the column is INTEGER PRIMARY KEY,
-                    // so anything else is impossible; a stall is worse than a
-                    // loud stop, so this is a hard error rather than a skip.
-                    other => {
-                        return Err(rusqlite::Error::InvalidParameterName(format!(
-                            "messages.id is not an integer: {other:?}"
-                        )));
-                    }
-                };
-                report.messages_seen += 1;
-
-                let provider = super::row::str_or_empty(row, "provider");
-                let Some(normalizer) = registry
-                    .iter()
-                    .find(|(key, _)| *key == provider)
-                    .map(|(_, n)| *n)
-                else {
-                    // Filtered out at the SQL level above, but defensive.
+            for (_, session_fk, mut row) in chunk {
+                let Some(session) = sessions.get(&session_fk) else {
                     continue;
                 };
+                report.messages_seen += 1;
+                row.insert("session_id", PyValue::Str(session.session_id.clone()));
+                row.insert("project_id", PyValue::Int(session.project_id));
+                row.insert("provider", PyValue::Str(session.provider.clone()));
 
-                let (inserted, skipped, raised) = normalize_and_insert(conn, ctx, normalizer, row)?;
+                let (inserted, skipped, raised) =
+                    normalize_and_insert(conn, ctx, session.normalizer, &row)?;
                 report.events_inserted += inserted;
                 report.events_skipped_duplicate += skipped;
                 report.rows_raised += raised;
@@ -178,41 +110,66 @@ pub fn run(conn: &Connection, ctx: &NormalizeContext) -> SqlResult<PassReport> {
         chunks_done += 1;
         if chunks_done.is_multiple_of(CHECKPOINT_EVERY_CHUNKS) {
             // PASSIVE never blocks; a busy reader defers it to the next pass.
-            // Best-effort on the Python side too, so a hiccup is not fatal.
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
-        }
-
-        if chunk_len < CHUNK_SIZE {
-            break;
         }
     }
 
     Ok(report)
 }
 
-/// One chunk of joined rows past `last_id`.
-fn fetch_chunk(
-    conn: &Connection,
-    select_sql: &str,
-    providers: &[&str],
-    last_id: i64,
-) -> SqlResult<Vec<MsgRow>> {
-    let mut stmt = conn.prepare_cached(select_sql)?;
-    let mut binds: Vec<rusqlite::types::Value> = providers
-        .iter()
-        .map(|p| rusqlite::types::Value::Text((*p).to_string()))
-        .collect();
-    binds.push(rusqlite::types::Value::Integer(last_id));
-    binds.push(rusqlite::types::Value::Integer(CHUNK_SIZE));
+/// What a normalizer needs to know beside the message itself.
+struct Session {
+    session_id: String,
+    project_id: i64,
+    provider: String,
+    normalizer: &'static dyn Normalizer,
+}
 
-    let rows = stmt.query_map(params_from_iter(binds), |row| {
+/// Every session whose agent has a normalizer.
+fn sessions(conn: &Connection) -> SqlResult<HashMap<i64, Session>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.id, s.session_id, s.project_id, p.provider \
+         FROM sessions s JOIN projects p ON p.id = s.project_id",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut out = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let provider: String = row.get(3)?;
+        if let Some(normalizer) = super::get(&provider) {
+            let session = Session {
+                session_id: row.get(1)?,
+                project_id: row.get(2)?,
+                provider,
+                normalizer,
+            };
+            out.insert(row.get(0)?, session);
+        }
+    }
+    Ok(out)
+}
+
+/// The next messages after `last_id`: id, session, and the row.
+///
+/// They are read alone, in the order of their ids. Joined to their sessions,
+/// SQLite would start from the agents and sort the whole store again for every
+/// chunk: on a store of 13 GB that never came to an end, and filled the disk.
+fn fetch_chunk(conn: &Connection, last_id: i64) -> SqlResult<Vec<(i64, i64, MsgRow)>> {
+    let mut stmt = conn.prepare_cached(&chunk_sql())?;
+    let rows = stmt.query_map([last_id, CHUNK_SIZE], |row| {
         let mut out = MsgRow::new();
-        for (index, name) in SELECTED_COLUMNS.iter().enumerate() {
+        for (index, name) in MESSAGE_COLUMNS.iter().enumerate() {
             out.insert(*name, sqlite_to_py(row.get_ref(index)?));
         }
-        Ok(out)
+        Ok((row.get(0)?, row.get(1)?, out))
     })?;
     rows.collect()
+}
+
+fn chunk_sql() -> String {
+    format!(
+        "SELECT {} FROM messages WHERE id > ? ORDER BY id LIMIT ?",
+        MESSAGE_COLUMNS.join(", ")
+    )
 }
 
 /// The `sqlite3` type mapping Python's driver applies: INTEGER → `int`, REAL →
@@ -505,6 +462,36 @@ mod tests {
         let report = run(&conn, &ctx()).expect("pass survives");
         assert_eq!(report.rows_raised, 1);
         assert_eq!(report.events_inserted, 1, "the healthy row still lands");
+    }
+
+    #[test]
+    fn messages_are_read_in_the_order_of_their_ids_without_sorting() {
+        let conn = Connection::open_in_memory().expect("open");
+        stax_core::schema::apply(&conn).expect("schema");
+        for month in ["messages_202604", "messages_202605"] {
+            crate::ingest::writer::ensure_partition(&conn, month).expect("partition");
+        }
+        let mut plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", chunk_sql()))
+            .expect("prepare");
+        let steps: Vec<String> = plan
+            .query_map([0, CHUNK_SIZE], |row| row.get(3))
+            .expect("plan")
+            .collect::<SqlResult<_>>()
+            .expect("steps");
+        let reads: Vec<&String> = steps
+            .iter()
+            .filter(|step| step.contains("messages_"))
+            .collect();
+        assert!(reads.len() >= 3, "{steps:?}");
+        assert!(
+            reads.iter().all(|step| step.ends_with("(rowid>?)")),
+            "{steps:?}"
+        );
+        assert!(
+            !steps.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{steps:?}"
+        );
     }
 
     #[test]
