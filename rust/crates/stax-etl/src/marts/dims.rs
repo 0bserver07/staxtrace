@@ -330,8 +330,9 @@ pub fn refresh_message_dims(conn: &Connection, project_ids: &[i64]) -> Result<()
 /// that changes, and every project is counted again, once.
 const READING: i64 = 3;
 
-/// The row of `mart_watermark` with the [`READING`] of a store.
-const COUNTED_BY: &str = "message_counts";
+/// The row of `mart_watermark` with the [`READING`] of a store. The number in it
+/// is not that of an event.
+pub const COUNTED_BY: &str = "message_counts";
 
 /// Take note that every project was counted by this [`READING`].
 pub(super) fn all_counted(conn: &Connection, now: &str) -> Result<()> {
