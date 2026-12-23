@@ -459,10 +459,9 @@ pub fn exposed_bind_refusal(host: &str) -> String {
 #[must_use]
 pub fn exposure_warning(host: &str) -> String {
     format!(
-        "  ⚠  Binding to {host} exposes the dashboard to anyone who can reach \
-that interface. The API has no authentication — session data, tokens, and cost \
-info are served unauthenticated. Use 127.0.0.1 unless you know what you're \
-doing.\n"
+        "  ⚠  Binding to {host} lets every machine that can reach it ask for the \
+dashboard. Anyone with the access token can read all your sessions, and the \
+connection is not encrypted. Use 127.0.0.1 unless you need this.\n"
     )
 }
 
@@ -501,8 +500,8 @@ fn bind_addr(host: &str, port: i64) -> Result<SocketAddr> {
 ///   then claims the dashboard is live whether or not the bind worked (DIV-306);
 ///   this waits for the child's own `listening on …` line, so the message is
 ///   true when it prints and a failed bind is reported instead of celebrated.
-/// * Ctrl-C reaches the child through the terminal's process group, exactly as
-///   it reaches uvicorn's thread, so `\nStopped.` still prints on the way out.
+/// * Ctrl-C reaches the child through the terminal's process group. Any other
+///   end of this process reaches it as the end of its standard input.
 fn boot(
     args: &StartArgs,
     host: &str,
@@ -539,6 +538,8 @@ fn boot(
         .arg(addr.port().to_string())
         .arg("--data-dir")
         .arg(&home)
+        .arg("--stop-with-stdin")
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped());
     // Only name a package dir the resolver actually found — with none, the
     // server's own default applies, which since the wave-10 packaging pass
@@ -554,18 +555,21 @@ fn boot(
         command.arg("--resident");
     }
     let mut child = command.spawn()?;
+    // Held until this function returns, and closed by the system if this
+    // process ends first; either way the server stops with it. Taken out
+    // because `wait` closes the one inside `child` before it waits.
+    let _leash = child.stdin.take();
 
-    // Readiness: the child prints one line on stdout when it is bound.
-    let ready = {
+    // Readiness: the child says so on stdout once it is bound. On a network
+    // bind another line comes first, so read up to the one that counts.
+    let ready = child.stdout.take().is_some_and(|stdout| {
         use std::io::BufRead as _;
-        let stdout = child.stdout.take();
-        let mut line = String::new();
-        if let Some(stdout) = stdout {
-            let _ = std::io::BufReader::new(stdout).read_line(&mut line);
-        }
-        line
-    };
-    if ready.is_empty() {
+        std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(std::io::Result::ok)
+            .any(|line| line.contains(" listening on "))
+    });
+    if !ready {
         let status = child.wait()?;
         anyhow::bail!(
             "the dashboard server exited before it bound {addr} ({status}). \
@@ -829,8 +833,8 @@ mod tests {
     fn the_exposure_warning_is_one_line_and_names_the_host() {
         let warning = exposure_warning("0.0.0.0");
         assert_eq!(warning.matches('\n').count(), 1);
-        assert!(warning.starts_with("  ⚠  Binding to 0.0.0.0 exposes"));
-        assert!(warning.ends_with("unless you know what you're doing.\n"));
+        assert!(warning.starts_with("  ⚠  Binding to 0.0.0.0 lets every machine"));
+        assert!(warning.contains("access token"));
     }
 
     #[test]

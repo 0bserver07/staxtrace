@@ -198,13 +198,18 @@ fn run_webhook_serve(args: &ServeArgs) -> Result<Output> {
         let _ = stdout.write_all(banner.as_bytes());
         let _ = stdout.flush();
     }
-    let status = std::process::Command::new(server_binary())
+    let mut child = std::process::Command::new(server_binary())
         .arg("--webhooks-only")
+        .arg("--stop-with-stdin")
         .arg("--host")
         .arg(&args.host)
         .arg("--port")
         .arg(args.port.to_string())
-        .status()?;
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    // As in `start`: the receiver stops when this process does.
+    let _leash = child.stdin.take();
+    let status = child.wait()?;
     Ok(Output {
         stdout: String::new(),
         stderr: String::new(),
