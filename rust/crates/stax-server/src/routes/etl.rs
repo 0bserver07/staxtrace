@@ -320,6 +320,21 @@ mod tests {
             .expect("request")
     }
 
+    /// Wait for the run that a `202` with this body started. It writes to the
+    /// test's folder, so the folder has to stay until then: SQLite's shared
+    /// memory is a mapped file, and removing that kills the whole process.
+    async fn finished(body: &str) {
+        let started: Value = serde_json::from_str(body).expect("json");
+        for _ in 0..2_000 {
+            let last = get_last_job(pytime::now_micros());
+            if last.is_some_and(|job| started["job_id"] == job.job_id.as_str()) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("the backfill never finished");
+    }
+
     // The job slot is a process global; `test_lock` serialises the tests that
     // touch it. The guard is a `std::sync::MutexGuard` held across `.await`,
     // which `#[tokio::test]` drives on a single-threaded runtime — nothing can
@@ -382,6 +397,7 @@ mod tests {
             first.as_object().expect("obj").keys().collect::<Vec<_>>(),
             vec!["job_id", "started_at"]
         );
+        finished(&body).await;
 
         // Claim the slot by hand so the conflict cannot race the background
         // task's completion — this is the state the 409 leg needs and the state
@@ -399,8 +415,9 @@ mod tests {
         );
 
         reset_for_tests();
-        let (status, _) = send(&router, post("{}")).await;
+        let (status, body) = send(&router, post("{}")).await;
         assert_eq!(status, StatusCode::ACCEPTED, "the slot is free again");
+        finished(&body).await;
         reset_for_tests();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -419,8 +436,9 @@ mod tests {
 
         for accepted in ["", "null", "{}", r#"{"other": 1}"#] {
             reset_for_tests();
-            let (status, _) = send(&router, post(accepted)).await;
+            let (status, body) = send(&router, post(accepted)).await;
             assert_eq!(status, StatusCode::ACCEPTED, "body {accepted:?}");
+            finished(&body).await;
         }
 
         reset_for_tests();
