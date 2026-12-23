@@ -133,7 +133,7 @@ fn py_clamp_unit(value: f64) -> f64 {
 /// `find-sessions-in-path PATH`.
 #[derive(Debug, Clone, Args)]
 pub struct InPathArgs {
-    /// Directory or file whose project ancestry to search.
+    /// The folder of a project, or a folder or file in one.
     #[arg(allow_hyphen_values = true)]
     pub path: String,
     /// Only sessions whose last activity is newer than this.

@@ -1370,6 +1370,15 @@ pub mod paths {
             .collect()
     }
 
+    /// The folder the worktree at `path` was made in, if it is one of an agent.
+    #[must_use]
+    pub fn worktree_of(path: &str) -> Option<&str> {
+        ["/.claude/worktrees/", "/.worktrees/"]
+            .iter()
+            .find_map(|marker| path.find(marker))
+            .map(|at| &path[..at])
+    }
+
     /// `discovery.decode_slug_to_path` — the lossy slug → path reconstruction.
     #[must_use]
     pub fn decode_slug_to_path(slug: &str) -> String {
@@ -2969,8 +2978,11 @@ pub(crate) fn placeholders(count: usize) -> String {
 
 // ── queries ──────────────────────────────────────────────────────────────────
 
-/// `discovery.find_sessions_in_path` — sessions whose project is `path` or an
-/// ancestor of it.
+/// `discovery.find_sessions_in_path` — the sessions of the project `path` is in.
+///
+/// That is the innermost recorded folder, and for a worktree the one it was made
+/// in as well. The reference took every folder above `path`, so the sessions of
+/// the home folder came with those of each project in it, or instead of them.
 ///
 /// `context_budget` is always applied (the CLI always passes one); the plain
 /// `list[SessionMatch]` overload of the Python function has no wave-1 caller.
@@ -3002,21 +3014,27 @@ pub fn find_sessions_in_path(
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let folders = paths::folders_down_to(&resolved);
-    let mut matched_ids: Vec<i64> = Vec::new();
-    for (id, row_provider, slug, stored_path) in &project_rows {
-        if let Some(wanted) = provider
-            && row_provider != wanted
-        {
-            continue;
-        }
-        let above = match stored_path.as_deref().filter(|path| !path.is_empty()) {
-            Some(path) => paths::is_ancestor(path, &resolved),
-            None => folders.contains_key(&paths::flatten(slug)),
-        };
-        if above {
-            matched_ids.push(*id);
-        }
-    }
+    let above: Vec<(&str, &str, i64)> = project_rows
+        .iter()
+        .filter_map(|(id, row_provider, slug, stored_path)| {
+            let folder = match stored_path.as_deref().filter(|path| !path.is_empty()) {
+                Some(path) => paths::is_ancestor(path, &resolved).then_some(path)?,
+                None => folders.get(&paths::flatten(slug))?.as_str(),
+            };
+            Some((folder.trim_end_matches('/'), row_provider.as_str(), *id))
+        })
+        .collect();
+    let innermost = above.iter().map(|(folder, ..)| *folder);
+    let innermost = innermost
+        .max_by_key(|folder| folder.len())
+        .unwrap_or_default();
+    let made_in = paths::worktree_of(innermost);
+    let matched_ids: Vec<i64> = above
+        .iter()
+        .filter(|(folder, ..)| *folder == innermost || Some(*folder) == made_in)
+        .filter(|(_, row_provider, _)| provider.is_none_or(|wanted| *row_provider == wanted))
+        .map(|(_, _, id)| *id)
+        .collect();
 
     if matched_ids.is_empty() {
         return Ok(rank::budgeted(Vec::new(), budget, &relevance));
@@ -5909,6 +5927,46 @@ mod tests {
         );
         assert_eq!(result.sessions[0].project_path, "/home/dev/alpha");
         assert!(!result.truncated);
+    }
+
+    /// What is recorded for the home folder is not of each project in it.
+    #[test]
+    fn sessions_in_path_are_those_of_the_innermost_project() {
+        let (_scratch, conn) = seeded();
+        let named = |id: i64, slug: &str| {
+            conn.execute(
+                "UPDATE projects SET path = NULL, slug = ?2 WHERE id = ?1",
+                rusqlite::params![id, slug],
+            )
+            .expect("rename");
+        };
+        let found = |path: &str, provider: Option<&str>| {
+            let mut found: Vec<String> =
+                find_sessions_in_path(&conn, path, None, 20, provider, &budget(9000))
+                    .expect("query runs")
+                    .sessions
+                    .into_iter()
+                    .map(|session| session.project_slug)
+                    .collect();
+            found.sort_unstable();
+            found.dedup();
+            found
+        };
+        named(1, "-code-app");
+        named(2, "-code");
+        assert_eq!(found("/code/app/src", None), ["-code-app"]);
+        assert_eq!(found("/code/app/src", Some("codex")), [""; 0]);
+        assert_eq!(found("/code/other", None), ["-code"]);
+        assert_eq!(found("/code", None), ["-code"]);
+
+        // A worktree's sessions and those of the project it was made in.
+        named(2, "-code-app--claude-worktrees-fix");
+        let worktree = "/code/app/.claude/worktrees/fix";
+        assert_eq!(
+            found(worktree, None),
+            ["-code-app", "-code-app--claude-worktrees-fix"]
+        );
+        assert_eq!(found("/code/app", None), ["-code-app"]);
     }
 
     #[test]

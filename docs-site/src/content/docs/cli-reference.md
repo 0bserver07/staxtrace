@@ -820,7 +820,7 @@ stax find-sessions-in-path [OPTIONS] <PATH>
 
 | Option | What it does |
 | --- | --- |
-| `PATH` | Directory or file whose project ancestry to search |
+| `PATH` | The folder of a project, or a folder or file in one |
 | `--since SINCE` | Only sessions whose last activity is newer than this |
 | `--limit LIMIT` | Max sessions to return (hard cap). Default: `20` |
 | `--context-budget TOKENS` | How many tokens the results may take, by estimate; 0 for no limit |
