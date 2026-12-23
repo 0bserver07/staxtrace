@@ -20,6 +20,11 @@ ALTER TABLE usage_events ADD COLUMN agent TEXT;
 -- count than all the other summaries together.
 DROP TABLE IF EXISTS command_mart;
 
+-- A read that found no message left the resume offset at the end of the file, and
+-- the next read left out the line that starts there. Every log is read once more
+-- from its start; a line the store has is not stored again.
+UPDATE ingest_log SET mtime = 0, processed_offset = 0 WHERE storage_kind = 'file';
+
 CREATE INDEX IF NOT EXISTS idx_events_reply
     ON usage_events(reply_id) WHERE reply_id IS NOT NULL;
 

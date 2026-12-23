@@ -141,7 +141,7 @@ pub struct FileReport {
 /// Ingest all new records from `session` in a single transaction.
 ///
 /// For `SourceKind::File` the `ingest_log` row stores `processed_offset =
-/// max(seq)` (the byte position of the last yielded line), or `file_size` when
+/// max(seq)` (the byte position of the last yielded line), and what it was when
 /// the file yielded nothing. For `SourceKind::Database` the row stores
 /// `last_rowid = max(record.seq)`, and the next pass resumes from that rowid
 /// keyed on `(file_path, session_id)`.
@@ -310,7 +310,7 @@ fn ingest_body(
         )?;
     }
 
-    write_ingest_log(conn, session, max_seq, count_added, clock)?;
+    write_ingest_log(conn, session, max_seq, clock)?;
 
     // The per-file normalize + insert hook. Converts the messages we just
     // inserted into `usage_events` rows in the same transaction. Idempotent via
@@ -361,6 +361,9 @@ fn handle_record(
         *session_fk = Some(upsert_session(conn, project_id, session, record)?);
     }
     let fk = session_fk.expect("set immediately above");
+    // Also of a record the store already has, or a file read again from its
+    // start would be read from there every time it grows.
+    *max_seq = record.seq.max(*max_seq);
     let (changes, msg_id) = insert_message(conn, fk, record)?;
     if changes {
         *count_added += 1;
@@ -385,9 +388,6 @@ fn handle_record(
         {
             *min_ts = Some(record.timestamp.clone());
         }
-        if record.seq > *max_seq {
-            *max_seq = record.seq;
-        }
     }
     Ok(())
 }
@@ -397,7 +397,6 @@ fn write_ingest_log(
     conn: &Connection,
     session: &SessionRef,
     max_seq: i64,
-    count_added: u64,
     clock: &dyn Clock,
 ) -> Result<()> {
     let path = stax_core::queries::paths::path_to_string(&session.file_path);
@@ -430,18 +429,12 @@ fn write_ingest_log(
             )?;
         }
         SourceKind::File => {
-            // File-backed sources resume from the highest seq observed (= the
-            // byte offset of the last yielded line). `session_id` is NULL so a
-            // single .jsonl is one ingest_log row regardless of how many
-            // sessions live inside it.
-            //
-            // First-time ingest with no records: store `file_size` so we don't
-            // re-scan empty / non-conversational files on every pass.
-            let stored_offset = if count_added > 0 {
-                max_seq
-            } else {
-                session.file_size as i64
-            };
+            // File-backed sources resume behind the highest seq observed (= the
+            // byte offset of the last yielded line), never from the end of the
+            // file: what follows a resume offset is read, what starts at it is
+            // not, so the first line written after a pass that found nothing
+            // would be lost. `session_id` is NULL so a single .jsonl is one
+            // ingest_log row regardless of how many sessions live inside it.
             conn.execute(
                 "INSERT INTO ingest_log \
                  (file_path, provider, session_id, storage_kind, \
@@ -459,7 +452,7 @@ fn write_ingest_log(
                     session.provider,
                     session.file_mtime,
                     session.file_size as i64,
-                    stored_offset,
+                    max_seq,
                     clock.unix_seconds(),
                 ],
             )?;
@@ -1005,12 +998,13 @@ mod tests {
         assert_eq!(report.messages_added, 0);
         assert_eq!(testdb::count(&conn, "projects"), 0, "no ghost project");
         assert_eq!(testdb::count(&conn, "sessions"), 0, "no ghost session");
-        // …but the file IS marked processed, so the enumerate pass skips it.
-        assert_eq!(testdb::count(&conn, "ingest_log"), 1);
-        let offset: i64 = conn
-            .query_row("SELECT processed_offset FROM ingest_log", [], |r| r.get(0))
+        // …but the file IS logged, so it is left alone until it changes.
+        let (size, offset): (i64, i64) = conn
+            .query_row("SELECT size, processed_offset FROM ingest_log", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .unwrap();
-        assert_eq!(offset, 4096, "an empty read stores file_size, not 0");
+        assert_eq!((size, offset), (4096, 0));
         assert!(
             !report.marts_refreshed,
             "count_added == 0 gates the refresh"
