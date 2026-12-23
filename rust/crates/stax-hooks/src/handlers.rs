@@ -30,7 +30,7 @@ use rusqlite::Connection;
 use stax_core::queries::pyjson::Value;
 use stax_core::queries::{pyjson, pytime};
 
-use crate::env::{HookEnv, abspath};
+use crate::env::HookEnv;
 use crate::inject;
 use crate::pystr;
 use crate::templates;
@@ -672,11 +672,7 @@ fn resolve_project_id(
     prefer_provider: &str,
     env: &HookEnv,
 ) -> Option<i64> {
-    let cwd = cwd?.as_str()?;
-    if cwd.is_empty() {
-        return None;
-    }
-    let slug = inject::slugify(&abspath(cwd, &env.cwd));
+    let slug = inject::slug_from_cwd(cwd, env)?;
     conn.query_row(
         "SELECT id FROM projects WHERE slug = ? ORDER BY (provider = ?) DESC, id LIMIT 1",
         rusqlite::params![slug, prefer_provider],

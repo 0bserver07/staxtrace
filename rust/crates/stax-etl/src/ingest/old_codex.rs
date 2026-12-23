@@ -183,11 +183,8 @@ mod tests {
             .unwrap();
         let ctx = NormalizeContext::new(PricingEngine::embedded());
         crate::backfill::backfill(&conn, &ctx, false, NOW).unwrap();
-        search_index::refresh(&conn, &index).unwrap();
+        search_index::refresh(&conn, &index, false).unwrap();
         let indexed = Connection::open(&index).unwrap();
-        // An earlier build doesn't write this.
-        let note = "DELETE FROM index_metadata WHERE project = '.codex-sessions'";
-        assert_eq!(indexed.execute(note, []).unwrap(), 1);
         assert_eq!(texts(&conn, "SELECT session_id FROM session_mart").len(), 3);
 
         let adapters: Vec<Box<dyn SourceAdapter>> =
@@ -217,7 +214,7 @@ mod tests {
             ["one", "one"]
         );
 
-        search_index::refresh(&conn, &index).unwrap();
+        search_index::refresh(&conn, &index, true).unwrap();
         let found = "SELECT session_id || ': ' || content FROM messages ORDER BY 1";
         assert_eq!(
             texts(&indexed, found),

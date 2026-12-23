@@ -39,11 +39,13 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use rusqlite::Connection;
 use serde_json::{Map, Value};
+use stax_core::queries::paths;
 use stax_core::subagent::LISTED;
 // Python's `round(x, n)` — correct decimal rounding, ties to even, via CPython's
 // `_Py_dg_dtoa`. One home, in the crate that owns the CPython numerics; this
 // file used to carry a private copy.
 use stax_etl::stats::aggregator::round_py as round_half_even;
+use stax_reports::worktrees::is_worktree_slug;
 
 use crate::currency::active_currency_payload;
 use crate::json::{HandlerResult, HttpError, JsonBody, join_failure, validation_detail};
@@ -57,9 +59,6 @@ const PROJECTS_DEFAULT_LIMIT: i64 = 500;
 const PROJECTS_MAX_LIMIT: i64 = 1000;
 /// `RECENT_PROJECTS_LIMIT` — fixed, not a query param.
 const RECENT_PROJECTS_LIMIT: i64 = 20;
-
-/// `_WORKTREE_SLUG_MARKERS` from `services/worktrees.py`.
-const WORKTREE_SLUG_MARKERS: [&str; 2] = ["--claude-worktrees-", "--worktrees-"];
 
 /// Mount this module's endpoints onto `router`.
 pub fn register(router: Router<AppState>) -> Router<AppState> {
@@ -167,16 +166,10 @@ fn locate_logs(project_dir: &str) -> Option<String> {
     None
 }
 
-/// `_project_path_to_slug` — `abspath`, strip trailing separators, `/`→`-`, `_`→`-`.
-///
-/// Both replacements, in that order: a project called `my_app` lands in
-/// `-Users-me-code-my-app`, so a port that only translated the separator would
-/// miss every underscore-bearing project.
+/// The name of Claude Code's folder for the sessions in `project_dir`.
 fn project_path_to_slug(project_dir: &str) -> String {
-    let sep = std::path::MAIN_SEPARATOR;
-    abspath(project_dir)
-        .trim_end_matches(sep)
-        .replace([sep, '_'], "-")
+    let folder = abspath(project_dir);
+    paths::flatten(folder.trim_end_matches(std::path::MAIN_SEPARATOR))
 }
 
 /// `os.path.abspath` — `normpath(join(cwd, path))`, purely lexical.
@@ -1275,24 +1268,6 @@ fn project_to_json(project: &AssembledProject) -> Value {
 
 // ── worktrees (campaign #8) ──────────────────────────────────────────────────
 
-/// `services/worktrees.py::is_worktree_slug` — PURE, leftmost marker wins.
-fn is_worktree_slug(slug: &str) -> Option<&str> {
-    if slug.is_empty() {
-        return None;
-    }
-    let mut best: Option<usize> = None;
-    for marker in WORKTREE_SLUG_MARKERS {
-        if let Some(idx) = slug.find(marker)
-            // `idx > 0` (a leading marker is not a parent) and a non-empty tail.
-            && idx > 0
-            && !slug[idx + marker.len()..].is_empty()
-        {
-            best = Some(best.map_or(idx, |b| b.min(idx)));
-        }
-    }
-    best.map(|idx| &slug[..idx])
-}
-
 /// `_worktree_parents_from_store` — v027 `projects.worktree_of`, feature-detected.
 fn worktree_parents_from_store(conn: &Connection) -> rusqlite::Result<HashMap<String, String>> {
     let mut has_column = false;
@@ -1924,25 +1899,6 @@ mod tests {
     }
 
     #[test]
-    fn worktree_slugs_take_the_leftmost_marker() {
-        assert_eq!(
-            is_worktree_slug("-home-u-repo--worktrees-feature"),
-            Some("-home-u-repo")
-        );
-        assert_eq!(
-            is_worktree_slug("-home-u-repo--claude-worktrees-x--worktrees-y"),
-            Some("-home-u-repo")
-        );
-        // A single dash before `worktrees` is a genuine directory name.
-        assert_eq!(is_worktree_slug("-Users-x-worktrees-app"), None);
-        // A marker with an empty tail does not match.
-        assert_eq!(is_worktree_slug("-repo--worktrees-"), None);
-        // A leading marker has no parent.
-        assert_eq!(is_worktree_slug("--worktrees-x"), None);
-        assert_eq!(is_worktree_slug(""), None);
-    }
-
-    #[test]
     fn provider_filters_lowercase_and_drop_empties() {
         let filter = normalise_provider_filter(Some(&[
             "Cursor".to_owned(),
@@ -1959,14 +1915,14 @@ mod tests {
     // ── POST /api/project (RS-5-095) ─────────────────────────────────────────
 
     #[test]
-    fn the_slug_replaces_underscores_as_well_as_separators() {
-        // `_project_path_to_slug` does BOTH replacements, and the underscore one
-        // is the easy half to miss: `/Users/me/code/my_app` lives in
-        // `-Users-me-code-my-app`, so a port that only translated `/` would
-        // fail to find every underscore-bearing project on the machine.
+    fn a_project_is_found_whatever_its_folder_is_called() {
         assert_eq!(
             project_path_to_slug("/Users/me/code/my_app"),
             "-Users-me-code-my-app"
+        );
+        assert_eq!(
+            project_path_to_slug("/srv/shop.example"),
+            "-srv-shop-example"
         );
         // `abspath` normalises before the replacement, so `..` never reaches
         // the slug — a `..` in a slug would match no directory at all.

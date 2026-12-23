@@ -1737,6 +1737,7 @@ fn run_refresh(state: &AppState, per_project: bool) -> Result<Value, HttpError> 
     stax_etl::ingest::search_index::refresh(
         &conn,
         &state.store_path().with_file_name("search_index.db"),
+        true,
     )
     .map_err(|err| any_500(&err))?;
     drop(conn);

@@ -74,7 +74,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
-use stax_adapters::pyval;
+use stax_adapters::pyval::{self, slug_for_path};
 use stax_core::queries::{pyjson, pytime};
 use stax_core::subagent::LISTED;
 
@@ -236,17 +236,6 @@ fn epoch_ms_to_iso(value: Option<&Value>) -> String {
     )]
     let seconds = ms as f64 / 1000.0;
     pyval::epoch_seconds_to_iso(seconds).unwrap_or_default()
-}
-
-/// Claude Code's project-directory slug for an absolute *path*.
-///
-/// `re.sub(r"[^A-Za-z0-9]", "-", path or "")` — per *code point*, so a non-ASCII
-/// character is one dash and not one dash per UTF-8 byte.
-#[must_use]
-pub fn slug_for_path(path: &str) -> String {
-    path.chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
-        .collect()
 }
 
 /// `"worker-1@my-team"` → `"worker-1"`; a non-suffixed id passes through.
@@ -1575,17 +1564,6 @@ mod tests {
     }
 
     // ── slugs, suffixes, epochs ──────────────────────────────────────────────
-
-    #[test]
-    fn slug_for_path_replaces_every_non_alphanumeric_code_point() {
-        assert_eq!(
-            slug_for_path("/Users/me/dev_dev/x/.worktrees/y"),
-            "-Users-me-dev-dev-x--worktrees-y"
-        );
-        assert_eq!(slug_for_path(""), "");
-        // One dash per CODE POINT, not per UTF-8 byte.
-        assert_eq!(slug_for_path("a—b"), "a-b");
-    }
 
     #[test]
     fn strip_team_suffix_splits_once_and_passes_the_rest_through() {

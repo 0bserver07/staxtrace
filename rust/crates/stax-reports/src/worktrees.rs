@@ -69,6 +69,7 @@ use std::time::Duration;
 use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value};
+use stax_core::queries::paths;
 use stax_core::subagent::LISTED;
 use stax_etl::stats::aggregator::{jf, round_py};
 
@@ -409,10 +410,7 @@ pub fn is_worktree_slug(slug: &str) -> Option<&str> {
 /// per UTF-8 byte).
 #[must_use]
 pub fn path_to_slug(path: &str) -> String {
-    path.trim_end_matches(['/', '\\'])
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
-        .collect()
+    paths::flatten(path.trim_end_matches(['/', '\\']))
 }
 
 // ── store attribution (the one writer) ───────────────────────────────────────

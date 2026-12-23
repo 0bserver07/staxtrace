@@ -18,12 +18,13 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use rusqlite::{Connection, OptionalExtension as _, params};
+use stax_adapters::pyval::slug_for_path;
 use stax_core::subagent::{AGENT, WORK_OF};
 
 /// The `index_metadata` row holding the last store message id indexed.
 const WATERMARK: &str = ".store-watermark";
-/// The row that says that no text of a Codex session is from an earlier reading.
-const CODEX: &str = ".codex-sessions";
+/// The row that says that [`put_right`] has nothing left to do.
+const RIGHT: &str = ".put-right";
 /// Store ids read per transaction: bounded memory, and progress that survives
 /// an interrupted first pass.
 const WINDOW: i64 = 20_000;
@@ -104,12 +105,12 @@ fn open(index_path: &Path) -> Result<Connection> {
 }
 
 /// Index every user and assistant message `store` gained since the last call;
-/// the number added.
+/// the number added. `all_read` when the store has every log there is.
 ///
 /// # Errors
 /// The index cannot be opened or written, or the store cannot be read. What
 /// earlier windows added stays: the next call continues from there.
-pub fn refresh(store: &Connection, index_path: &Path) -> Result<u64> {
+pub fn refresh(store: &Connection, index_path: &Path, all_read: bool) -> Result<u64> {
     let mut index = open(index_path)?;
 
     let last: i64 = store
@@ -123,7 +124,7 @@ pub fn refresh(store: &Connection, index_path: &Path) -> Result<u64> {
             |row| row.get(0),
         )
         .optional()?;
-    forget_old_codex(store, &mut index, watermark.unwrap_or(0))?;
+    put_right(store, &mut index, watermark.unwrap_or(0), all_read)?;
     if watermark.is_some_and(|mark| mark >= last) {
         return Ok(0);
     }
@@ -196,14 +197,36 @@ pub fn refresh(store: &Connection, index_path: &Path) -> Result<u64> {
     Ok(added)
 }
 
-/// Drop what the index has of the Codex sessions that were read anew: all they say
-/// is in messages after the `watermark` ([`super::old_codex`]). Once per index.
-fn forget_old_codex(store: &Connection, index: &mut Connection, watermark: i64) -> Result<()> {
+/// Follow what reading changes in a store of an earlier build: projects get
+/// other names ([`super::project_names`]), and Codex sessions are read anew
+/// ([`super::old_codex`]). Of those the index drops what it has, because all they
+/// say is in messages after the `watermark`.
+///
+/// Nothing is left to do once every log was read.
+fn put_right(
+    store: &Connection,
+    index: &mut Connection,
+    watermark: i64,
+    all_read: bool,
+) -> Result<()> {
     let is_done = index
         .prepare("SELECT 1 FROM index_metadata WHERE project = ?")?
-        .exists([CODEX])?;
+        .exists([RIGHT])?;
     if is_done {
         return Ok(());
+    }
+    let mut is_project = store.prepare("SELECT 1 FROM projects WHERE slug = ?")?;
+    let mut renamed: Vec<(String, String)> = Vec::new();
+    {
+        let mut indexed = index.prepare("SELECT DISTINCT project FROM messages")?;
+        let mut rows = indexed.query([])?;
+        while let Some(row) = rows.next()? {
+            let old: String = row.get(0)?;
+            let new = slug_for_path(&old);
+            if new != old && !is_project.exists([&old])? && is_project.exists([&new])? {
+                renamed.push((new, old));
+            }
+        }
     }
     let mut sessions = store.prepare(
         "SELECT s.id, s.session_id FROM projects p JOIN sessions s ON s.project_id = p.id \
@@ -223,11 +246,19 @@ fn forget_old_codex(store: &Connection, index: &mut Connection, watermark: i64) 
         "DELETE FROM messages WHERE session_id IN (SELECT value FROM json_each(?))",
         [serde_json::to_string(&old)?],
     )?;
-    change.execute(
-        "INSERT INTO index_metadata (project, indexed_at) \
-         VALUES (?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
-        [CODEX],
-    )?;
+    for (new, old) in renamed {
+        change.execute(
+            "UPDATE messages SET project = ? WHERE project = ?",
+            [new, old],
+        )?;
+    }
+    if all_read {
+        change.execute(
+            "INSERT INTO index_metadata (project, indexed_at) \
+             VALUES (?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+            [RIGHT],
+        )?;
+    }
     Ok(change.commit()?)
 }
 
@@ -317,7 +348,7 @@ mod tests {
             copies(&plan("SELECT MAX(id) FROM messages")),
             "the shape this replaced is still the slow one"
         );
-        assert_eq!(refresh(&store, &scratch("partitioned")).unwrap(), 4);
+        assert_eq!(refresh(&store, &scratch("partitioned"), true).unwrap(), 4);
     }
 
     /// The case on every machine that came from Python: an index that stops in
@@ -338,7 +369,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert_eq!(refresh(&store, &path).unwrap(), 2);
+        assert_eq!(refresh(&store, &path, true).unwrap(), 2);
         assert_eq!(
             matches(&path, "watermark"),
             [(7, "old".to_owned()), (8, "old".to_owned())]
@@ -349,7 +380,27 @@ mod tests {
             2,
             "user and assistant text, not tool output"
         );
-        assert_eq!(refresh(&store, &path).unwrap(), 0, "nothing new");
+        assert_eq!(refresh(&store, &path, true).unwrap(), 0, "nothing new");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn texts_follow_a_project_to_its_new_name() {
+        let store = store();
+        let path = scratch("renamed");
+        refresh(&store, &path, false).unwrap();
+        let index = Connection::open(&path).unwrap();
+        index
+            .execute_batch("UPDATE messages SET project = '-x.app' WHERE id < 3")
+            .unwrap();
+        let names = || -> String {
+            let sql = "SELECT MIN(project) || ' ' || MAX(project) FROM messages";
+            index.query_row(sql, [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(names(), "-x-app -x.app");
+        refresh(&store, &path, true).unwrap();
+        assert_eq!(names(), "-x-app -x-app");
+        assert_eq!(matches(&path, "watermark").len(), 2);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -365,7 +416,7 @@ mod tests {
             )
             .unwrap();
         let path = scratch("sub-agent");
-        assert_eq!(refresh(&store, &path).unwrap(), 6);
+        assert_eq!(refresh(&store, &path, true).unwrap(), 6);
         let index = Connection::open(&path).unwrap();
         let found: i64 = index
             .query_row(
@@ -384,7 +435,7 @@ mod tests {
         let store = store();
         let path = scratch("fresh");
         assert_eq!(
-            refresh(&store, &path).unwrap(),
+            refresh(&store, &path, true).unwrap(),
             4,
             "a missing index is created"
         );
@@ -395,7 +446,7 @@ mod tests {
             .unwrap();
         // Once there is a watermark, only the id decides: a late-arriving old
         // session is new to the index whatever its timestamp says.
-        assert_eq!(refresh(&store, &path).unwrap(), 1);
+        assert_eq!(refresh(&store, &path, true).unwrap(), 1);
         assert_eq!(matches(&path, "rebinding").len(), 3);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

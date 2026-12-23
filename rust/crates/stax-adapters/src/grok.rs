@@ -33,7 +33,7 @@ use crate::base::{
     Record, SessionRef, SourceAdapter, Speed, child_dirs, file_name, home_dir, stat_ref_fields,
 };
 use crate::jsonl::{JsonlLines, parse_json, py_bytes_strip};
-use crate::pyval;
+use crate::pyval::{self, slug_for_path};
 
 /// The provider key.
 pub const NAME: &str = "grok";
@@ -246,20 +246,6 @@ fn record_from_obj(obj: &Value, session: &SessionRef, seq: i64, timestamp: &str)
 #[must_use]
 pub fn project_slug(encoded_dir_name: &str) -> String {
     slug_for_path(&unquote(encoded_dir_name))
-}
-
-/// Claude Code's project-directory slug (`claude_teams.slug_for_path`).
-///
-/// Every non-alphanumeric character becomes `-`, one dash per *character*: the
-/// catch-all transform, not the separators-only one that
-/// [`crate::pyval::slug_for`] applies. Verified against the real
-/// `~/.claude/projects/-Users-developer--claude`, where the leading `.` of
-/// `.claude` is itself a dash.
-#[must_use]
-pub fn slug_for_path(path: &str) -> String {
-    path.chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
-        .collect()
 }
 
 /// `urllib.parse.unquote` with UTF-8 and `errors="replace"`.

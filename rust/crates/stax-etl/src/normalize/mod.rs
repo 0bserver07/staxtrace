@@ -97,7 +97,7 @@ static ROOCODE: ClineNormalizer = ClineNormalizer::roocode();
 /// by name, and a class's aliases immediately after the class.
 ///
 /// `pi` is followed by `omp` for that reason — not alphabetically.
-const REGISTRY: [(&str, &dyn Normalizer); 20] = [
+const REGISTRY: &[(&str, &dyn Normalizer)] = &[
     ("claude", &CLAUDE),
     ("cline", &CLINE),
     ("codeium", &CODEIUM),
@@ -180,12 +180,11 @@ mod tests {
     use test_support::{assistant_row, ctx};
 
     #[test]
-    fn twenty_keys_over_seventeen_transforms() {
-        assert_eq!(REGISTRY.len(), 20);
+    fn no_key_is_registered_twice() {
         let mut keys: Vec<&str> = all().into_iter().map(|(key, _)| key).collect();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!(keys.len(), 20, "no key may be registered twice");
+        assert_eq!(keys.len(), REGISTRY.len());
     }
 
     #[test]

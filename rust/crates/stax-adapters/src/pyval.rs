@@ -410,17 +410,20 @@ pub fn abspath(path: &str, cwd: &str) -> String {
     }
 }
 
-/// The project slug: absolute path, trailing separators stripped, `/` and `_`
-/// both rewritten to `-`.
-///
-/// `claude.py:_slug_for` and `codex.py:_slug_for` are the same three lines; the
-/// codex one carries a comment saying so ("Keeps a single project under both
-/// adapters aligned"), which is why one function serves both here.
+/// The name Claude Code files a folder's sessions under: its path with `-` for
+/// everything but ASCII letters and digits. Whatever agent ran in a folder, its
+/// sessions belong to one project, so all of them are named by this.
+#[must_use]
+pub fn slug_for_path(path: &str) -> String {
+    path.chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect()
+}
+
+/// [`slug_for_path`] of a folder as a log names it.
 #[must_use]
 pub fn slug_for(project_path: &str, cwd: &str) -> String {
-    abspath(project_path, cwd)
-        .trim_end_matches('/')
-        .replace(['/', '_'], "-")
+    slug_for_path(abspath(project_path, cwd).trim_end_matches('/'))
 }
 
 #[cfg(test)]
@@ -545,13 +548,19 @@ mod tests {
     }
 
     #[test]
-    fn slug_for_matches_both_adapters() {
+    fn a_folder_is_named_as_claude_code_names_it() {
         assert_eq!(slug_for("/Users/me/legacy", "/cwd"), "-Users-me-legacy");
+        assert_eq!(
+            slug_for("/srv/shop.example/.worktrees/new cart", "/cwd"),
+            "-srv-shop-example--worktrees-new-cart"
+        );
+        // One dash for a character, however many bytes it has.
+        assert_eq!(slug_for("/srv/café", "/cwd"), "-srv-caf-");
         assert_eq!(
             slug_for("/Users/test/dev/sample-project", "/cwd"),
             "-Users-test-dev-sample-project"
         );
-        // `_` is rewritten to `-` too, and a trailing slash is stripped.
+        // A trailing slash is stripped.
         assert_eq!(slug_for("/a/my_project/", "/cwd"), "-a-my-project");
         // Relative paths resolve against the injected cwd.
         assert_eq!(slug_for("rel", "/cwd"), "-cwd-rel");

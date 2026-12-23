@@ -52,6 +52,7 @@ pub mod lock;
 mod old_codex;
 pub mod outcomes;
 pub mod pr_ci;
+mod project_names;
 pub mod pyraw;
 pub mod reindex;
 pub mod request_copies;
@@ -165,10 +166,7 @@ pub struct IngestReport {
 /// gained messages.
 ///
 /// # Errors
-/// A ref whose provider is not in `adapters` (Python raises `KeyError` and does
-/// not catch it), or any SQLite error from the skip-unchanged probe. Errors from
-/// [`ingest_file`] propagate too — Python does not fence that call here; the
-/// *watcher* fences it, which is a different call site and is ported as such.
+/// As [`ingest_changed`].
 pub fn run_ingest(
     conn: &Connection,
     adapters: &[Box<dyn SourceAdapter>],
@@ -226,7 +224,9 @@ pub type Progress<'a> = &'a mut dyn FnMut(usize, usize);
 /// goes.
 ///
 /// # Errors
-/// As [`run_ingest`]'s per-file step.
+/// A log of an agent that isn't in `adapters`, or any SQLite error, except that
+/// the store refuses what a log says: the report has a note then, and the other
+/// logs are read.
 pub fn ingest_changed(
     conn: &Connection,
     adapters: &[Box<dyn SourceAdapter>],
@@ -236,7 +236,14 @@ pub fn ingest_changed(
 ) -> Result<IngestReport> {
     let mut report = IngestReport::default();
     let mut refresh_at = Instant::now();
-    let mut marts_behind = false;
+    let names = project_names::correct(conn)?;
+    if names != project_names::Corrected::default() {
+        report.notes.push(format!(
+            "ingest: projects now have the name of their folder: {} renamed, {} put together",
+            names.renamed, names.joined
+        ));
+    }
+    let mut marts_behind = names.joined > 0;
 
     let sessions: Vec<SessionRef> = enumerate::iter_refs(adapters).collect();
     let files = sessions.len();
@@ -251,7 +258,17 @@ pub fn ingest_changed(
         // The writer's own count. The reference took `COUNT(*)` of the whole
         // messages view before and after each file instead, which on a store of
         // 1.5 million messages cost more than reading most of the files.
-        let file_report = ingest_file_without_marts(conn, adapter, &session, since, ctx, clock)?;
+        let file_report =
+            match ingest_file_without_marts(conn, adapter, &session, since, ctx, clock) {
+                Err(err) if refuses_this_log(&err) => {
+                    let log = session.file_path.display();
+                    report
+                        .notes
+                        .push(format!("ingest: could not store {log}: {err:#}"));
+                    continue;
+                }
+                done => done?,
+            };
         let added = i64::try_from(file_report.messages_added).unwrap_or(i64::MAX);
         report.files_processed += 1;
         report.events_inserted += file_report.events_inserted;
@@ -280,6 +297,15 @@ pub fn ingest_changed(
         refresh_marts(conn, clock, &mut report);
     }
     Ok(report)
+}
+
+/// Whether it is what the log says that the store does not take. A full disk or a
+/// locked store would refuse the other logs too.
+fn refuses_this_log(err: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{ConstraintViolation, TooBig, TypeMismatch};
+    err.downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code)
+        .is_some_and(|code| matches!(code, ConstraintViolation | TooBig | TypeMismatch))
 }
 
 /// A failure is a note, not an error: the messages are committed, and the marts
@@ -677,6 +703,42 @@ mod tests {
         file.set_modified(past).unwrap();
         assert_eq!(read(), (2, true));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_log_the_store_refuses_does_not_keep_the_others_out() {
+        let conn = testdb::store();
+        conn.execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON sessions WHEN new.session_id = 's1' \
+             BEGIN SELECT RAISE(ABORT, 'not this one'); END",
+        )
+        .unwrap();
+        let clock = FixedClock::new(1_700_000_100.0, "2026-07-31T00:00:00+00:00");
+        let adapters: Vec<Box<dyn SourceAdapter>> = ["s1", "s2"]
+            .map(|id| -> Box<dyn SourceAdapter> {
+                Box::new(testdb::FakeAdapter::new_with_ref(
+                    "claude",
+                    testdb::session_ref("claude", "-a-proj", id, 1_700_000_000.0, 240),
+                    vec![testdb::record(0, "2026-04-01T00:00:00Z")],
+                ))
+            })
+            .into();
+        let read = || {
+            let ctx = testdb::ctx();
+            ingest_changed(&conn, &adapters, &ctx, &clock, &mut |_, _| {})
+        };
+        let report = read().unwrap();
+        assert_eq!(report.files_processed, 1);
+        assert!(
+            report.notes[0].contains("not this one"),
+            "{:?}",
+            report.notes
+        );
+
+        // This isn't about a log.
+        conn.execute_batch("DROP TRIGGER refuse; ALTER TABLE sessions RENAME TO gone")
+            .unwrap();
+        assert!(read().is_err());
     }
 
     #[test]

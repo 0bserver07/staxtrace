@@ -432,11 +432,11 @@ impl Default for WatcherConfig {
 
 /// Bring the full-text index up to the store, when one is configured. A failure
 /// is reported and the next pass tries again from where this one stopped.
-fn refresh_search_index(conn: &Connection, path: Option<&Path>) {
+fn refresh_search_index(conn: &Connection, path: Option<&Path>, all_read: bool) {
     let Some(path) = path else {
         return;
     };
-    match super::search_index::refresh(conn, path) {
+    match super::search_index::refresh(conn, path, all_read) {
         Ok(added) if added > 1_000 => eprintln!("  search index: +{added} messages"),
         Ok(_) => {}
         Err(err) => eprintln!("  search index: refresh failed: {err:#}"),
@@ -520,7 +520,7 @@ pub fn bring_up_to_date(
         say(Doing::Reading { done, files });
     });
     say(Doing::Correcting);
-    refresh_search_index(conn, search_index);
+    refresh_search_index(conn, search_index, done.is_ok());
     put_right(conn, ctx, &clock.iso_utc(), stop);
     say(Doing::Watching);
     done
@@ -663,7 +663,7 @@ where
         if let Ok(report) = run_cycle(&conn, &touched, &self.ctx, self.clock.as_ref()) {
             (self.on_cycle)(&report);
             if report.messages_added() > 0 {
-                refresh_search_index(&conn, self.config.search_index.as_deref());
+                refresh_search_index(&conn, self.config.search_index.as_deref(), false);
             }
         }
     }
