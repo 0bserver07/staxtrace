@@ -86,6 +86,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`stax status`, `today`, `report` and the other cost commands work when the dashboard is not running.** Six hours after the last session they refused to answer. They now read the new sessions first and say how far they are.
 - **`stax reindex`** says what it read, and **`stax etl status`** whether everything is.
 - **`stax backup`** keeps the logs of every agent, works without Claude Code and before the first backup folder exists, and `auto --enable` no longer looks for a program that is gone.
+- **`stax doctor` answers in seconds** on a large store. It read the whole file twice, over 4 minutes for one of 14 GB. `--full` still does.
 - **`stax start` stops at once** on Ctrl-C, when its terminal closes and when a service manager asks it to.
 - **Settings from the environment** are read under the names the docs give, `STAXTRACE_…`, the secrets of the webhook receivers included.
 - **The docs, README and `--help` describe staxtrace**, not the Python tool it replaced. The option tables of the reference come from the program, the API reference has every endpoint with a real answer, and the pictures show an invented history.

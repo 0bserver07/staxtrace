@@ -1562,7 +1562,9 @@ stax sync push
 ### `stax doctor`
 
 Checks the store, and that what each agent logged has arrived in it. It changes
-nothing. Without `--install` it says `ok` if there is nothing to report.
+nothing. Without `--install` it says `ok` if there is nothing to report. In a
+store of over 1 GB it doesn't read the messages for damage, and says so: that
+takes minutes, and `--full` does it.
 
 <!-- options stax doctor -->
 
@@ -1571,6 +1573,7 @@ nothing. Without `--install` it says `ok` if there is nothing to report.
 | `--json` | Emit {"ok": bool, "findings": [...], "delivery": {...}} as JSON. |
 | `--fail-on-gap` | Also exit non-zero when any provider's data is stranded (GAP/DISK_GAP in the delivery scoreboard). For CI / pre-release gates. |
 | `--install` | Verify the installation itself (binary, siblings, signatures, data dir) instead of the store |
+| `--full` | Read every message for damage, also in a store of over 1 GB |
 <!-- end -->
 
 ### `stax etl status`

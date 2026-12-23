@@ -492,7 +492,9 @@ It opens `~/.staxtrace/store.db` **read-only**: it never migrates, never writes,
 
 ## What it checks
 
-- **Integrity** — SQLite's own `integrity_check` for page/index corruption.
+- **Integrity** — SQLite's own `integrity_check` for page/index corruption. In a
+  store of over 1 GB it leaves the messages out, because reading them takes
+  minutes; `stax doctor --full` includes them.
 - **Foreign keys** — dangling references across the declared relationships
   (projects → sessions → messages → events).
 - **Watermarks** — that no mart claims to have processed an event id newer than
