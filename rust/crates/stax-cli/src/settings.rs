@@ -132,7 +132,7 @@ pub const SPECS: &[Spec] = &[
     ),
     Spec {
         key: "currency",
-        env: Some("STACKUNDERFLOW_CURRENCY"),
+        env: Some("STAXTRACE_CURRENCY"),
         default: Default::Str("USD"),
         validated: true,
     },
@@ -149,32 +149,32 @@ pub const SPECS: &[Spec] = &[
     ),
     spec(
         "discovery_budget_tokens",
-        Some("STACKUNDERFLOW_DISCOVERY_BUDGET_TOKENS"),
+        Some("STAXTRACE_DISCOVERY_BUDGET_TOKENS"),
         Default::Int(2000),
     ),
     spec(
         "discovery_rank_weights",
-        Some("STACKUNDERFLOW_DISCOVERY_RANK_WEIGHTS"),
+        Some("STAXTRACE_DISCOVERY_RANK_WEIGHTS"),
         Default::Str("0.5,0.2,0.3"),
     ),
     spec(
         "proactive_enabled",
-        Some("STACKUNDERFLOW_PROACTIVE_ENABLED"),
+        Some("STAXTRACE_PROACTIVE_ENABLED"),
         Default::Bool(false),
     ),
     spec(
         "proactive_types",
-        Some("STACKUNDERFLOW_PROACTIVE_TYPES"),
+        Some("STAXTRACE_PROACTIVE_TYPES"),
         Default::Str("command-cluster,file-risk"),
     ),
     spec(
         "proactive_max_per_session",
-        Some("STACKUNDERFLOW_PROACTIVE_MAX_PER_SESSION"),
+        Some("STAXTRACE_PROACTIVE_MAX_PER_SESSION"),
         Default::Int(3),
     ),
     spec(
         "proactive_cooldown_hours",
-        Some("STACKUNDERFLOW_PROACTIVE_COOLDOWN_HOURS"),
+        Some("STAXTRACE_PROACTIVE_COOLDOWN_HOURS"),
         Default::Int(24),
     ),
     spec("proactive_dismiss_suppress_after", None, Default::Int(3)),
@@ -335,7 +335,7 @@ pub struct ProcessEnv;
 
 impl Env for ProcessEnv {
     fn get(&self, name: &str) -> Option<String> {
-        std::env::var(name).ok()
+        stax_core::settings::env_named(name)
     }
 }
 

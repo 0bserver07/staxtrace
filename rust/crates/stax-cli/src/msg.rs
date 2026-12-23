@@ -177,7 +177,7 @@ pub fn run_inbox(args: &MsgInboxArgs) -> Output {
         let envelope = Value::Object(vec![
             (
                 "schema".to_string(),
-                Value::Str("stackunderflow.msg/1".to_string()),
+                Value::Str("staxtrace.msg/1".to_string()),
             ),
             (
                 "messages".to_string(),

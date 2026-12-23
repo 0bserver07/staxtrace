@@ -343,7 +343,7 @@ pub fn render_etl_status_text(payload: &Value) -> String {
             "stopped"
         }
     } else {
-        "disabled (STACKUNDERFLOW_DISABLE_WATCHER=1)"
+        "disabled (STAXTRACE_DISABLE_WATCHER=1)"
     };
     out.push_str(&format!("  Watcher:       {state}\n"));
     if let Some(value) = watcher
@@ -554,7 +554,7 @@ mod tests {
         payload["watcher"]["enabled"] = json!(false);
         assert!(
             render_etl_status_text(&payload)
-                .contains("  Watcher:       disabled (STACKUNDERFLOW_DISABLE_WATCHER=1)\n"),
+                .contains("  Watcher:       disabled (STAXTRACE_DISABLE_WATCHER=1)\n"),
             "disabled beats a `running` of any value"
         );
 

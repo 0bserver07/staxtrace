@@ -895,14 +895,16 @@ pub fn resolve(
     };
     let Some(secret) = crate::keys::resolve_secret(state_dir, sources) else {
         return Err(SyncError::KeyMissing(format!(
-            "no sync key found — set STACKUNDERFLOW_SYNC_KEY, add it to the keychain,              or place it at {}",
+            "no sync key found — set STAXTRACE_SYNC_KEY, add it to the keychain, \
+             or place it at {}",
             crate::keys::identity_path(state_dir).display()
         )));
     };
     let recipient = crate::keys::recipient_for(&secret).map_err(SyncError::Other)?;
     if crate::keys::fingerprint(&recipient) != identity.key_fingerprint {
         return Err(SyncError::KeyMismatch(format!(
-            "the resolved key does not match the fingerprint recorded at `sync init`              ({}) — check STACKUNDERFLOW_SYNC_KEY / the key file",
+            "the resolved key does not match the fingerprint recorded at `sync init` \
+             ({}) — check STAXTRACE_SYNC_KEY / the key file",
             identity.key_fingerprint
         )));
     }

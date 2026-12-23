@@ -65,11 +65,16 @@ impl Home {
     }
 
     fn stax(&self, args: &[&str]) -> (String, String) {
+        self.stax_with(&[], args)
+    }
+
+    fn stax_with(&self, settings: &[(&str, &str)], args: &[&str]) -> (String, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_stax"))
             .args(args)
             .env_clear()
             .env("HOME", &self.0)
             .env("COLUMNS", "100")
+            .envs(settings.iter().copied())
             .output()
             .expect("spawn stax");
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
@@ -154,4 +159,25 @@ fn memory_knows_the_folder_and_the_file() {
     assert_eq!(sessions(&["sessions", "/code/my"]).len(), 0);
     let claude = std::collections::BTreeSet::from(["claude".to_owned()]);
     assert_eq!(sessions(&["file", "/code/my-shop/cart.py"]), claude);
+}
+
+/// The documented name is the new one; a shell profile may still set the old.
+#[test]
+fn a_setting_is_read_under_both_of_its_names() {
+    let home = Home::new("names");
+    let shown = |settings: &[(&str, &str)]| {
+        let (stdout, _) = home.stax_with(settings, &["cfg", "ls"]);
+        let line = stdout.lines().find(|line| line.contains("budget_tokens"));
+        line.expect("the setting is listed")
+            .split_whitespace()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let new = ("STAXTRACE_DISCOVERY_BUDGET_TOKENS", "1234");
+    let old = ("STACKUNDERFLOW_DISCOVERY_BUDGET_TOKENS", "4321");
+    assert_eq!(shown(&[]), "2000 [default]");
+    assert_eq!(shown(&[new]), "1234 [env]");
+    assert_eq!(shown(&[old]), "4321 [env]");
+    assert_eq!(shown(&[old, new]), "1234 [env]");
 }

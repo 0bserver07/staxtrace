@@ -83,7 +83,11 @@ pub use crate::custom_import::{
 ///
 /// Its value is the opaque cursor we stored last time (or the manifest's seed
 /// cursor on the first run). We never interpret it.
-pub const CURSOR_ENV_VAR: &str = "STACKUNDERFLOW_HISTORY_CURSOR";
+pub const CURSOR_ENV_VAR: &str = "STAXTRACE_HISTORY_CURSOR";
+
+/// The cursor again under its old name, for export commands written before the
+/// rename.
+const OLD_CURSOR_ENV_VAR: &str = "STACKUNDERFLOW_HISTORY_CURSOR";
 
 /// Base environment keys forwarded to the export command (`_ENV_ALLOWLIST`).
 ///
@@ -710,7 +714,9 @@ pub fn build_child_env(
             set(&key, value.clone());
         }
     }
-    set(CURSOR_ENV_VAR, cursor.unwrap_or_default().to_owned());
+    for name in [CURSOR_ENV_VAR, OLD_CURSOR_ENV_VAR] {
+        set(name, cursor.unwrap_or_default().to_owned());
+    }
     child
 }
 
@@ -1470,7 +1476,15 @@ mod tests {
         // moving to the end, because Python's dict does.
         assert_eq!(
             keys,
-            vec!["PATH", "HOME", "LANG", "TZ", "AMP_TOKEN", CURSOR_ENV_VAR]
+            vec![
+                "PATH",
+                "HOME",
+                "LANG",
+                "TZ",
+                "AMP_TOKEN",
+                CURSOR_ENV_VAR,
+                OLD_CURSOR_ENV_VAR
+            ]
         );
         // Nothing outside the two lists survives.
         assert!(!keys.contains(&"AWS_SECRET_ACCESS_KEY"));
@@ -1498,7 +1512,8 @@ mod tests {
         let manifest = parse_manifest(&data, None).expect("valid");
         let parent = vec![(CURSOR_ENV_VAR.to_owned(), "stale".to_owned())];
         let env = build_child_env(&manifest, Some("fresh"), &parent);
-        assert_eq!(env, vec![(CURSOR_ENV_VAR.to_owned(), "fresh".to_owned())]);
+        let fresh = |name: &str| (name.to_owned(), "fresh".to_owned());
+        assert_eq!(env, vec![fresh(CURSOR_ENV_VAR), fresh(OLD_CURSOR_ENV_VAR)]);
     }
 
     #[test]
@@ -1584,7 +1599,7 @@ mod tests {
     #[test]
     fn a_successful_run_returns_stdout_and_sees_the_cursor() {
         let scratch = Scratch::new("ok");
-        let manifest = scratch.manifest("printf 'cursor=%s\\n' \"$STACKUNDERFLOW_HISTORY_CURSOR\"");
+        let manifest = scratch.manifest("printf 'cursor=%s\\n' \"$STAXTRACE_HISTORY_CURSOR\"");
         let out =
             run_export(&manifest, Some("page-7"), Some(&scratch.0), &parent_env()).expect("ran");
         assert_eq!(String::from_utf8_lossy(&out), "cursor=page-7\n");
@@ -1753,6 +1768,7 @@ mod tests {
             vec![
                 ("PATH".to_owned(), "/bin".to_owned()),
                 (CURSOR_ENV_VAR.to_owned(), "c1".to_owned()),
+                (OLD_CURSOR_ENV_VAR.to_owned(), "c1".to_owned()),
             ]
         );
     }

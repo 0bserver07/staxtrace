@@ -33,7 +33,7 @@ use rusqlite::Connection;
 /// is not something a `forbid(unsafe_code)` crate can honour anyway.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// `Settings.currency` — the display currency (`STACKUNDERFLOW_CURRENCY`).
+    /// `Settings.currency` — the display currency (`STAXTRACE_CURRENCY`).
     pub currency: String,
     /// `Settings.max_date_range_days` — echoed in several `config` blocks.
     pub max_date_range_days: i64,
@@ -70,7 +70,7 @@ impl Config {
         let defaults = Self::default();
         let file = |key: &str| config_json.and_then(|v| v.get(key));
 
-        let currency = env("STACKUNDERFLOW_CURRENCY")
+        let currency = env("STAXTRACE_CURRENCY")
             .or_else(|| {
                 file("currency")
                     .and_then(serde_json::Value::as_str)
@@ -109,7 +109,7 @@ impl Config {
         let parsed = std::fs::read_to_string(app_dir.join("config.json"))
             .ok()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
-        Self::resolve(&|key| std::env::var(key).ok(), parsed.as_ref())
+        Self::resolve(&stax_core::settings::env_named, parsed.as_ref())
     }
 }
 
@@ -394,7 +394,7 @@ mod tests {
         assert_eq!(cfg.port, 9000);
 
         let env = |key: &str| match key {
-            "STACKUNDERFLOW_CURRENCY" => Some("GBP".to_owned()),
+            "STAXTRACE_CURRENCY" => Some("GBP".to_owned()),
             _ => None,
         };
         let cfg = Config::resolve(&env, Some(&file));

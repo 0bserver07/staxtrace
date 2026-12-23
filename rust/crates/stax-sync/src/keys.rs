@@ -2,7 +2,7 @@
 //!
 //! The secret never reaches `store.db` or `config.json`; only the *fingerprint*
 //! is persisted. Resolution order on read is the reference's, exactly:
-//! env `STACKUNDERFLOW_SYNC_KEY` → OS keychain → `0600` file at
+//! env `STAXTRACE_SYNC_KEY` → OS keychain → `0600` file at
 //! `<state_dir>/sync-identity`.
 //!
 //! # What is dependency-free here and why it matters
@@ -30,7 +30,10 @@ use std::process::Command;
 use sha2::{Digest as _, Sha256};
 
 /// Environment variable that, when set, is the highest-priority key source.
-pub const ENV_KEY: &str = "STACKUNDERFLOW_SYNC_KEY";
+pub const ENV_KEY: &str = "STAXTRACE_SYNC_KEY";
+
+/// The same variable under its old name, read when the new one is not set.
+const OLD_ENV_KEY: &str = "STACKUNDERFLOW_SYNC_KEY";
 
 /// macOS keychain service name for a manually-stored key (read-only leg).
 pub const KEYCHAIN_SERVICE: &str = "stackunderflow-sync";
@@ -183,11 +186,15 @@ fn default_keychain_reader() -> Option<String> {
 /// `resolve_secret(state_dir, env=…, keychain_reader=…)` — env → keychain → file.
 ///
 /// `None` when unset. Every leg strips and treats the empty string as absent,
-/// which is why a `STACKUNDERFLOW_SYNC_KEY=""` falls through to the keychain
+/// which is why a `STAXTRACE_SYNC_KEY=""` falls through to the keychain
 /// rather than resolving to `""`.
 #[must_use]
 pub fn resolve_secret(state_dir: &Path, sources: &SecretSources<'_>) -> Option<String> {
-    if let Some(from_env) = sources.env.get(ENV_KEY) {
+    let from_env = sources
+        .env
+        .get(ENV_KEY)
+        .or_else(|| sources.env.get(OLD_ENV_KEY));
+    if let Some(from_env) = from_env {
         let trimmed = from_env.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_owned());
@@ -320,6 +327,10 @@ mod tests {
         store_secret_file("FROM-FILE", &dir).expect("write");
         let src = sources(&[(ENV_KEY, "  FROM-ENV  ")]);
         assert_eq!(resolve_secret(&dir, &src).as_deref(), Some("FROM-ENV"));
+        let old = sources(&[(OLD_ENV_KEY, "FROM-OLD-NAME")]);
+        assert_eq!(resolve_secret(&dir, &old).as_deref(), Some("FROM-OLD-NAME"));
+        let both = sources(&[(OLD_ENV_KEY, "FROM-OLD-NAME"), (ENV_KEY, "FROM-ENV")]);
+        assert_eq!(resolve_secret(&dir, &both).as_deref(), Some("FROM-ENV"));
     }
 
     #[test]

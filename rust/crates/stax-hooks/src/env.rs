@@ -17,8 +17,8 @@
 //! | `now_micros` | `datetime.now(UTC)` |
 //! | `cwd` | `os.getcwd()`, for `os.path.abspath` |
 //! | `proactive_enabled` | `deps.config["proactive_enabled"]` |
-//! | `kill_switch` | `$STACKUNDERFLOW_PROACTIVE_DISABLED` |
-//! | `recall_timeout` | `$STACKUNDERFLOW_RECALL_TIMEOUT` |
+//! | `kill_switch` | `$STAXTRACE_PROACTIVE_DISABLED` |
+//! | `recall_timeout` | `$STAXTRACE_RECALL_TIMEOUT` |
 
 use std::path::PathBuf;
 
@@ -41,9 +41,9 @@ pub struct HookEnv {
     pub cwd: PathBuf,
     /// `config.json`, or `None` when absent/corrupt (`settings._load`).
     pub config: Option<pyjson::Value>,
-    /// `$STACKUNDERFLOW_PROACTIVE_DISABLED`, raw.
+    /// `$STAXTRACE_PROACTIVE_DISABLED`, raw.
     pub proactive_disabled: Option<String>,
-    /// `$STACKUNDERFLOW_RECALL_TIMEOUT`, raw.
+    /// `$STAXTRACE_RECALL_TIMEOUT`, raw.
     pub recall_timeout: Option<String>,
     /// The `memory` CLI the recall hook shells. Bare `stackunderflow` in the
     /// reference — the bare name IS the portability contract (`recall.py:275`).
@@ -100,7 +100,7 @@ impl HookEnv {
                 .as_deref(),
             config.as_ref(),
         );
-        let proactive = resolve_proactive(&|name| std::env::var(name).ok(), config.as_ref());
+        let proactive = resolve_proactive(&stax_core::settings::env_named, config.as_ref());
         Self {
             store_path: app_dir.join("store.db"),
             weights,
@@ -163,11 +163,11 @@ pub fn resolve_proactive(
     let defaults = ProactiveSettings::default();
     let file = |key: &str| config.and_then(|config| config.get(key));
 
-    let enabled = match getenv("STACKUNDERFLOW_PROACTIVE_ENABLED") {
+    let enabled = match getenv("STAXTRACE_PROACTIVE_ENABLED") {
         Some(raw) => matches!(raw.to_lowercase().as_str(), "1" | "true" | "yes" | "on"),
         None => file("proactive_enabled").map_or(defaults.enabled, pyjson::Value::is_truthy),
     };
-    let types = match getenv("STACKUNDERFLOW_PROACTIVE_TYPES") {
+    let types = match getenv("STAXTRACE_PROACTIVE_TYPES") {
         Some(raw) => raw,
         None => match file("proactive_types") {
             Some(pyjson::Value::Str(value)) => value.clone(),
@@ -184,12 +184,12 @@ pub fn resolve_proactive(
         enabled,
         types,
         max_per_session: cast_int(
-            getenv("STACKUNDERFLOW_PROACTIVE_MAX_PER_SESSION").as_deref(),
+            getenv("STAXTRACE_PROACTIVE_MAX_PER_SESSION").as_deref(),
             file("proactive_max_per_session"),
             defaults.max_per_session,
         ),
         cooldown_hours: cast_int(
-            getenv("STACKUNDERFLOW_PROACTIVE_COOLDOWN_HOURS").as_deref(),
+            getenv("STAXTRACE_PROACTIVE_COOLDOWN_HOURS").as_deref(),
             file("proactive_cooldown_hours"),
             24,
         ) as f64,

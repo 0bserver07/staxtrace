@@ -122,7 +122,7 @@ pub fn parse_ssh_url(url: &str) -> Result<SSHTarget, String> {
     if parsed.path.is_empty() || parsed.path == "/" {
         return Err(format!(
             "ssh URL needs an absolute remote directory, e.g. \
-             ssh://host/srv/stackunderflow-sync (got {})",
+             ssh://host/srv/staxtrace-sync (got {})",
             stax_core::queries::paths::py_repr(url)
         ));
     }
@@ -916,12 +916,12 @@ mod tests {
         assert_eq!(
             parse_ssh_url("ssh://box").expect_err("path"),
             "ssh URL needs an absolute remote directory, e.g. \
-             ssh://host/srv/stackunderflow-sync (got 'ssh://box')"
+             ssh://host/srv/staxtrace-sync (got 'ssh://box')"
         );
         assert_eq!(
             parse_ssh_url("ssh://box/").expect_err("root path"),
             "ssh URL needs an absolute remote directory, e.g. \
-             ssh://host/srv/stackunderflow-sync (got 'ssh://box/')"
+             ssh://host/srv/staxtrace-sync (got 'ssh://box/')"
         );
     }
 

@@ -319,7 +319,7 @@ pub fn build_multi_period_export(
     filters.insert("exclude".to_owned(), opt_list(exclude));
 
     let mut out = Map::new();
-    out.insert("schema".to_owned(), Value::from("stackunderflow.export.v1"));
+    out.insert("schema".to_owned(), Value::from("staxtrace.export.v1"));
     // The wall clock, verbatim in the body — see the module docs on which case
     // rows this makes undiffable.
     out.insert("generated".to_owned(), Value::from(now.isoformat()));
@@ -1686,7 +1686,7 @@ mod tests {
         // `sub.get("label") or key` — `last_30d` here has no label, so its
         // section header prints the KEY. A reader would predict a blank.
         let payload = serde_json::json!({
-            "schema": "stackunderflow.export.v1",
+            "schema": "staxtrace.export.v1",
             "today": {"label": "today", "daily": [], "activities": []},
             "last_7d": {"label": "last 7 days", "daily": [
                 {"date": "2026-07-25", "provider": "codex", "project": "p", "cost_usd": 0.5,
@@ -2134,7 +2134,7 @@ mod tests {
         let payload =
             build_multi_period_export(&conn, &engine(), None, None, None, false, pinned())
                 .expect("payload");
-        assert_eq!(payload["schema"], Value::from("stackunderflow.export.v1"));
+        assert_eq!(payload["schema"], Value::from("staxtrace.export.v1"));
         assert_eq!(
             payload["generated"],
             Value::from("2026-07-31T12:34:56.789012+00:00")

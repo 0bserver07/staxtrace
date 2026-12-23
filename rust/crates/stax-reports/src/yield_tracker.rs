@@ -80,7 +80,7 @@ const FOLLOW_WINDOW_HOURS: i64 = 24;
 const DEFAULT_MAX_SESSIONS_PER_PROJECT: usize = 200;
 
 /// `_MAX_SESSIONS_ENV`.
-pub const MAX_SESSIONS_ENV: &str = "STACKUNDERFLOW_YIELD_MAX_SESSIONS_PER_PROJECT";
+pub const MAX_SESSIONS_ENV: &str = "STAXTRACE_YIELD_MAX_SESSIONS_PER_PROJECT";
 
 /// `_GIT_LOG_MAX_COMMITS = 5000` — `--max-count`, so one enormous repo cannot
 /// dominate the per-request workspace cache.

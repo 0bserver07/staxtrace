@@ -145,7 +145,7 @@ const SETTINGS: [Opt; 22] = [
         Some("AUTO_REINDEX_ON_INGEST"),
         Shape::Bool,
     ),
-    opt("currency", Some("STACKUNDERFLOW_CURRENCY"), Shape::Str),
+    opt("currency", Some("STAXTRACE_CURRENCY"), Shape::Str),
     opt("model_aliases", None, Shape::Dict),
     opt("plan_name", None, Shape::None_),
     opt("plan_monthly_usd", None, Shape::None_),
@@ -155,32 +155,32 @@ const SETTINGS: [Opt; 22] = [
     opt("plan_alert_thresholds", None, Shape::List),
     opt(
         "discovery_budget_tokens",
-        Some("STACKUNDERFLOW_DISCOVERY_BUDGET_TOKENS"),
+        Some("STAXTRACE_DISCOVERY_BUDGET_TOKENS"),
         Shape::Int,
     ),
     opt(
         "discovery_rank_weights",
-        Some("STACKUNDERFLOW_DISCOVERY_RANK_WEIGHTS"),
+        Some("STAXTRACE_DISCOVERY_RANK_WEIGHTS"),
         Shape::Str,
     ),
     opt(
         "proactive_enabled",
-        Some("STACKUNDERFLOW_PROACTIVE_ENABLED"),
+        Some("STAXTRACE_PROACTIVE_ENABLED"),
         Shape::Bool,
     ),
     opt(
         "proactive_types",
-        Some("STACKUNDERFLOW_PROACTIVE_TYPES"),
+        Some("STAXTRACE_PROACTIVE_TYPES"),
         Shape::Str,
     ),
     opt(
         "proactive_max_per_session",
-        Some("STACKUNDERFLOW_PROACTIVE_MAX_PER_SESSION"),
+        Some("STAXTRACE_PROACTIVE_MAX_PER_SESSION"),
         Shape::Int,
     ),
     opt(
         "proactive_cooldown_hours",
-        Some("STACKUNDERFLOW_PROACTIVE_COOLDOWN_HOURS"),
+        Some("STAXTRACE_PROACTIVE_COOLDOWN_HOURS"),
         Shape::Int,
     ),
     opt("proactive_dismiss_suppress_after", None, Shape::Int),
@@ -241,7 +241,7 @@ fn resolve(setting: &Opt, file: &Map<String, Value>) -> Value {
     let default = default_for(setting.key);
     // `if self.env is not None:` then `os.getenv` — one leg, and reaching it at
     // all skips the file entirely, even when the value will not cast.
-    if let Some(Ok(raw)) = setting.env.map(std::env::var) {
+    if let Some(raw) = setting.env.and_then(stax_core::settings::env_named) {
         // Present-but-uncastable falls back to the DEFAULT, never the file.
         return cast(&raw, setting.shape, default);
     }

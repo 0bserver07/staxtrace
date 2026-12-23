@@ -101,7 +101,7 @@ async fn get_yield(State(state): State<AppState>, RawQuery(raw): RawQuery) -> Ha
     // `compute_yield`; pinning the instant here also means the two SQL bounds
     // and the git window come from one reading rather than several.
     let now = Instant::now_utc();
-    let cap = max_sessions_per_project(&|key| std::env::var(key).ok());
+    let cap = max_sessions_per_project(&stax_core::settings::env_named);
 
     let worker = state.clone();
     let period_for_worker = period.clone();

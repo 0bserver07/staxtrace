@@ -952,9 +952,15 @@ fn replicate<R: Runner + ?Sized>(
     }
 }
 
+/// The folder inside a backup that holds staxtrace's own files.
+const STATE_FOLDER: &str = "staxtrace-state";
+
+/// What that folder is called in backups made before the rename.
+const OLD_STATE_FOLDER: &str = "stackunderflow-state";
+
 /// `_capture_state(dest)`.
 fn capture_state(dest: &Path, env: &Env, out: &mut Output) {
-    let state_dest = dest.join("stackunderflow-state");
+    let state_dest = dest.join(STATE_FOLDER);
     let _ = std::fs::create_dir_all(&state_dest);
     let mut copied: Vec<&str> = Vec::new();
     let mut skipped: Vec<&str> = Vec::new();
@@ -1156,7 +1162,7 @@ fn copytree_ignoring(src: &Path, dest: &Path, ignore: &[&str]) {
 
 /// `cmd` as `backup_restore` assembles it.
 ///
-/// `sources/` and `stackunderflow-state/` are backup-internal — restoring them
+/// `sources/` and the state folder are backup-internal — restoring them
 /// INTO `~/.claude` would pollute it, so they are excluded here and nowhere
 /// else.
 #[must_use]
@@ -1167,7 +1173,9 @@ pub fn restore_rsync_argv(source: &Path, dest: &Path) -> Vec<String> {
         "--exclude".to_owned(),
         "sources/".to_owned(),
         "--exclude".to_owned(),
-        "stackunderflow-state/".to_owned(),
+        format!("{STATE_FOLDER}/"),
+        "--exclude".to_owned(),
+        format!("{OLD_STATE_FOLDER}/"),
         format!("{}/", display(source)),
         format!("{}/", display(dest)),
     ]
@@ -1240,7 +1248,7 @@ pub fn restore<R: Runner + ?Sized, C: Confirm + ?Sized>(
                 .push_str(&format!("  rsync error: {}\n", stderr.trim()));
         }
         Spawn::NotFound => {
-            copytree_ignoring(&source, dest, &["sources", "stackunderflow-state"]);
+            copytree_ignoring(&source, dest, &["sources", STATE_FOLDER, OLD_STATE_FOLDER]);
             out.stdout.push_str("  Restore complete (via shutil).\n");
         }
         // `subprocess.TimeoutExpired` is NOT caught here (it IS in `create`), so
@@ -1551,7 +1559,7 @@ mod tests {
         let root = scratch.path().join("backups");
         for artifact in CRITICAL_ARTIFACTS {
             scratch.file(
-                &format!("backups/2026-07-30_120000/stackunderflow-state/{artifact}"),
+                &format!("backups/2026-07-30_120000/staxtrace-state/{artifact}"),
                 "x",
             );
         }
