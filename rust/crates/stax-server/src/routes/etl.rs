@@ -76,23 +76,9 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
 
 // ── GET /api/etl/status ──────────────────────────────────────────────────────
 
-/// `GET /api/etl/status` — RS-5-071. The live ETL snapshot.
-///
-/// `STACKUNDERFLOW_DISABLE_WATCHER` is read *here*, per request, because Python
-/// reads `os.environ` per request in `_watcher_env_disabled` — it is not one of
-/// the settings `Config` resolves once at startup, and a server whose operator
-/// exported the variable after boot would report the new value on the reference.
-/// Reading (unlike `set_var`) is safe and needs no `unsafe`.
-///
-/// The app directory is `store_path.parent()`: Python's `deps.store_path` is
-/// `settings.app_dir() / "store.db"` and `etl/lock.py`'s `DEFAULT_LOCK_PATH` is
-/// `settings.app_dir() / "server.lock"`, so the two are siblings by
-/// construction.
+/// `GET /api/etl/status`: is everything read, and is somebody reading?
 async fn get_etl_status(State(state): State<AppState>) -> HandlerResult {
     let worker = state.clone();
-    let disable_watcher = stax_core::settings::env_var("DISABLE_WATCHER")
-        .ok_or(())
-        .ok();
     let payload = tokio::task::spawn_blocking(move || {
         let conn = worker.connect().map_err(|err| any_500(&err))?;
         let app_dir = worker
@@ -100,25 +86,11 @@ async fn get_etl_status(State(state): State<AppState>) -> HandlerResult {
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
             .to_path_buf();
-        // The two job slots are the server's, and only the server has any:
-        // `assemble_status` takes them as parameters now (it moved to
-        // `stax-reports` so `stax etl status` could call it, and a
-        // CLI process passes `None, None`). `get_last_job`'s lazy, DESTRUCTIVE
-        // TTL expiry therefore fires HERE, on this read, exactly as it fired
-        // inside the assembler before — same clock, same call, same side
-        // effect. Read before the blocking work so the two slots are sampled at
-        // the same instant Python samples them.
+        // Asking for the last job forgets it once it is 30 s old.
         let now = pytime::now_micros();
         let current_job = get_current_job().map(|job| job.current_value());
         let last_job = get_last_job(now).map(|job| job.last_value());
-        assemble_status(
-            &conn,
-            &app_dir,
-            disable_watcher.as_deref(),
-            current_job,
-            last_job,
-        )
-        .map_err(sql_500)
+        assemble_status(&conn, &app_dir, current_job, last_job).map_err(sql_500)
     })
     .await
     .map_err(|err| join_failure(&err))??;
@@ -356,8 +328,8 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         let parsed: Value = serde_json::from_str(&body).expect("json");
-        assert_eq!(parsed["health"], Value::from("live"));
-        assert_eq!(parsed["lag_seconds"], Value::from(0));
+        assert_eq!(parsed["health"], "stale", "nobody reads new sessions");
+        assert_eq!(parsed["events_behind"], 0);
         assert_eq!(parsed["current_job"], Value::Null);
         assert_eq!(
             parsed["marts"].as_object().expect("marts").len(),

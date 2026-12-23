@@ -35,19 +35,6 @@
 //!   maintainer-only) and the timestamp is a wall clock, so this file can never
 //!   be byte-compared, not even between two runs of the *same* implementation.
 //!   The differ compares its key set and shape instead.
-//! * **DIV-304 — CLOSED at the flip (2026-08-05).** `--no-watcher` /
-//!   `--no-lock` were accepted-and-inert while the watcher was unwired; the
-//!   resident flip wired it at THIS layer (`stax-cli` links `stax-etl`;
-//!   `stax-server` may not — DIV-279/308), so both flags now gate a real
-//!   watcher and a real `server.lock`, no environment variable involved —
-//!   which is what the injection law wanted all along.
-//! * **DIV-305 — NARROWED at the flip.** The lifespan's watcher now runs (see
-//!   [`resident_watcher`]); its one-shot boot-time catch-up ingest remains
-//!   unported — a store that changed while the
-//!   server was down is picked up on the file's next change or a manual
-//!   `stax etl backfill`, and the flip's runbook does that catch-up
-//!   explicitly. The **synchronous** half — `db.connect` + `schema.apply` —
-//!   was already ported (wave 7).
 //! * **DIV-306** — a bind failure. The reference launches uvicorn on a daemon
 //!   thread, sleeps 1.0 s, and prints `staxtrace is live at …` *whether or
 //!   not the bind succeeded*; with the port already in use it then falls
@@ -593,13 +580,9 @@ fn boot(
         open_browser(&url);
     }
 
-    // The asynchronous half of the reference's lifespan — the filesystem
-    // watcher (DIV-304/305) — wired at the supervisor layer because
-    // `stax-server` may not link `stax-etl` (DIV-279/308). Started only after
-    // the child is bound, so a failed bind never leaves a held lock; dropped
-    // after the child exits, which stops the thread and releases the lock.
-    // Cycle reports go to stderr, where the reference's logging goes — stdout
-    // stays byte-identical to the pre-watcher shape.
+    // Reads new sessions. Started only after the child is bound, so a failed
+    // bind never leaves a held lock; dropped after the child exits, which stops
+    // the thread and releases the lock. What it reports goes to stderr.
     let watcher = if args.no_watcher {
         None
     } else {
@@ -613,32 +596,15 @@ fn boot(
     Ok(Output::ok("\nStopped.\n"))
 }
 
-/// The resident watcher: singleton lock, normalize context,
-/// then [`stax_etl::ingest::watcher::start_watcher`] over the default adapter
-/// registry. `None` — with the reason on stderr — means "serve HTTP without a
-/// watcher", which is the reference's disposition for every failure here: the
-/// dashboard reads the store and is happy without one.
+/// Read new sessions into the store for as long as the dashboard runs. `None`,
+/// with the reason on stderr, when that cannot be started: the dashboard shows
+/// what the store has all the same.
 fn resident_watcher(
     home: &Path,
     store_path: &Path,
     no_lock: bool,
-) -> Option<(
-    Option<stax_etl::ingest::lock::LockHandle>,
-    stax_etl::ingest::watcher::WatcherHandle,
-)> {
+) -> Option<stax_etl::ingest::watcher::WatcherHandle> {
     use stax_etl::ingest::{SystemClock, guard, lock, watcher};
-
-    let lock_handle = if no_lock {
-        None
-    } else {
-        match lock::acquire_watcher_lock(&home.join("server.lock")) {
-            Some(handle) => Some(handle),
-            None => {
-                eprintln!("  watcher: lock held by another instance; serving without one");
-                return None;
-            }
-        }
-    };
 
     let engine = match crate::status::engine_for_cli(crate::status::package_dir().as_deref()) {
         Ok(engine) => engine,
@@ -650,7 +616,7 @@ fn resident_watcher(
     let ctx = stax_etl::normalize::NormalizeContext::new(engine);
 
     let store = store_path.to_path_buf();
-    match watcher::start_watcher(
+    watcher::start_watcher(
         move || guard::open_resident(&store),
         stax_adapters::registry::registered,
         ctx,
@@ -658,10 +624,10 @@ fn resident_watcher(
         watcher::WatcherConfig {
             catch_up: true,
             search_index: Some(store_path.with_file_name("search_index.db")),
+            lock: (!no_lock).then(|| home.join(lock::FILE_NAME)),
             ..watcher::WatcherConfig::default()
         },
         |report| {
-            // Python's single `_log.info` line per cycle.
             eprintln!(
                 "  watcher: +{} messages, {} events, {} marts, {:.1} ms",
                 report.messages_added(),
@@ -669,15 +635,20 @@ fn resident_watcher(
                 report.marts.len(),
                 report.elapsed.as_secs_f64() * 1000.0
             );
+            for note in report.notes.iter().take(MOST_NOTES) {
+                eprintln!("  watcher: {note}");
+            }
+            if report.notes.len() > MOST_NOTES {
+                eprintln!("  watcher: and {} more", report.notes.len() - MOST_NOTES);
+            }
         },
-    ) {
-        Ok(handle) => Some((lock_handle, handle)),
-        Err(err) => {
-            eprintln!("  watcher: could not start ({err}); serving without one");
-            None
-        }
-    }
+    )
+    .map_err(|err| eprintln!("  watcher: could not start ({err}); serving without one"))
+    .ok()
 }
+
+/// How many of a pass's notes the log gets.
+const MOST_NOTES: usize = 5;
 
 /// Where the `stax-server` binary is.
 ///

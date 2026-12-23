@@ -188,7 +188,7 @@ fn run_ingest_in(
     reindex_config: &ReindexConfig<'_>,
     home: hooks::HookEnv,
 ) -> Result<IngestReport> {
-    let mut report = ingest_changed(conn, adapters, ctx, clock)?;
+    let mut report = ingest_changed(conn, adapters, ctx, clock, &mut |_, _| {})?;
 
     let provider_names: Vec<&str> = adapters.iter().map(|a| a.name()).collect();
     report.notes.extend(hooks::run_all(
@@ -214,6 +214,9 @@ fn run_ingest_in(
 /// tenth of the time, on a fast machine and a slow one.
 pub(crate) const REST: u32 = 10;
 
+/// Told how many of the logs have been looked at, and how many there are.
+pub type Progress<'a> = &'a mut dyn FnMut(usize, usize);
+
 /// The file half of [`run_ingest`]: read every changed file and bring the marts
 /// up to them, nothing after.
 ///
@@ -228,12 +231,16 @@ pub fn ingest_changed(
     adapters: &[Box<dyn SourceAdapter>],
     ctx: &NormalizeContext,
     clock: &dyn Clock,
+    progress: Progress<'_>,
 ) -> Result<IngestReport> {
     let mut report = IngestReport::default();
     let mut refresh_at = Instant::now();
     let mut marts_behind = false;
 
-    for session in enumerate::iter_refs(adapters) {
+    let sessions: Vec<SessionRef> = enumerate::iter_refs(adapters).collect();
+    let files = sessions.len();
+    for (done, session) in sessions.into_iter().enumerate() {
+        progress(done, files);
         let Some(since) = resume_offset(conn, &session, &mut report)? else {
             report.files_skipped += 1;
             continue;
@@ -569,7 +576,7 @@ mod tests {
             })
             .collect();
 
-        ingest_changed(&conn, &adapters, &testdb::ctx(), &clock).unwrap();
+        ingest_changed(&conn, &adapters, &testdb::ctx(), &clock, &mut |_, _| {}).unwrap();
         assert_eq!(testdb::count(&conn, "usage_events"), 3);
         assert_eq!(testdb::count(&conn, "session_mart"), 3);
         let counted: i64 = conn

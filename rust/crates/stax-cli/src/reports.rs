@@ -13,15 +13,18 @@
 //! every data command. [`IngestFlags`] is that decorator, flattened into each
 //! command, and [`guard_refresh`] is what it asks for.
 //!
+use std::io::IsTerminal as _;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use clap::Args;
 use rusqlite::Connection;
-use stax_etl::ingest::SystemClock;
-use stax_etl::ingest::lock::watcher_is_running;
-use stax_etl::ingest::watcher::catch_up;
+use stax_etl::ingest::lock::{self, Doing, LockHandle};
+use stax_etl::ingest::{SystemClock, watcher};
 use stax_etl::normalize::NormalizeContext;
 use stax_reports::aggregate::{Report, build_report_for};
-use stax_reports::render;
+use stax_reports::render::{self, py_thousands};
 use stax_reports::scope::{Instant, Scope, parse_period};
 
 use crate::click::Output;
@@ -282,27 +285,73 @@ pub fn open_store() -> Result<Connection> {
 /// When the store cannot be asked how old it is.
 pub fn guard_refresh(conn: &Connection, ingest: &IngestFlags) -> Result<()> {
     let now = stax_core::queries::pytime::now_micros();
-    if !needs_refresh(conn, ingest.do_ingest, ingest.auto(), now)?
-        || watcher_is_running(&stax_core::settings::app_dir().join("server.lock"))
-    {
+    if !needs_refresh(conn, ingest.do_ingest, ingest.auto(), now)? {
         return Ok(());
     }
-    eprintln!("Reading new sessions...");
-    if let Err(err) = read_new_sessions(conn) {
+    let path = stax_core::settings::app_dir().join(lock::FILE_NAME);
+    if let Some(reader) = lock::reader(&path) {
+        if let Doing::Reading { done, files } = reader.doing {
+            eprintln!(
+                "Sessions are still being read ({} of {} files), so this is not everything yet.",
+                grouped(done),
+                grouped(files)
+            );
+        }
+        return Ok(());
+    }
+    // Somebody was faster.
+    let Some(mut lock) = lock::acquire(&path) else {
+        return Ok(());
+    };
+    if let Err(err) = read_new_sessions(conn, &mut lock) {
         eprintln!("Could not read new sessions: {err:#}");
     }
     Ok(())
 }
 
-fn read_new_sessions(conn: &Connection) -> Result<()> {
+fn read_new_sessions(conn: &Connection, lock: &mut LockHandle) -> Result<()> {
     let engine = engine_for_cli(package_dir().as_deref())?;
-    catch_up(
+    let on_terminal = std::io::stderr().is_terminal();
+    let mut said = std::time::Instant::now();
+    // What comes next is written over it.
+    eprint!(
+        "Reading new sessions...{}",
+        if on_terminal { '\r' } else { '\n' }
+    );
+    let done = watcher::bring_up_to_date(
         conn,
         &stax_adapters::registry::registered(),
         &NormalizeContext::new(engine),
         &SystemClock,
-    )?;
-    Ok(())
+        Some(&stax_core::settings::app_dir().join("search_index.db")),
+        &AtomicBool::new(false),
+        &mut |doing| {
+            if said.elapsed() < Duration::from_millis(200) {
+                return;
+            }
+            said = std::time::Instant::now();
+            lock.say(doing);
+            if on_terminal {
+                let what = match doing {
+                    Doing::Reading { done, files } => format!(
+                        "Reading new sessions: {} of {} files",
+                        grouped(done),
+                        grouped(files)
+                    ),
+                    Doing::Correcting | Doing::Watching => "Adding up...".to_owned(),
+                };
+                eprint!("\x1b[K{what}\r");
+            }
+        },
+    );
+    if on_terminal {
+        eprint!("\x1b[K");
+    }
+    done.map(|_| ())
+}
+
+fn grouped(n: usize) -> String {
+    py_thousands(i64::try_from(n).unwrap_or(i64::MAX))
 }
 
 /// `click.ClickException(msg)` — `Error: {msg}` on stderr, exit **1**.

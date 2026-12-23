@@ -390,6 +390,30 @@ impl SourceAdapter for ClaudeAdapter {
         out
     }
 
+    fn sessions_in(&self, files: &[PathBuf]) -> Vec<SessionRef> {
+        let root = self.projects_root();
+        let resolved = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let mut out = Vec::new();
+        for file in files {
+            let Ok(inside) = file.strip_prefix(&resolved) else {
+                continue;
+            };
+            let names: Vec<_> = inside.iter().map(OsStr::to_string_lossy).collect();
+            let is_log = match &names[..] {
+                [_, log] => log.ends_with(".jsonl"),
+                [_, _, folder, .., log] => {
+                    folder == "subagents" && log.starts_with(SUB_AGENT) && log.ends_with(".jsonl")
+                }
+                _ => false,
+            };
+            if is_log {
+                // Named as `enumerate` does, which is how the store knows it.
+                self.refs_from_jsonl(&root.join(&*names[0]), &[root.join(inside)], &mut out);
+            }
+        }
+        out
+    }
+
     fn read_into(&self, session: &SessionRef, since_offset: i64, sink: &mut dyn FnMut(Record)) {
         if session.session_id.starts_with("legacy-") {
             self.read_history(session, sink);

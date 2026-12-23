@@ -110,11 +110,7 @@ pub fn run_etl(args: &EtlArgs) -> Result<Output> {
 
 fn run_status(args: &StatusArgs) -> Result<Output> {
     let conn = open_store()?;
-    let app_dir = stax_core::settings::app_dir();
-    let disable_watcher = stax_core::settings::env_var("DISABLE_WATCHER")
-        .ok_or(())
-        .ok();
-    let payload = assemble_status(&conn, &app_dir, disable_watcher.as_deref(), None, None)?;
+    let payload = assemble_status(&conn, &stax_core::settings::app_dir(), None, None)?;
     drop(conn);
 
     if args.format == "json" {
@@ -319,51 +315,27 @@ pub fn render_etl_status_text(payload: &Value) -> String {
     out.push('\n');
 
     // ── watcher ──────────────────────────────────────────────────────────────
-    // `enabled` false wins over everything; then the string `"unknown"`, which
-    // is what every reachable path actually produces (there is no live handle
-    // in a CLI process, nor in the port's server); then truthiness.
-    let enabled = truthy(watcher.get("enabled"));
-    let running = watcher.get("running").cloned().unwrap_or(Value::Null);
-    let state = if enabled {
-        // `running == "unknown"` — a STRING comparison, so the integer 0 and
-        // the boolean False both fall through to the truthiness branch below.
-        if running.as_str() == Some("unknown") {
-            "state unknown (no live handle — server not running?)"
-        } else if truthy(Some(&running)) {
-            "running"
-        } else {
-            "stopped"
-        }
-    } else {
-        "disabled (STAXTRACE_DISABLE_WATCHER=1)"
+    let state = match watcher.get("doing").and_then(Value::as_str) {
+        None => "not running (`stax start` runs it)".to_owned(),
+        Some("reading") => format!(
+            "reading sessions, {} of {} files",
+            py_thousands(int_of(&watcher, "files_read")),
+            py_thousands(int_of(&watcher, "files"))
+        ),
+        Some("correcting") => "correcting stored totals".to_owned(),
+        Some(_) => "running".to_owned(),
     };
-    out.push_str(&format!("  Watcher:       {state}\n"));
-    if let Some(value) = watcher
-        .get("events_in_last_cycle")
-        .filter(|value| **value != Value::Null)
-    {
-        out.push_str(&format!(
-            "                 last cycle: {} events processed\n",
-            py_thousands(value.as_i64().unwrap_or(0))
-        ));
-    }
-    if let Some(value) = watcher
+    let pid = watcher
         .get("lock_held_by")
-        .filter(|value| **value != Value::Null)
-    {
-        out.push_str(&format!(
-            "                 lock held by PID {}\n",
-            py_scalar(value)
-        ));
-    }
+        .and_then(Value::as_i64)
+        .map_or_else(String::new, |pid| format!(" (PID {pid})"));
+    out.push_str(&format!("  Watcher:       {state}{pid}\n"));
 
-    // ── the footer, printed only when there IS lag ────────────────────────────
-    let lag = int_of(payload, "lag_seconds");
-    if lag != 0 {
-        out.push('\n');
+    let behind = int_of(payload, "events_behind");
+    if behind != 0 {
         out.push_str(&format!(
-            "  Lag (events behind marts): {}\n",
-            py_thousands(lag)
+            "\n  Events not in the summaries yet: {}\n",
+            py_thousands(behind)
         ));
     }
     out
@@ -423,8 +395,8 @@ mod tests {
 
     fn empty_payload() -> Value {
         json!({
-            "watcher": {"enabled": true, "running": "unknown", "last_refresh_ts": null,
-                        "seconds_since_refresh": null, "events_in_last_cycle": null,
+            "watcher": {"running": false, "doing": null, "files_read": null, "files": null,
+                        "last_refresh_ts": null, "seconds_since_refresh": null,
                         "lock_held_by": null},
             "marts": {
                 "daily": {"watermark": 0, "row_count": 0, "last_refresh_ts": null},
@@ -436,8 +408,8 @@ mod tests {
             "events": {"total": 0, "max_id": 0, "by_provider": {}, "by_cost_source": {}},
             "coverage": {"projects": 0, "projects_with_mart": 0, "projects_without_mart": 0,
                          "projects_without_mart_sample": []},
-            "lag_seconds": 0,
-            "health": "live",
+            "events_behind": 0,
+            "health": "stale",
             "current_job": null,
             "last_job": null,
         })
@@ -448,7 +420,7 @@ mod tests {
         assert_eq!(
             render_etl_status_text(&empty_payload()),
             concat!(
-                "ETL pipeline — live (no refresh observed)\n",
+                "ETL pipeline — stale (no refresh observed)\n",
                 "\n",
                 "  Events:        0 total (0 max id)\n",
                 "\n",
@@ -459,7 +431,7 @@ mod tests {
                 "                 provider_day=0 rows       (watermark 0, fresh)\n",
                 "                 model_day=0 rows          (watermark 0, fresh)\n",
                 "\n",
-                "  Watcher:       state unknown (no live handle — server not running?)\n",
+                "  Watcher:       not running (`stax start` runs it)\n",
             )
         );
     }
@@ -541,20 +513,29 @@ mod tests {
     }
 
     #[test]
-    fn the_watcher_line_has_four_states_and_enabled_wins() {
-        let mut payload = empty_payload();
-        payload["watcher"]["enabled"] = json!(false);
-        assert!(
-            render_etl_status_text(&payload)
-                .contains("  Watcher:       disabled (STAXTRACE_DISABLE_WATCHER=1)\n"),
-            "disabled beats a `running` of any value"
+    fn the_watcher_line_says_what_it_is_doing() {
+        let line = |watcher: Value| {
+            let mut payload = empty_payload();
+            payload["watcher"] = watcher;
+            let text = render_etl_status_text(&payload);
+            let line = text.lines().find(|line| line.contains("Watcher:"));
+            line.unwrap().trim_start().to_owned()
+        };
+        assert_eq!(
+            line(json!({"running": true, "doing": "watching", "lock_held_by": 4242})),
+            "Watcher:       running (PID 4242)"
         );
-
-        payload["watcher"]["enabled"] = json!(true);
-        payload["watcher"]["running"] = json!(true);
-        assert!(render_etl_status_text(&payload).contains("  Watcher:       running\n"));
-        payload["watcher"]["running"] = json!(false);
-        assert!(render_etl_status_text(&payload).contains("  Watcher:       stopped\n"));
+        assert_eq!(
+            line(
+                json!({"running": true, "doing": "reading", "files_read": 1234,
+                        "files": 9368, "lock_held_by": 4242})
+            ),
+            "Watcher:       reading sessions, 1,234 of 9,368 files (PID 4242)"
+        );
+        assert_eq!(
+            line(json!({"running": true, "doing": "correcting", "lock_held_by": null})),
+            "Watcher:       correcting stored totals"
+        );
     }
 
     #[test]
@@ -565,21 +546,17 @@ mod tests {
         payload["watcher"]["seconds_since_refresh"] = json!(0);
         assert!(
             render_etl_status_text(&payload)
-                .starts_with("ETL pipeline — live (last refresh 0s ago)\n")
+                .starts_with("ETL pipeline — stale (last refresh 0s ago)\n")
         );
     }
 
     #[test]
-    fn the_lag_footer_and_the_two_optional_watcher_lines() {
+    fn events_the_summaries_lack_are_the_last_line() {
         let mut payload = empty_payload();
-        payload["lag_seconds"] = json!(12345);
-        payload["watcher"]["events_in_last_cycle"] = json!(9000);
-        payload["watcher"]["lock_held_by"] = json!(4242);
+        payload["events_behind"] = json!(12345);
         let text = render_etl_status_text(&payload);
-        assert!(text.contains("                 last cycle: 9,000 events processed\n"));
-        assert!(text.contains("                 lock held by PID 4242\n"));
         assert!(
-            text.ends_with("\n  Lag (events behind marts): 12,345\n"),
+            text.ends_with("\n\n  Events not in the summaries yet: 12,345\n"),
             "{text}"
         );
     }

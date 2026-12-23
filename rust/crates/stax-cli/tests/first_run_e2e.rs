@@ -130,7 +130,7 @@ fn a_report_leaves_reading_to_the_dashboard() {
     let home = Home::new("dashboard");
     home.stax(&["report", "--no-auto-ingest"]);
     let lock = home.0.join(".staxtrace/server.lock");
-    let held = stax_etl::ingest::lock::acquire_watcher_lock(&lock).expect("nobody has it");
+    let held = stax_etl::ingest::lock::acquire(&lock).expect("nobody has it");
     assert_eq!(home.messages(&["--ingest"]), 0);
     drop(held);
     assert_eq!(home.messages(&["--ingest"]), 3);

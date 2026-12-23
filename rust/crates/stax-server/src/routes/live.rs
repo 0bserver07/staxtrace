@@ -104,8 +104,9 @@ use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_core::Stream;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use stax_core::queries::pytime;
+use stax_etl::ingest::lock;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -199,29 +200,14 @@ async fn get_live_stats(State(state): State<AppState>, RawQuery(raw): RawQuery) 
         Ok(Err(_)) | Err(_) => return internal_server_error(),
     };
 
-    // `snap["watcher"] = {"running": _watcher_running()}` — assigned AFTER the
-    // snapshot returns, so it is the FOURTH key, not part of `snapshot()`'s
-    // literal.
-    if let Value::Object(map) = &mut snapshot {
-        map.insert("watcher".to_owned(), watcher_state());
-    }
+    snapshot["watcher"] = watcher_state(&state);
     JsonBody::ok(snapshot).into_response()
 }
 
-/// `_watcher_running()` — `True` / `False` / `"unknown"`.
-///
-/// `deps.watcher_handle` is the ingest watcher thread's handle. This server has
-/// no watcher at all, so the handle is permanently absent and the answer is
-/// permanently the STRING `"unknown"` — which is also what the Python reference
-/// answers under the differ, because the harness boots it with
-/// `STACKUNDERFLOW_DISABLE_WATCHER=1`. The two agree on the shared home for
-/// different reasons, and that is worth writing down rather than discovering
-/// later: a Python server started *without* `--no-watcher` answers the BOOL
-/// `true` here and this port would then be wrong.
-fn watcher_state() -> Value {
-    let mut obj = Map::new();
-    obj.insert("running".to_owned(), Value::from("unknown"));
-    Value::Object(obj)
+/// Whether somebody reads new sessions into the store.
+fn watcher_state(state: &AppState) -> Value {
+    let lock = state.store_path().with_file_name(lock::FILE_NAME);
+    json!({"running": lock::reader(&lock).is_some()})
 }
 
 /// Wrap an `anyhow` connect failure so it can ride the service error type.
@@ -264,14 +250,14 @@ pub fn stream_id(event_id: i64, tool_call_id: i64) -> String {
 /// Emitted on connect so the UI can drop its "connecting…" banner and surface
 /// "watcher not running" without a second call to `/api/etl/status`.
 #[must_use]
-pub fn ready_frame(seed_event_id: i64, seed_tool_id: i64, now_iso: &str) -> String {
+pub fn ready_frame(seed_event_id: i64, seed_tool_id: i64, watcher: Value, now_iso: &str) -> String {
     let mut watermarks = Map::new();
     watermarks.insert("event_id".to_owned(), Value::from(seed_event_id));
     watermarks.insert("tool_call_id".to_owned(), Value::from(seed_tool_id));
 
     let mut inner = Map::new();
     inner.insert("watermarks".to_owned(), Value::Object(watermarks));
-    inner.insert("watcher".to_owned(), watcher_state());
+    inner.insert("watcher".to_owned(), watcher);
     inner.insert(
         "burn_interval_seconds".to_owned(),
         Value::from(BURN_INTERVAL_SECONDS),
@@ -510,6 +496,7 @@ async fn stream_loop(state: AppState, tz_offset: i64, tx: mpsc::Sender<String>) 
     let ready = ready_frame(
         seed_event_id,
         seed_tool_id,
+        watcher_state(&state),
         &pytime::isoformat_utc(pytime::now_micros()),
     );
     if tx.send(ready).await.is_err() {
@@ -595,21 +582,25 @@ mod tests {
         // Recorded in `parity/SSE-PROBE-d.md` off the Python server on the
         // shared home, watermarks and all. The only substitution is the
         // timestamp, which is a clock read on both sides.
-        let frame = ready_frame(231_639, 118_537, "2026-07-31T20:33:41.248627+00:00");
+        let frame = ready_frame(
+            231_639,
+            118_537,
+            json!({"running": true}),
+            "2026-07-31T20:33:41.248627+00:00",
+        );
         assert_eq!(
             frame,
             "event: ready\n\
              id: 231639:118537\n\
              data: {\"type\": \"ready\", \"ts\": \"2026-07-31T20:33:41.248627+00:00\", \
              \"payload\": {\"watermarks\": {\"event_id\": 231639, \"tool_call_id\": 118537}, \
-             \"watcher\": {\"running\": \"unknown\"}, \"burn_interval_seconds\": 5.0}}\n\n"
+             \"watcher\": {\"running\": true}, \"burn_interval_seconds\": 5.0}}\n\n"
         );
-        // Four things the recording pins, spelled out so a regression names
-        // itself: the `id:` line, the `", "` / `": "` separators, the STRING
-        // `"unknown"`, and the FLOAT `5.0`.
+        // Three things the recording pins, spelled out so a regression names
+        // itself: the `id:` line, the `", "` / `": "` separators, and the FLOAT
+        // `5.0`.
         assert!(frame.contains("\nid: 231639:118537\n"));
         assert!(frame.contains("\"type\": \"ready\""));
-        assert!(frame.contains("\"running\": \"unknown\""));
         assert!(frame.contains("\"burn_interval_seconds\": 5.0"));
         assert!(frame.ends_with("\n\n"));
     }
@@ -902,7 +893,7 @@ mod tests {
         // `watcher` is LAST — a port that built all four in one literal would
         // put it wherever the literal said.
         assert!(body.starts_with("{\"burn\":{"));
-        assert!(body.ends_with(",\"watcher\":{\"running\":\"unknown\"}}"));
+        assert!(body.ends_with(",\"watcher\":{\"running\":false}}"));
         // The HTTP body is the COMPACT layout, unlike the SSE frames above.
         assert!(body.contains("\"window_minutes\":5"));
         assert!(body.contains("\"tool_latency\":[]"));
@@ -987,7 +978,7 @@ mod tests {
         let first = next_frame(&mut stream).await;
         assert!(first.starts_with("event: ready\nid: 0:0\ndata: {\"type\": \"ready\", \"ts\": \""));
         assert!(first.contains("\"watermarks\": {\"event_id\": 0, \"tool_call_id\": 0}"));
-        assert!(first.contains("\"watcher\": {\"running\": \"unknown\"}"));
+        assert!(first.contains("\"watcher\": {\"running\": false}"));
         assert!(first.contains("\"burn_interval_seconds\": 5.0"));
         assert!(first.ends_with("}}\n\n"));
 

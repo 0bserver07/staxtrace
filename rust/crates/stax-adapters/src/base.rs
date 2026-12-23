@@ -280,6 +280,19 @@ pub trait SourceAdapter {
     /// missing root; the Rust signature makes it impossible to do otherwise.
     fn enumerate(&self) -> Vec<SessionRef>;
 
+    /// The sessions kept in `files`, which are the ones to read when those change.
+    /// The paths come without symbolic links.
+    ///
+    /// The default looks through all there are. Where the path alone tells, an
+    /// adapter should say so: this is asked each time a log grows, and there can
+    /// be thousands of others.
+    fn sessions_in(&self, files: &[PathBuf]) -> Vec<SessionRef> {
+        let resolve = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let mut sessions = self.enumerate();
+        sessions.retain(|session| files.contains(&resolve(&session.file_path)));
+        sessions
+    }
+
     /// Stream records from `session`, strictly past `since_offset`.
     ///
     /// `since_offset == 0` means "fresh read, yield everything"; any other value

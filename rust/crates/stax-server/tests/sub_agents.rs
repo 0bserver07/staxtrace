@@ -123,7 +123,7 @@ fn state(home: &std::path::Path) -> AppState {
     let adapters: [Box<dyn SourceAdapter>; 1] = [Box::new(ClaudeAdapter::with_home(home))];
     let ctx = NormalizeContext::new(PricingEngine::embedded());
     let clock = FixedClock::new(0.0, "2026-12-02T00:00:00Z");
-    let report = ingest_changed(&conn, &adapters, &ctx, &clock).unwrap();
+    let report = ingest_changed(&conn, &adapters, &ctx, &clock, &mut |_, _| {}).unwrap();
     assert_eq!((report.counts[0].1, report.events_inserted), (10, 5));
     let assets = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
     AppState::new(store, assets, Config::default())
