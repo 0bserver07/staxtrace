@@ -675,17 +675,16 @@ pub(super) fn index_error(slug: &str, message: &str) -> Value {
     Value::Object(obj)
 }
 
-/// `for pid in ids: msgs, _ = get_project_stats(conn, project_id=pid); merged.extend(msgs)`.
+/// `for pid in ids: merged.extend(project_messages(conn, pid))`.
 ///
 /// One call **per project id**, concatenated — not one call with the id list.
-/// The two are not the same: `build_enriched_dataset` dedups and sorts within a
+/// The two are not the same: `project_messages` dedups and sorts within a
 /// call, so a single multi-id call would interleave two providers' messages
 /// where Python appends one provider's block after the other's.
 pub(super) fn merged_messages(conn: &Connection, ids: &[i64]) -> anyhow::Result<Vec<Value>> {
     let mut merged: Vec<Value> = Vec::new();
     for id in ids {
-        let (messages, _stats) = stax_etl::stats::dataset::get_project_stats(conn, &[*id], 0)?;
-        merged.extend(messages);
+        merged.extend(stax_etl::stats::dataset::project_messages(conn, &[*id])?);
     }
     Ok(merged)
 }

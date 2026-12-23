@@ -68,6 +68,7 @@
 //!   connection's drop performs anyway.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -420,6 +421,155 @@ struct JsonlTeam {
 /// deleted-config fallback, keyed by the worker's own session id.
 pub type WorkerMap = BTreeMap<String, (String, String)>;
 
+/// What one transcript says about teams, in the order it says it.
+#[derive(Debug, Default)]
+struct Transcript {
+    /// The first thing a user said in it.
+    first_user_text: Option<String>,
+    calls: Vec<TeamCall>,
+}
+
+#[derive(Debug)]
+enum TeamCall {
+    /// `TeamCreate`.
+    Create {
+        team: String,
+        description: Option<String>,
+        at: String,
+    },
+    /// `Agent`, for a named member of a team.
+    Agent {
+        team: String,
+        member: MemberRecord,
+        at: String,
+    },
+}
+
+/// What a transcript that cannot be read costs the walk.
+enum Unread {
+    /// That file.
+    File,
+    /// All of it: the reference has no handler for it.
+    Everything,
+}
+
+/// Read a transcript a line at a time. They grow to hundreds of megabytes, and
+/// nearly none of it is about teams.
+fn read_transcript(path: &Path) -> std::result::Result<Transcript, Unread> {
+    let file = std::fs::File::open(path).map_err(|_| Unread::File)?;
+    let mut reader = BufReader::new(file);
+    let mut found = Transcript::default();
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        let read = reader.read_until(b'\n', &mut bytes);
+        if read.map_err(|_| Unread::File)? == 0 {
+            return Ok(found);
+        }
+        let line = std::str::from_utf8(&bytes).map_err(|_| Unread::Everything)?;
+        // `str.splitlines()` also splits on \r, \v, \f, \x1c-\x1e, \x85 and
+        // the two Unicode separators; a JSONL line containing any of those
+        // raw would already have failed `json.loads`, so the cheap split is
+        // equivalent here. The trailing `\r` of a CRLF file is left on the
+        // line by neither: `splitlines` strips it, and `json.loads` ignores
+        // trailing whitespace.
+        if line.trim().is_empty() {
+            continue;
+        }
+        // The reference's pre-filter, transcribed exactly — it is what keeps
+        // this walk from `json.loads`-ing a gigabyte.
+        let about_teams = line.contains("\"TeamCreate\"") || line.contains("\"Agent\"");
+        let first_words = found.first_user_text.is_none() && line.contains("\"user\"");
+        if !about_teams && !first_words {
+            continue;
+        }
+        let Some(rec) = pyloads::loads(Some(line)) else {
+            continue; // `except Exception: continue`
+        };
+        match get(&rec, "type").and_then(Value::as_str) {
+            Some("user") if found.first_user_text.is_none() => {
+                found.first_user_text = user_text(&rec)?.filter(|text| !text.trim().is_empty());
+            }
+            Some("assistant") => found.calls.extend(team_calls(&rec)),
+            _ => {}
+        }
+    }
+}
+
+/// The text of a user line.
+fn user_text(rec: &Value) -> std::result::Result<Option<String>, Unread> {
+    match get(rec, "message").and_then(|m| get(m, "content")) {
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(Value::Array(blocks)) => {
+            let mut parts: Vec<&str> = Vec::new();
+            for block in blocks {
+                if block.is_object() && get(block, "type").and_then(Value::as_str) == Some("text") {
+                    // `blk.get("text", "")` — a non-string `text` would raise in
+                    // `"\n".join`; the reference would crash the whole walk, so a
+                    // non-string is the abandon path, not a coerced value.
+                    parts.push(match get(block, "text") {
+                        None => "",
+                        Some(Value::String(value)) => value,
+                        Some(_) => return Err(Unread::Everything),
+                    });
+                }
+            }
+            Ok(Some(parts.join("\n")))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The team calls of an assistant line.
+fn team_calls(rec: &Value) -> Vec<TeamCall> {
+    let content = get(rec, "message").and_then(|m| get(m, "content"));
+    let blocks = content.and_then(Value::as_array);
+    let at = get(rec, "timestamp")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    blocks
+        .into_iter()
+        .flatten()
+        .filter(|block| {
+            block.is_object() && get(block, "type").and_then(Value::as_str) == Some("tool_use")
+        })
+        .filter_map(|block| {
+            let input = get(block, "input");
+            let text = |key: &str| {
+                let value = input.and_then(|input| get(input, key));
+                value.and_then(Value::as_str).map(ToString::to_string)
+            };
+            let named = |key: &str| text(key).filter(|name| !name.is_empty());
+            match get(block, "name").and_then(Value::as_str) {
+                Some("TeamCreate") => Some(TeamCall::Create {
+                    team: named("team_name")?,
+                    description: text("description"),
+                    at: at.to_string(),
+                }),
+                // The reference `continue`s on Explore agents — they are
+                // read-only fan-out, not team members.
+                Some("Agent") if text("subagent_type").as_deref() != Some("Explore") => {
+                    let name = named("name")?;
+                    Some(TeamCall::Agent {
+                        team: named("team_name")?,
+                        member: MemberRecord {
+                            agent_id: name.clone(),
+                            name,
+                            agent_type: text("subagent_type"),
+                            model: None,
+                            cwd: None,
+                            is_lead: false,
+                            prompt: text("prompt"),
+                        },
+                        at: at.to_string(),
+                    })
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// Reconstruct [`TeamRecord`]s by parsing tool-use blocks in session JSONLs.
 ///
 /// Returns the synthetic teams (one per team name that some `TeamCreate`
@@ -468,170 +618,39 @@ pub fn discover_teams_from_jsonl(claude_root: &Path) -> Option<(Vec<TeamRecord>,
 
         // `except OSError: continue` covers the read; the decode does not have a
         // handler at all, and its failure abandons everything (module header).
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
+        let transcript = match read_transcript(&path) {
+            Ok(transcript) => transcript,
+            Err(Unread::File) => continue,
+            Err(Unread::Everything) => return None,
         };
-        let text = String::from_utf8(bytes).ok()?;
-
-        let mut first_user_text: Option<String> = None;
-        for line in text.split('\n') {
-            // `str.splitlines()` also splits on \r, \v, \f, \x1c-\x1e, \x85 and
-            // the two Unicode separators; a JSONL line containing any of those
-            // raw would already have failed `json.loads`, so the cheap split is
-            // equivalent here. The trailing `\r` of a CRLF file is left on the
-            // line by neither: `splitlines` strips it, and `json.loads` ignores
-            // trailing whitespace.
-            if line.trim().is_empty() {
-                continue;
-            }
-            // The reference's pre-filter, transcribed exactly — it is what keeps
-            // this walk from `json.loads`-ing a gigabyte.
-            if first_user_text.is_some() {
-                if !line.contains("\"TeamCreate\"") && !line.contains("\"Agent\"") {
-                    continue;
+        for call in transcript.calls {
+            match call {
+                // `setdefault` — the FIRST TeamCreate for a name owns the lead
+                // session; a later one changes nothing.
+                TeamCall::Create {
+                    team,
+                    description,
+                    at,
+                } => {
+                    teams_data.entry(team).or_insert(JsonlTeam {
+                        lead_session_id: Some(session_id.clone()),
+                        description,
+                        created_ts: at,
+                        members: BTreeMap::new(),
+                    });
                 }
-            } else if !line.contains("\"user\"")
-                && !line.contains("\"TeamCreate\"")
-                && !line.contains("\"Agent\"")
-            {
-                continue;
-            }
-
-            let Some(rec) = pyloads::loads(Some(line)) else {
-                continue; // `except Exception: continue`
-            };
-            let record_type = get(&rec, "type").and_then(Value::as_str);
-
-            if record_type == Some("user") && first_user_text.is_none() {
-                let message = get(&rec, "message");
-                let content = message.and_then(|m| get(m, "content"));
-                match content {
-                    Some(Value::String(text)) => {
-                        if !text.trim().is_empty() {
-                            first_user_text = Some(text.clone());
-                        }
-                    }
-                    Some(Value::Array(blocks)) => {
-                        let mut parts: Vec<String> = Vec::new();
-                        for block in blocks {
-                            if block.is_object()
-                                && get(block, "type").and_then(Value::as_str) == Some("text")
-                            {
-                                // `blk.get("text", "")` — a non-string `text`
-                                // would raise in `"\n".join`; the reference
-                                // would crash the whole walk, so a non-string is
-                                // the abandon path, not a coerced value.
-                                match get(block, "text") {
-                                    None => parts.push(String::new()),
-                                    Some(Value::String(value)) => parts.push(value.clone()),
-                                    Some(_) => return None,
-                                }
-                            }
-                        }
-                        let concatenated = parts.join("\n");
-                        if !concatenated.trim().is_empty() {
-                            first_user_text = Some(concatenated);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            if record_type == Some("assistant") {
-                let content = get(&rec, "message").and_then(|m| get(m, "content"));
-                let Some(Value::Array(blocks)) = content else {
-                    continue;
-                };
-                for block in blocks {
-                    if !block.is_object()
-                        || get(block, "type").and_then(Value::as_str) != Some("tool_use")
-                    {
-                        continue;
-                    }
-                    let name = get(block, "name").and_then(Value::as_str);
-                    let input = get(block, "input");
-                    let team_name = input
-                        .and_then(|inp| get(inp, "team_name"))
-                        .and_then(Value::as_str);
-                    match name {
-                        Some("TeamCreate") => {
-                            let Some(team_name) = team_name.filter(|name| !name.is_empty()) else {
-                                continue;
-                            };
-                            let created_ts = get(&rec, "timestamp")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            // `setdefault` — the FIRST TeamCreate for a name
-                            // owns the lead session; a later one changes nothing.
-                            teams_data
-                                .entry(team_name.to_string())
-                                .or_insert(JsonlTeam {
-                                    lead_session_id: Some(session_id.clone()),
-                                    description: input
-                                        .and_then(|inp| get(inp, "description"))
-                                        .and_then(Value::as_str)
-                                        .map(std::string::ToString::to_string),
-                                    created_ts,
-                                    members: BTreeMap::new(),
-                                });
-                        }
-                        Some("Agent") => {
-                            let member_name = input
-                                .and_then(|inp| get(inp, "name"))
-                                .and_then(Value::as_str);
-                            let subagent_type = input
-                                .and_then(|inp| get(inp, "subagent_type"))
-                                .and_then(Value::as_str);
-                            // The reference `continue`s on Explore agents — they
-                            // are read-only fan-out, not team members.
-                            if subagent_type == Some("Explore") {
-                                continue;
-                            }
-                            let (Some(team_name), Some(member_name)) = (
-                                team_name.filter(|name| !name.is_empty()),
-                                member_name.filter(|name| !name.is_empty()),
-                            ) else {
-                                continue;
-                            };
-                            let prompt = input
-                                .and_then(|inp| get(inp, "prompt"))
-                                .and_then(Value::as_str)
-                                .map(std::string::ToString::to_string);
-                            let entry =
-                                teams_data.entry(team_name.to_string()).or_insert_with(|| {
-                                    JsonlTeam {
-                                        lead_session_id: None,
-                                        description: None,
-                                        created_ts: get(&rec, "timestamp")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("")
-                                            .to_string(),
-                                        members: BTreeMap::new(),
-                                    }
-                                });
-                            // Plain assignment, NOT setdefault: the last `Agent`
-                            // call for a member name owns its prompt.
-                            entry.members.insert(
-                                member_name.to_string(),
-                                MemberRecord {
-                                    agent_id: member_name.to_string(),
-                                    name: member_name.to_string(),
-                                    agent_type: subagent_type.map(std::string::ToString::to_string),
-                                    model: None,
-                                    cwd: None,
-                                    is_lead: false,
-                                    prompt,
-                                },
-                            );
-                        }
-                        _ => {}
-                    }
+                // Plain assignment, NOT setdefault: the last `Agent` call for a
+                // member name owns its prompt.
+                TeamCall::Agent { team, member, at } => {
+                    let team = teams_data.entry(team).or_insert_with(|| JsonlTeam {
+                        created_ts: at,
+                        ..JsonlTeam::default()
+                    });
+                    team.members.insert(member.name.clone(), member);
                 }
             }
         }
-
-        if let Some(first_user_text) = first_user_text
+        if let Some(first_user_text) = transcript.first_user_text
             && let Some((teammate_name, team_name)) = builder_match(&first_user_text)
         {
             worker_map.insert(

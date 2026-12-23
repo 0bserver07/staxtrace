@@ -236,14 +236,8 @@ fn compute_stats(state: &AppState, log_path: &str, tz_offset: i64) -> Result<Val
         },
         |err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         |tz_offset| {
-            stax_etl::stats::dataset::get_project_stats_with(
-                &conn,
-                &project_ids,
-                tz_offset,
-                &engine,
-            )
-            .map(|(_messages, stats)| stats)
-            .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+            stax_etl::stats::dataset::project_stats(&conn, &project_ids, tz_offset, &engine)
+                .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
         },
     )
 }
@@ -1893,7 +1887,7 @@ fn project_messages_page(
     let mut dataset = stax_etl::stats::enricher::build_detailed(tagged);
     // `EnrichedDataset(records=records, interactions=[], sessions={})`.
     dataset.interactions.clear();
-    Ok(stax_etl::stats::formatter::to_dicts(&dataset, None))
+    Ok(stax_etl::stats::formatter::to_dicts(dataset, None))
 }
 
 // ── GET /api/messages/summary ────────────────────────────────────────────────
@@ -1925,13 +1919,8 @@ fn summarise_messages(state: &AppState, log_path: &str) -> Result<Value, HttpErr
         return messages_summary_from_marts(&conn, &project_ids).map_err(sql_500);
     }
 
-    // The slow path runs the whole pipeline — including an `aggregator.summarise`
-    // whose result this route then DISCARDS. Ported as written: the discard is
-    // free here, and narrowing it would change which rows the classifier sees.
-    let engine = crate::pricing::engine(&conn, state.package_dir()).map_err(|err| any_500(&err))?;
-    let (messages, _stats) =
-        stax_etl::stats::dataset::get_project_stats_with(&conn, &project_ids, 0, &engine)
-            .map_err(|err| any_500(&err))?;
+    let messages = stax_etl::stats::dataset::project_messages(&conn, &project_ids)
+        .map_err(|err| any_500(&err))?;
     Ok(messages_api::get_messages_summary(&messages))
 }
 

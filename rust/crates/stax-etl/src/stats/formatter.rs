@@ -15,73 +15,75 @@
 //! hashing — and, unlike `id()`, it cannot be confused by a record that was
 //! cloned.
 
+use std::sync::Arc;
+
 use serde_json::{Map, Value};
 
-use super::enricher::{EnrichedDataset, Record};
+use super::enricher::{EnrichedDataset, Record, ToolRef};
 
 /// `formatter.to_dicts` — the message list, sorted by timestamp.
 ///
 /// `limit` is applied AFTER the sort, exactly as Python applies it.
+///
+/// Takes the dataset: each record's text moves into its message, so the two are
+/// never in memory together.
 #[must_use]
-pub fn to_dicts(ds: &EnrichedDataset, limit: Option<usize>) -> Vec<Value> {
+pub fn to_dicts(ds: EnrichedDataset, limit: Option<usize>) -> Vec<Value> {
+    let EnrichedDataset {
+        records,
+        interactions,
+    } = ds;
     // `ix_by_cmd[id(ix.command)] = ix` — last interaction wins for a repeated
     // command index, which post-dedup cannot happen.
-    let mut ix_by_cmd: std::collections::HashMap<usize, usize> =
-        std::collections::HashMap::with_capacity(ds.interactions.len());
-    for (i, ix) in ds.interactions.iter().enumerate() {
-        ix_by_cmd.insert(ix.command, i);
-    }
+    let stamps: std::collections::HashMap<usize, (usize, Value, usize)> = interactions
+        .into_iter()
+        .map(|ix| (ix.command, (ix.tool_count, ix.model, ix.assistant_steps)))
+        .collect();
 
-    let mut dicts: Vec<(String, Value)> = Vec::with_capacity(ds.records.len());
-    for (i, rec) in ds.records.iter().enumerate() {
-        let mut d = record_to_dict(rec);
-        if let Some(&ix_idx) = ix_by_cmd.get(&i) {
-            let ix = &ds.interactions[ix_idx];
-            #[allow(clippy::cast_possible_wrap)]
-            d.insert(
-                "interaction_tool_count".into(),
-                (ix.tool_count as i64).into(),
-            );
-            d.insert("interaction_model".into(), ix.model.clone());
-            #[allow(clippy::cast_possible_wrap)]
-            d.insert(
-                "interaction_assistant_steps".into(),
-                (ix.assistant_steps as i64).into(),
-            );
-        }
-        // `key=lambda m: m["timestamp"] if m["timestamp"] else ""` — a falsy
-        // timestamp sorts as the empty string, which for our `String` field is
-        // the same value.
-        dicts.push((rec.timestamp.clone(), Value::Object(d)));
-    }
+    // `key=lambda m: m["timestamp"] if m["timestamp"] else ""` — a falsy
+    // timestamp sorts as the empty string, which for our `String` field is the
+    // same value. `list.sort` is stable, so equal timestamps keep their record
+    // order.
+    let mut records: Vec<(usize, Record)> = records.into_iter().enumerate().collect();
+    records.sort_by(|a, b| a.1.timestamp.cmp(&b.1.timestamp));
+    records.truncate(limit.unwrap_or(usize::MAX));
 
-    // `list.sort` is stable, so equal timestamps keep their record order.
-    dicts.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut out: Vec<Value> = dicts.into_iter().map(|(_, v)| v).collect();
-    if let Some(limit) = limit {
-        out.truncate(limit);
-    }
-    out
+    records
+        .into_iter()
+        .map(|(i, rec)| {
+            let mut d = record_to_dict(rec);
+            if let Some((tools, model, steps)) = stamps.get(&i) {
+                d.insert("interaction_tool_count".into(), (*tools).into());
+                d.insert("interaction_model".into(), model.clone());
+                d.insert("interaction_assistant_steps".into(), (*steps).into());
+            }
+            Value::Object(d)
+        })
+        .collect()
 }
 
 /// `formatter._record_to_dict`.
-fn record_to_dict(rec: &Record) -> Map<String, Value> {
+fn record_to_dict(rec: Record) -> Map<String, Value> {
+    let wire = rec.wire.map(|w| *w).unwrap_or_default();
     let mut d = Map::new();
-    d.insert("session_id".into(), Value::String(rec.session_id.clone()));
-    d.insert("type".into(), Value::String(rec.kind.clone()));
-    d.insert("timestamp".into(), Value::String(rec.timestamp.clone()));
-    d.insert("model".into(), rec.model.clone());
-    d.insert("content".into(), Value::String(rec.content.clone()));
-    d.insert("tools".into(), tools_to_json(rec));
+    d.insert(
+        "session_id".into(),
+        Value::String(rec.session_id.to_string()),
+    );
+    d.insert("type".into(), Value::String(rec.kind.to_string()));
+    d.insert("timestamp".into(), Value::String(rec.timestamp));
+    d.insert("model".into(), rec.model);
+    d.insert("content".into(), Value::String(rec.content));
+    d.insert("tools".into(), tools_to_json(rec.tools));
     d.insert("tokens".into(), rec.tokens.to_json());
-    d.insert("cwd".into(), rec.cwd.clone());
-    d.insert("uuid".into(), rec.uuid.clone());
-    d.insert("parent_uuid".into(), rec.parent_uuid.clone());
-    d.insert("is_sidechain".into(), rec.is_sidechain.clone());
+    d.insert("cwd".into(), wire.cwd);
+    d.insert("uuid".into(), wire.uuid);
+    d.insert("parent_uuid".into(), wire.parent_uuid);
+    d.insert("is_sidechain".into(), wire.is_sidechain);
     d.insert("has_tool_result".into(), Value::Bool(rec.has_tool_result));
     d.insert("error".into(), Value::Bool(rec.is_error));
     d.insert("is_interruption".into(), Value::Bool(rec.is_interruption));
-    d.insert("message_id".into(), rec.message_id.clone());
+    d.insert("message_id".into(), wire.message_id);
     d
 }
 
@@ -89,19 +91,19 @@ fn record_to_dict(rec: &Record) -> Map<String, Value> {
 /// order.
 ///
 /// A [`super::enricher::Detail::Lean`] record has no blocks, and the list comes
-/// out empty rather than as a run of placeholders. Nothing calls the formatter
-/// on a lean dataset (`get_project_stats` builds a detailed one); the branch
-/// exists so a future caller gets an empty list instead of a panic.
-fn tools_to_json(rec: &Record) -> Value {
+/// out empty rather than as a run of placeholders. Nothing formats one: the
+/// message list is built from [`super::enricher::Detail::Full`].
+fn tools_to_json(tools: Vec<ToolRef>) -> Value {
     Value::Array(
-        rec.tools
-            .iter()
-            .filter_map(|t| t.block.as_ref())
-            .map(|b| {
+        tools
+            .into_iter()
+            .filter_map(|t| t.block)
+            .map(|block| {
+                let block = Arc::unwrap_or_clone(block);
                 let mut m = Map::new();
-                m.insert("name".into(), b.name.clone());
-                m.insert("id".into(), b.id.clone());
-                m.insert("input".into(), b.input.clone());
+                m.insert("name".into(), block.name);
+                m.insert("id".into(), block.id);
+                m.insert("input".into(), block.input);
                 Value::Object(m)
             })
             .collect(),
@@ -134,7 +136,7 @@ mod tests {
                                      "content": [{"type": "tool_use", "id": "a",
                                                   "name": "Read", "input": {"p": 1}}]}})),
         ]));
-        let msgs = to_dicts(&ds, None);
+        let msgs = to_dicts(ds, None);
         assert_eq!(msgs.len(), 2);
 
         let cmd = msgs[0].as_object().expect("object");
@@ -186,7 +188,7 @@ mod tests {
             entry(json!({"type": "assistant", "timestamp": "", "uuid": "a"})),
             entry(json!({"type": "assistant", "timestamp": "t", "uuid": "c"})),
         ]));
-        let msgs = to_dicts(&ds, None);
+        let msgs = to_dicts(ds, None);
         let uuids: Vec<&str> = msgs
             .iter()
             .map(|m| m["uuid"].as_str().unwrap_or(""))
@@ -201,7 +203,7 @@ mod tests {
             entry(json!({"type": "assistant", "timestamp": "t9", "uuid": "late"})),
             entry(json!({"type": "assistant", "timestamp": "t1", "uuid": "early"})),
         ]));
-        let msgs = to_dicts(&ds, Some(1));
+        let msgs = to_dicts(ds, Some(1));
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0]["uuid"], json!("early"));
     }

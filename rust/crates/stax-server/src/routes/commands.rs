@@ -38,7 +38,8 @@ use stax_etl::pricing::costs::PricingEngine;
 // CPython's `sum()` over floats — one home, in the crate that owns the
 // CPython-numeric ports. This file used to carry a private copy.
 use stax_etl::stats::aggregator::neumaier_sum;
-use stax_etl::stats::enricher::{EnrichedDataset, Interaction, Record, TokenBag};
+use stax_etl::stats::dataset::{Window, load};
+use stax_etl::stats::enricher::{Detail, EnrichedDataset, Interaction, Record, TokenBag};
 
 use crate::currency::active_currency_payload;
 use crate::json::{HandlerResult, HttpError, JsonBody, join_failure, validation_422_field_only};
@@ -217,11 +218,11 @@ fn build_command_rows(state: &AppState, path: &str) -> Result<Option<Vec<Command
     let project_ids = project_ids_for(&conn, path)?;
     let engine = crate::pricing::engine(&conn, state.package_dir())
         .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    let built = stax_etl::stats::dataset::build_enriched_dataset(&conn, &project_ids)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    let Some((dataset, _log_dir)) = built else {
+    if project_ids.is_empty() {
         return Ok(None);
-    };
+    }
+    let dataset = load(&conn, &project_ids, Detail::Stats, Window::default())
+        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
     Ok(Some(
         dataset
             .interactions
@@ -242,7 +243,7 @@ fn interaction_to_command(
     // INSERTION-ordered and the compensated sum below walks it in that order.
     // A `HashMap` would randomise the summation order, which changes the last
     // ULP of `cost`, which is the default sort key.
-    let mut by_model_order: Vec<(String, String)> = Vec::new();
+    let mut by_model_order: Vec<(String, &'static str)> = Vec::new();
     let mut by_model: Vec<TokenBag> = Vec::new();
     let mut had_error = false;
     let mut models_used: HashSet<String> = HashSet::new();
@@ -264,7 +265,7 @@ fn interaction_to_command(
             && model != "N/A"
         {
             models_used.insert(model.clone());
-            let key = (model, record.speed.clone());
+            let key = (model, record.speed);
             match by_model_order.iter().position(|existing| existing == &key) {
                 Some(idx) => by_model[idx].add(&record.tokens),
                 None => {
@@ -304,7 +305,7 @@ fn interaction_to_command(
     let command = dataset.records.get(ix.command);
     CommandRow {
         interaction_id: ix.interaction_id.clone(),
-        session_id: ix.session_id.clone(),
+        session_id: ix.session_id.to_string(),
         timestamp: ix.start_time.clone(),
         prompt_preview: preview(command.map_or("", |rec| rec.content.as_str()), 200),
         cost,
@@ -595,14 +596,8 @@ fn tool_distribution(
         },
         |err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         |tz_offset| {
-            stax_etl::stats::dataset::get_project_stats_with(
-                &conn,
-                &project_ids,
-                tz_offset,
-                &engine,
-            )
-            .map(|(_messages, stats)| stats)
-            .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+            stax_etl::stats::dataset::project_stats(&conn, &project_ids, tz_offset, &engine)
+                .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
         },
     )?;
     drop(conn);

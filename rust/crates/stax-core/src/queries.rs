@@ -2406,31 +2406,34 @@ pub mod outcome {
     }
 
     /// `discovery._classify_outcome` — `(outcome, evidence, msg_id, confidence)`.
-    #[must_use]
-    pub fn classify_outcome(messages: &[MessageRow], anchor_idx: usize) -> OutcomeFields {
-        let anchor_id = messages.get(anchor_idx).map_or(0, |row| row.id);
-        let tail: Vec<&MessageRow> = messages
-            .iter()
-            .skip(anchor_idx + 1)
-            .filter(|row| !row.is_sidechain)
-            .collect();
-        if tail.is_empty() {
-            return OutcomeFields {
-                outcome: "uncertain".into(),
-                outcome_evidence:
-                    "action is the last recorded turn in the session — no follow-up to judge".into(),
-                outcome_msg_id: anchor_id,
-                outcome_confidence: CONF_NONE,
-            };
-        }
-
+    ///
+    /// `messages` are the action and what came after it, in order; `None` when
+    /// there are none. The first clear answer ends it, so nothing after that is
+    /// read: a session can go on for tens of thousands of messages.
+    ///
+    /// # Errors
+    /// The first one `messages` yields.
+    pub fn classify_outcome(
+        mut messages: impl Iterator<Item = rusqlite::Result<MessageRow>>,
+    ) -> rusqlite::Result<Option<OutcomeFields>> {
+        let Some(anchor_id) = messages.next().transpose()?.map(|row| row.id) else {
+            return Ok(None);
+        };
+        let mut followed = false;
+        let mut last_id = anchor_id;
         let mut user_turns_seen = 0usize;
         let mut last_user_id = anchor_id;
-        for row in tail {
+        for row in messages {
+            let row = row?;
+            last_id = row.id;
+            if row.is_sidechain {
+                continue;
+            }
+            followed = true;
             let role = row.role.to_lowercase();
             if role == "assistant" {
                 if let Some(command) = revert_command_in_tools(row.tools_json.as_deref()) {
-                    return OutcomeFields {
+                    return Ok(Some(OutcomeFields {
                         outcome: "reverted".into(),
                         outcome_evidence: format!(
                             "agent ran `{}` after the action",
@@ -2438,7 +2441,7 @@ pub mod outcome {
                         ),
                         outcome_msg_id: row.id,
                         outcome_confidence: CONF_TOOL_REVERT,
-                    };
+                    }));
                 }
                 continue;
             }
@@ -2470,31 +2473,40 @@ pub mod outcome {
                 "negative" => "failed",
                 _ => "worked",
             };
-            return OutcomeFields {
+            return Ok(Some(OutcomeFields {
                 outcome: outcome.into(),
                 outcome_evidence: format!("user wrote: '{excerpt}'"),
                 outcome_msg_id: row.id,
                 outcome_confidence: CONF_EXPLICIT,
-            };
+            }));
         }
 
+        if !followed {
+            return Ok(Some(OutcomeFields {
+                outcome: "uncertain".into(),
+                outcome_evidence:
+                    "action is the last recorded turn in the session — no follow-up to judge".into(),
+                outcome_msg_id: anchor_id,
+                outcome_confidence: CONF_NONE,
+            }));
+        }
         if user_turns_seen == 0 {
-            return OutcomeFields {
+            return Ok(Some(OutcomeFields {
                 outcome: "worked".into(),
                 outcome_evidence:
                     "session continued after the action with no user complaint or revert".into(),
-                outcome_msg_id: messages.last().map_or(anchor_id, |row| row.id),
+                outcome_msg_id: last_id,
                 outcome_confidence: CONF_SILENCE,
-            };
+            }));
         }
-        OutcomeFields {
+        Ok(Some(OutcomeFields {
             outcome: "uncertain".into(),
             outcome_evidence: format!(
                 "{user_turns_seen} follow-up user turn(s) but none confirmed or rejected the action"
             ),
             outcome_msg_id: last_user_id,
             outcome_confidence: CONF_NONE,
-        }
+        }))
     }
 
     /// `discovery._outcome_matches_for` — the back half both outcome queries share.
@@ -2564,8 +2576,8 @@ pub mod outcome {
         )?;
         for (session_fk, mut session_match) in meta_rows {
             let anchor_seq = anchors.get(&session_fk).copied().unwrap_or(0);
-            let msg_rows = messages_stmt
-                .query_map(rusqlite::params![session_fk, anchor_seq], |row| {
+            let messages =
+                messages_stmt.query_map(rusqlite::params![session_fk, anchor_seq], |row| {
                     Ok(MessageRow {
                         id: row.get::<_, Option<i64>>(0)?.unwrap_or(0),
                         role: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
@@ -2573,12 +2585,10 @@ pub mod outcome {
                         tools_json: row.get::<_, Option<String>>(4)?,
                         is_sidechain: row.get::<_, Option<i64>>(5)?.unwrap_or(0) != 0,
                     })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            if msg_rows.is_empty() {
+                })?;
+            let Some(fields) = classify_outcome(messages)? else {
                 continue;
-            }
-            let fields = classify_outcome(&msg_rows, 0);
+            };
             if !wanted_outcomes.contains(&fields.outcome.as_str()) {
                 continue;
             }
@@ -3353,6 +3363,18 @@ struct FileCall {
     seq: i64,
 }
 
+/// The `+`s leave the index on the path as the only one to use. SQLite preferred
+/// the one on the tool, and read every edit in the store to find one file's.
+fn file_calls_sql(tools: usize) -> String {
+    format!(
+        "SELECT message_id, session_id FROM message_tool_mart \
+         WHERE (file_path = ? OR (file_path >= ? AND file_path < ?)) \
+           AND +ts >= ? AND +tool_name IN ({}) \
+         ORDER BY ts DESC, id DESC",
+        placeholders(tools)
+    )
+}
+
 /// The calls in `mode` that were given `resolved` or a file under it, newest
 /// first. `None` when the store keeps no record of single calls.
 ///
@@ -3382,13 +3404,7 @@ fn file_calls(
         Value::Text(since_iso.unwrap_or_default().to_owned()),
     ];
     params.extend(tools.iter().map(|name| Value::Text((*name).to_owned())));
-    let mut stmt = conn.prepare(&format!(
-        "SELECT message_id, session_id FROM message_tool_mart \
-         WHERE (file_path = ? OR (file_path >= ? AND file_path < ?)) \
-           AND ts >= ? AND tool_name IN ({}) \
-         ORDER BY ts DESC, id DESC",
-        placeholders(tools.len())
-    ))?;
+    let mut stmt = conn.prepare(&file_calls_sql(tools.len()))?;
     let calls = stmt
         .query_map(rusqlite::params_from_iter(params), |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
@@ -3611,37 +3627,26 @@ pub fn file_risk_summary(
             .len()
     };
 
-    // The Python helper re-enters `find_failure_modes_for_file` with the raw
-    // `since` (not the parsed ISO) and an unbounded limit.
-    let fail_mode = find_failure_modes_for_file(
+    let anchors = write_mode_anchors(conn, &resolved, since_iso.as_deref())?;
+    let judged = outcome::outcome_matches_for(
         conn,
-        &resolved,
-        since,
+        &anchors,
+        &["failed", "reverted", "worked"],
         0,
         outcome::DEFAULT_MIN_OUTCOME_CONFIDENCE,
     )?;
-    let reverted = fail_mode
-        .iter()
-        .filter(|m| m.outcome.as_ref().is_some_and(|o| o.outcome == "reverted"))
-        .count();
-    let failed = fail_mode
-        .iter()
-        .filter(|m| m.outcome.as_ref().is_some_and(|o| o.outcome == "failed"))
-        .count();
-
-    let anchors = write_mode_anchors(conn, &resolved, since_iso.as_deref())?;
-    let worked = outcome::outcome_matches_for(
-        conn,
-        &anchors,
-        &["worked"],
-        0,
-        outcome::DEFAULT_MIN_OUTCOME_CONFIDENCE,
-    )?
-    .len();
+    let was = |session: &SessionMatch, wanted: &str| {
+        session
+            .outcome
+            .as_ref()
+            .is_some_and(|fields| fields.outcome == wanted)
+    };
+    let count = |wanted: &str| judged.iter().filter(|m| was(m, wanted)).count();
+    let (reverted, failed, worked) = (count("reverted"), count("failed"), count("worked"));
 
     let mut recent: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for session_match in &fail_mode {
+    for session_match in judged.iter().filter(|m| !was(m, "worked")) {
         if seen.contains(&session_match.session_id) {
             continue;
         }
@@ -4444,6 +4449,13 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    /// What is made of an action and the messages after it.
+    fn judge(messages: &[outcome::MessageRow]) -> OutcomeFields {
+        outcome::classify_outcome(messages.iter().cloned().map(Ok))
+            .expect("no read can fail")
+            .expect("an action to judge")
     }
 
     /// The real schema, trimmed to the columns the discovery path reads.
@@ -5341,7 +5353,7 @@ mod tests {
     #[test]
     fn outcome_confidence_follows_the_reference_ladder() {
         let anchor_only = vec![message(1, "assistant", "", "[]", false)];
-        let fields = outcome::classify_outcome(&anchor_only, 0);
+        let fields = judge(&anchor_only);
         assert_eq!(fields.outcome, "uncertain");
         assert!((fields.outcome_confidence - 0.0).abs() < 1e-12);
 
@@ -5349,7 +5361,7 @@ mod tests {
             message(1, "assistant", "", "[]", false),
             message(2, "user", "that worked, thanks", "[]", false),
         ];
-        let fields = outcome::classify_outcome(&explicit, 0);
+        let fields = judge(&explicit);
         assert_eq!(fields.outcome, "worked");
         assert_eq!(fields.outcome_evidence, "user wrote: 'that worked, thanks'");
         assert!((fields.outcome_confidence - 0.8).abs() < 1e-12);
@@ -5364,7 +5376,7 @@ mod tests {
                 false,
             ),
         ];
-        let fields = outcome::classify_outcome(&tool_revert, 0);
+        let fields = judge(&tool_revert);
         assert_eq!(fields.outcome, "reverted");
         assert_eq!(
             fields.outcome_evidence,
@@ -5376,7 +5388,7 @@ mod tests {
             message(1, "assistant", "", "[]", false),
             message(2, "assistant", "still working", "[]", false),
         ];
-        let fields = outcome::classify_outcome(&silence, 0);
+        let fields = judge(&silence);
         assert_eq!(fields.outcome, "worked");
         assert!((fields.outcome_confidence - 0.3).abs() < 1e-12);
         assert_eq!(fields.outcome_msg_id, 2);
@@ -5386,7 +5398,7 @@ mod tests {
             message(1, "assistant", "", "[]", false),
             message(2, "user", "that broke", "[]", true),
         ];
-        let fields = outcome::classify_outcome(&sidechain_only, 0);
+        let fields = judge(&sidechain_only);
         assert_eq!(fields.outcome, "uncertain");
         assert_eq!(fields.outcome_msg_id, 1);
     }
@@ -5406,7 +5418,7 @@ mod tests {
                 false,
             ),
         ];
-        let fields = outcome::classify_outcome(&teammate, 0);
+        let fields = judge(&teammate);
         assert!(
             !fields.outcome_evidence.contains("user wrote"),
             "{}",
@@ -5427,7 +5439,7 @@ mod tests {
             ),
             message(3, "user", "that broke the build", "[]", false),
         ];
-        let fields = outcome::classify_outcome(&then_human, 0);
+        let fields = judge(&then_human);
         assert_eq!(fields.outcome, "failed");
         assert_eq!(fields.outcome_msg_id, 3);
 
@@ -5821,6 +5833,25 @@ mod tests {
         assert_eq!(clean.worked, 1);
         assert_eq!(clean.failed, 0);
         assert!(clean.recent_session_ids.is_empty());
+    }
+
+    #[test]
+    fn one_files_calls_are_looked_up_by_the_file() {
+        let conn = Connection::open_in_memory().expect("in memory");
+        crate::schema::apply(&conn).expect("the real schema");
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", file_calls_sql(3)))
+            .expect("prepares")
+            .query_map(
+                ["/a/b", "/a/b/", "/a/b0", "", "Edit", "Read", "Write"],
+                |r| r.get(3),
+            )
+            .expect("explains")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows");
+        let searches: Vec<&String> = plan.iter().filter(|p| p.contains("SEARCH")).collect();
+        assert_eq!(searches.len(), 2, "{plan:?}");
+        assert!(searches.iter().all(|p| p.contains("mart_file")), "{plan:?}");
     }
 
     /// What a real store looks like: `tools_json` is a list of names, and the

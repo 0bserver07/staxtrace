@@ -53,6 +53,7 @@ pub mod outcomes;
 pub mod pr_ci;
 pub mod pyraw;
 pub mod reindex;
+pub mod request_copies;
 pub mod search_index;
 pub mod teams;
 pub mod writer;
@@ -173,6 +174,19 @@ pub fn run_ingest(
     clock: &dyn Clock,
     reindex_config: &ReindexConfig<'_>,
 ) -> Result<IngestReport> {
+    let home = hooks::HookEnv::live();
+    run_ingest_in(conn, adapters, ctx, clock, reindex_config, home)
+}
+
+/// [`run_ingest`], with the folders the hooks read given.
+fn run_ingest_in(
+    conn: &Connection,
+    adapters: &[Box<dyn SourceAdapter>],
+    ctx: &NormalizeContext,
+    clock: &dyn Clock,
+    reindex_config: &ReindexConfig<'_>,
+    home: hooks::HookEnv,
+) -> Result<IngestReport> {
     let mut report = ingest_changed(conn, adapters, ctx, clock)?;
 
     let provider_names: Vec<&str> = adapters.iter().map(|a| a.name()).collect();
@@ -181,7 +195,7 @@ pub fn run_ingest(
         &provider_names,
         &hooks::HookEnv {
             touched: Some(report.touched_slugs.iter().cloned().collect()),
-            ..hooks::HookEnv::live()
+            ..home
         },
     ));
 
@@ -194,9 +208,9 @@ pub fn run_ingest(
 
 /// How long to leave between mart refreshes, as a multiple of what one took.
 ///
-/// A refresh re-reads every touched project whole, which on a large one takes
-/// tens of seconds. Waiting ten times as long keeps that under a tenth of the
-/// time, on a fast machine and a slow one.
+/// A refresh reads every message of a touched project the first time, which on a
+/// large one takes tens of seconds. Waiting ten times as long keeps that under a
+/// tenth of the time, on a fast machine and a slow one.
 pub(crate) const REST: u32 = 10;
 
 /// The file half of [`run_ingest`]: read every changed file and bring the marts
@@ -481,6 +495,19 @@ pub(crate) mod testdb;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`super::run_ingest`], away from the transcripts of whoever runs the
+    /// tests: the team hook reads all of them.
+    fn run_ingest(
+        conn: &Connection,
+        adapters: &[Box<dyn SourceAdapter>],
+        ctx: &NormalizeContext,
+        clock: &dyn Clock,
+        reindex_config: &ReindexConfig<'_>,
+    ) -> Result<IngestReport> {
+        let nowhere = hooks::HookEnv::rooted(std::env::temp_dir().join("stax-no-claude-home"));
+        run_ingest_in(conn, adapters, ctx, clock, reindex_config, nowhere)
+    }
 
     #[test]
     fn an_unchanged_file_is_skipped_and_a_grown_one_tail_reads() {

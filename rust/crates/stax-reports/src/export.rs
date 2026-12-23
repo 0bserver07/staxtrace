@@ -95,7 +95,9 @@ use stax_etl::pricing::RawTokens;
 use stax_etl::pricing::costs::PricingEngine;
 // `round_py` is Python's `round(x, n)`; this file used to carry a private copy
 // under the name below, which is kept so the call sites read unchanged.
-use stax_etl::stats::aggregator::{Neumaier, round_py as round_half_even};
+use stax_etl::stats::aggregator::{Neumaier, prompts, round_py as round_half_even};
+use stax_etl::stats::dataset::{Window, load};
+use stax_etl::stats::enricher::Detail;
 use stax_etl::stats::pytext::{is_py_space, py_char_prefix, py_lstrip, py_strip, py_truthy};
 
 use crate::scope::{Instant, Scope, parse_period};
@@ -364,7 +366,7 @@ pub fn build_period_export(
     let models = models_from_messages(conn, engine, since, until, provider, include, exclude)?;
 
     let (activities, tools, mcp_calls, shell) = if deep {
-        deep_breakdowns(conn, engine, scope, provider, include, exclude)?
+        deep_breakdowns(conn, scope, provider, include, exclude)?
     } else {
         (Vec::new(), Vec::new(), Vec::new(), Vec::new())
     };
@@ -908,15 +910,14 @@ fn models_from_messages(
 
 // ── internals: the deep (JSON-only) breakdowns ───────────────────────────────
 
-/// `_deep_breakdowns` — the whole aggregator pipeline, once per in-scope project.
+/// `_deep_breakdowns` — what the period's prompts were for and which tools
+/// answered them, over the messages inside `scope`.
 ///
-/// This is the expensive half of a JSON export and there is no cheaper shape
-/// available: the tool and command counts it wants live in
-/// `aggregator.summarise`'s output, which means reconstructing every `RawEntry`
-/// from `messages.raw_json` and running dedup → classify → enrich → aggregate
-/// for each candidate. On the maintainer's store that is minutes for
-/// `period=all` with no project filter. Python has the same cost; the fix (a
-/// mart-backed tool rollup) is a product change, not a port decision.
+/// Python ran the whole aggregator pipeline over each project's entire history
+/// here and reported its totals, so a "today" export listed every tool the
+/// project had ever used, and the three-period export read each project's
+/// history up to three times. Only the period's messages are read now, one
+/// project at a time, so the counts are the period's and the cost is too.
 ///
 /// A failure in one project is swallowed (`except Exception: continue`), so a
 /// single corrupt `raw_json` degrades that project's contribution to nothing
@@ -927,7 +928,6 @@ fn models_from_messages(
 )]
 fn deep_breakdowns(
     conn: &Connection,
-    engine: &PricingEngine,
     scope: &Scope,
     provider: Option<&str>,
     include: Option<&[String]>,
@@ -973,70 +973,35 @@ fn deep_breakdowns(
     let mut cmd_counts = Counter::default();
 
     for project_id in candidates {
-        // `queries.get_project_stats(conn, project_id=…)` — tz_offset defaults
-        // to 0 and the engine is INJECTED (§6b law 2: never `default_engine()`
-        // in a server path, DIV-056).
-        let Ok((_messages, stats)) =
-            stax_etl::stats::dataset::get_project_stats_with(conn, &[project_id], 0, engine)
-        else {
+        let window = Window {
+            since: scope.since.as_deref().filter(|s| !s.is_empty()),
+            until: scope.until.as_deref().filter(|s| !s.is_empty()),
+            first_id: None,
+        };
+        let Ok(dataset) = load(conn, &[project_id], Detail::Stats, window) else {
             continue;
         };
-        // `if not stats: continue` — an absent project returns `{}`, which is
-        // falsy.
-        if !py_truthy(&stats) {
-            continue;
-        }
 
-        // `stats.get("tools", {}) or {}` then `.get("usage_counts") or {}`.
-        if let Some(usage) = stats
-            .get("tools")
-            .and_then(Value::as_object)
-            .and_then(|tools| tools.get("usage_counts"))
-            .and_then(Value::as_object)
-        {
-            for (name, count) in usage {
-                // `int(n or 0)` — `null`, `0` and a missing value all give 0.
-                let count = count.as_i64().unwrap_or(0);
-                if name.starts_with("mcp__") {
-                    mcp_counts.incr(name, count);
-                } else if name == "Bash" {
-                    // Python parks this under a `__bash_total__` sentinel key in
-                    // a Counter it never reads any other key of — so it is a
-                    // scalar here, which is what it always was.
-                    bash_total += count;
-                } else {
-                    tool_counts.incr(name, count);
-                }
+        // `stats["tools"]["usage_counts"]`: a call each.
+        for tool in dataset.records.iter().flat_map(|r| &r.tools) {
+            let name = tool.name_key();
+            if name.starts_with("mcp__") {
+                mcp_counts.incr(&name, 1);
+            } else if name == "Bash" {
+                // Python parks this under a `__bash_total__` sentinel key in a
+                // Counter it never reads any other key of — so it is a scalar
+                // here, which is what it always was.
+                bash_total += 1;
+            } else {
+                tool_counts.incr(&name, 1);
             }
         }
-
-        let details = stats
-            .get("user_interactions")
-            .and_then(Value::as_object)
-            .and_then(|ui| ui.get("command_details"))
-            .and_then(Value::as_array);
-        for detail in details.into_iter().flatten() {
-            // `if d.get("is_interruption"): continue` — Python truthiness over
-            // whatever the key holds, absent included.
-            if detail.get("is_interruption").is_some_and(py_truthy) {
+        for prompt in prompts(&dataset) {
+            if prompt.is_interruption {
                 continue;
             }
-            // `(d.get("user_message") or "").strip()`.
-            let text = detail
-                .get("user_message")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let text = py_strip(text);
-            // NARROWING: Python calls `.lower()` on each element and would raise
-            // `AttributeError` on a non-string, taking the whole request with
-            // it. The aggregator only ever writes strings here, so a non-string
-            // is skipped rather than fabricating a 500 nothing can produce.
-            let tool_names: Vec<&str> = detail
-                .get("tool_names")
-                .and_then(Value::as_array)
-                .map(|names| names.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            cmd_counts.incr(&classify_activity(text, &tool_names), 1);
+            let tools: Vec<&str> = prompt.tools.iter().map(String::as_str).collect();
+            cmd_counts.incr(&classify_activity(py_strip(prompt.text), &tools), 1);
         }
     }
 
@@ -2264,5 +2229,66 @@ mod tests {
         let shallow = build_period_export(&conn, &engine(), &scope, None, None, None, false)
             .expect("payload");
         assert_eq!(shallow["activities"], Value::Array(Vec::new()));
+    }
+
+    #[test]
+    fn tools_and_activities_are_the_periods_own() {
+        let conn = seeded_store();
+        let (session, seq): (i64, i64) = conn
+            .query_row(
+                "SELECT session_fk, MAX(seq) FROM messages GROUP BY session_fk LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("a seeded session");
+        let mut next = seq;
+        let mut says = |time: &str, payload: &str| {
+            next += 1;
+            conn.execute(
+                "INSERT INTO messages (session_fk, seq, timestamp, role, raw_json) \
+                 VALUES (?, ?, ?, 'user', ?)",
+                rusqlite::params![session, next, time, payload],
+            )
+            .expect("insert");
+        };
+        let ask = r#"{"type":"human","message":{"role":"user","content":"please"}}"#;
+        let call = |tool: &str| {
+            format!(
+                r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"{tool}","name":"{tool}","input":{{}}}}]}}}}"#
+            )
+        };
+        let since = "2031-01-01T00:00:00+00:00";
+        says("2030-12-31T23:59:58+00:00", ask);
+        says("2030-12-31T23:59:59+00:00", &call("WebSearch"));
+        says(since, ask);
+        says("2031-01-01T00:00:01+00:00", &call("Edit"));
+        says("2031-01-01T00:00:02+00:00", &call("Bash"));
+        says("2031-01-01T00:00:03+00:00", &call("mcp__a__b"));
+
+        let scope = Scope {
+            since: Some(since.to_owned()),
+            until: None,
+            label: "test".to_owned(),
+        };
+        let out =
+            build_period_export(&conn, &engine(), &scope, None, None, None, true).expect("payload");
+        let names = |key: &str| -> Vec<(String, i64)> {
+            out[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row["name"].as_str().unwrap().to_owned(),
+                        row["calls"].as_i64().unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let one = |name: &str| vec![(name.to_owned(), 1)];
+        assert_eq!(names("tools"), one("Edit"), "not the earlier WebSearch");
+        assert_eq!(names("shell"), one("Bash"));
+        assert_eq!(names("mcp"), one("mcp__a__b"));
+        assert_eq!(names("activities"), one("coding"), "nor the earlier prompt");
     }
 }

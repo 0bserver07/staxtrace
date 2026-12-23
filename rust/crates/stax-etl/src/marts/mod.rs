@@ -143,7 +143,8 @@ pub(crate) mod testdb {
             id INTEGER PRIMARY KEY, provider TEXT NOT NULL, slug TEXT NOT NULL,
             display_name TEXT NOT NULL, UNIQUE (provider, slug));
         CREATE TABLE sessions (
-            id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, session_id TEXT NOT NULL);
+            id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, session_id TEXT NOT NULL,
+            message_count INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE messages (
             id INTEGER PRIMARY KEY, session_fk INTEGER NOT NULL, seq INTEGER NOT NULL,
             timestamp TEXT, role TEXT, content_text TEXT, tools_json TEXT, raw_json TEXT);
