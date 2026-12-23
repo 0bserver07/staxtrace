@@ -6,6 +6,7 @@
 //! agents wrote are not read: those of one project can take gigabytes.
 
 use rusqlite::{Connection, Result};
+use stax_core::prompt::own_words;
 use stax_core::queries::outcome::is_injected_user_text;
 use stax_core::subagent::{AGENT, WORK_OF};
 
@@ -79,9 +80,12 @@ pub fn messages(conn: &Connection, log: &Log) -> Result<Vec<Message>> {
     let mut messages = Vec::new();
     while let Some(row) = rows.next()? {
         let is_user: bool = row.get(1)?;
-        let text: String = row.get(2)?;
-        if is_user && log.own && (text.trim().is_empty() || is_injected_user_text(&text)) {
-            continue;
+        let mut text: String = row.get(2)?;
+        if is_user && log.own {
+            if text.trim().is_empty() || is_injected_user_text(&text) {
+                continue;
+            }
+            text = own_words(&text).to_owned();
         }
         let tools: String = row.get(5)?;
         messages.push(Message {

@@ -1987,6 +1987,7 @@ pub mod outcome {
     use rusqlite::Connection;
 
     use super::{OutcomeFields, SessionMatch, pyjson, row_to_match};
+    use crate::prompt::own_words;
 
     /// `discovery.DEFAULT_MIN_OUTCOME_CONFIDENCE`.
     pub const DEFAULT_MIN_OUTCOME_CONFIDENCE: f64 = 0.5;
@@ -2512,11 +2513,14 @@ pub mod outcome {
     /// wrote rather than the human.
     #[must_use]
     pub fn is_injected_user_text(text: &str) -> bool {
-        let text = text.trim_start();
+        let words = own_words(text);
+        if words.is_empty() {
+            return !text.trim().is_empty();
+        }
         INJECTED_USER_PREFIXES
             .iter()
-            .any(|prefix| text.starts_with(prefix))
-            || text.starts_with("# AGENTS.md instructions")
+            .any(|prefix| words.starts_with(prefix))
+            || words.starts_with("# AGENTS.md instructions")
     }
 
     /// One transcript row, as `_classify_outcome` reads it.
@@ -2602,7 +2606,7 @@ pub mod outcome {
             if role != "user" {
                 continue;
             }
-            let text = row.content_text.trim();
+            let text = own_words(&row.content_text);
             if text.is_empty() {
                 continue; // a tool-result user message — not a real turn
             }
