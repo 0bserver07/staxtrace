@@ -8,6 +8,8 @@
 //! ```sh
 //! UPDATE_DOCS=1 cargo test -p stax-cli --test docs_commands
 //! ```
+//!
+//! That also writes the website's copies of the two references.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -374,5 +376,74 @@ fn the_reference_has_every_command_with_its_options() {
             page == current,
             "docs/cli-reference.md is not what the program says; run this test with UPDATE_DOCS=1"
         );
+    }
+}
+
+/// The references as pages of the website: name, title, description.
+const ON_THE_WEBSITE: [(&str, &str, &str); 2] = [
+    (
+        "cli-reference",
+        "CLI reference",
+        "Every stax command, with its options and an example.",
+    ),
+    (
+        "api-reference",
+        "HTTP API reference",
+        "Every endpoint of the dashboard's API, with a real answer.",
+    ),
+];
+
+/// A page of `docs/` as a page of the website: its title goes to the front
+/// matter, and links to pages that the website doesn't have go to GitHub.
+fn for_the_website(page: &str, title: &str, description: &str) -> String {
+    let (_, text) = page.split_once("\n\n").expect("a title");
+    let mut out = format!("---\ntitle: {title}\ndescription: {description}\n---\n\n");
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("](") {
+        let (target, after) = after.split_once(')').expect("the end of a link");
+        let (file, place) = target.split_once('#').map_or((target, ""), |(f, p)| (f, p));
+        let place = if target.contains('#') {
+            format!("#{place}")
+        } else {
+            String::new()
+        };
+        let known = ON_THE_WEBSITE
+            .iter()
+            .find(|(name, ..)| file.strip_suffix(".md") == Some(*name));
+        let target = match known {
+            Some((name, ..)) => format!("/staxtrace/{name}/{place}"),
+            None if file.is_empty() || file.contains("://") => target.to_owned(),
+            None => {
+                format!("https://github.com/0bserver07/staxtrace/blob/main/docs/{file}{place}")
+            }
+        };
+        write!(out, "{before}]({target})").unwrap();
+        rest = after;
+    }
+    out + rest
+}
+
+#[test]
+fn the_website_has_the_same_references() {
+    for (name, title, description) in ON_THE_WEBSITE {
+        let page =
+            std::fs::read_to_string(root().join(format!("docs/{name}.md"))).expect("the reference");
+        // The other test may be writing this page at the same moment.
+        let page = if name == "cli-reference" {
+            with_options(&page).0
+        } else {
+            page
+        };
+        let copy = for_the_website(&page, title, description);
+        let path = root().join(format!("docs-site/src/content/docs/{name}.md"));
+        if std::env::var_os("UPDATE_DOCS").is_some() {
+            std::fs::write(&path, copy).expect("the website is writable");
+        } else {
+            assert!(
+                std::fs::read_to_string(&path).is_ok_and(|now| now == copy),
+                "the website's {name} differs from docs/{name}.md; \
+                 run this test with UPDATE_DOCS=1"
+            );
+        }
     }
 }

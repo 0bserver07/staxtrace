@@ -7,40 +7,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Your totals will change.** The first `stax start` reads every session log once more and corrects what earlier versions stored. That takes a few minutes, or about a quarter of an hour for a store of 13 GB. The dashboard works meanwhile and says how far it is.
+
+- Claude costs fall, on the history this was tested with by more than half. Claude Code writes one reply as several lines and repeats its token count in each, and every line was counted.
+- Codex costs rise. Its packed and archived logs were never read, and most requests of newer versions were missed.
+- What Claude's sub-agents did is counted now, as part of the session that started them.
+
 ### Added
 
 - **`stax audit`** says which of your coding agents can send your code or usage data off this machine, and the exact setting that stops each one. It reads their settings and the tool calls in the sessions you already have, for every agent, and changes nothing. `--allow-host HOST` (or `audit_allow_hosts` in config.json) clears a host that is yours, `--json` is for scripts, and `--strict` exits 2 for CI.
 - **Five everyday commands**: `stax audit`, `cost`, `replay`, `start` and `doctor`. Every other command works as before and is listed by `stax advanced`.
 - **Install without building.** An install script and a Homebrew formula, and prebuilt binaries for Macs with Intel or Apple chips and for any Linux on x86-64 or ARM. `stax doctor --install` checks the result.
+- **Sub-agents in the dashboard.** The Agents tab lists the sessions that started some, with what each agent was asked, its model and its cost, and opens what it wrote.
+- **Skills for every agent.** `stax skills install` writes the five that come with staxtrace, with `--dest` for an agent that looks elsewhere than Claude Code. `stax skills generate --pattern` writes only the kind you name.
 
 ### Changed
 
+- **Projects go by short names**, `code-shop` instead of `-Users-you-code-shop`. Every `--project` takes that name, the folder, or the stored name. One that fits nothing is an error that suggests the closest; it used to give an empty answer.
+- **One folder is one project**, whichever agents you use in it, and work in a git worktree counts for its project. Agents were named differently, so one folder could be several projects. Stored ones are renamed.
+- **Compare shows calls per session.** What it called the retry rate counted every further call as a retry.
 - **Costs are shown in US dollars.** The currency setting never worked in this engine: it made every cost page fail, Settings included. It has no exchange rates to convert with, so the choice is gone, and a settings file that asks for another currency gets dollars that say so.
+- **Prices come with each release.** Nothing downloads them, so the "Refresh pricing" endpoint and `pricing doctor --stale-days` are gone, and so is the warning that prices are stale. `stax pricing doctor` says when they were checked.
 - **History plugins** are described by `staxtrace-history-plugin.json`. The earlier file name still works.
+- **The HTTP API.** `/api/jsonl-files` has `prompts` and `replies` where it had `user_messages` and `assistant_messages`, and no `is_subagent`. `/api/jsonl-content` has no message counts, `/api/dashboard-data` no messages. `/api/etl/status` has `events_behind` where it had `lag_seconds`. Compare has `calls_per_session` where it had `retry_rate`. The three `reindex` endpoints answer with a 500 and the reason when they fail, instead of a list of `errors`.
 
 ### Fixed
 
-- **The dashboard and the export no longer load a whole project into memory.** On a project of 290,000 messages the export passed 3 GB, a project's playback 1.5 GB, and the cost, tool and command pages 650 to 780 MB. Now the export stays under 40 MB and no page passes 450.
-- **The file panel in Playback opens at once.** It took 2 to 4 seconds at every step, and over 25 in a session that touched 170 files. The lookup behind it also runs before every edit, and in `stax memory file` and `stax risk`.
-- **`stax memory sessions` finds a folder with a dash, dot or underscore in its path.** It found nothing there, or listed the sessions of a folder above. Results show the real folder.
+#### Costs and counts
+
+- **Models without a price.** Claude Opus 5.5 and 5.6, Sonnet 5.5 and 5.6, Haiku 5.5, Fable 5.1 and 5.2 and Mythos, GPT-5.4 mini and nano, GPT-5.6 and GPT-6.x, GLM-4.7 and 5.2–5.4, Grok, and the newer Gemini, Kimi, DeepSeek and Composer models were reported at $0. Sonnet 5 stays at $2/$10; the increase the rate card expected was cancelled. A model nobody has priced yet counts like its closest relative and is marked as assumed.
+- **Wrong prices** for GPT-4.1, GPT-5 to 5.4, Haiku 3.5, GLM-5 and 5.1, Composer 2, Cursor Auto, Qwen, and what Gemini reads from its cache. Claude's fast mode is priced as such, and `stax cfg model-alias` has an effect.
+- **Stored costs follow the prices**, at the next `stax start` or `stax etl backfill`. It used to need `etl backfill --force`.
+- **Every screen gives the same cost.** Sessions, projects, teams, worktrees, exports and Compare read one stored total. Some worked it out again, with the price of another model or day.
+- **Prompts are what you typed.** Tool results, hook output, messages between agents and notes like "Request interrupted" no longer count as prompts, name a session or pass for your words in a memory search.
+- **A prompt's cost, steps and tools come from its own session**, not from another that ran at the same time.
+- **Error, interruption, one-shot, cache and tool-use rates, and the hours of the day** are worked out from what happened in your sessions, and are right.
+- **Messages of recent Claude Code versions are counted once.** Its logs repeat every message it sends in a second kind of line, and each was stored as a message of its own. That inflated message, command and tool counts, and doubled search results and the calls in Playback. A store that has them is cleaned once, at the next `stax start`.
+- **Daily, provider, model, tool and command totals no longer count messages twice** when `stax` is stopped while it is updating them. Stores that already have doubled days are recounted once at the next `stax start`.
 - **`stax report --provider` filters.** It was accepted and did nothing.
 - **The export's tool and activity tables cover the period you asked for.** They counted the project's whole history.
-- **Messages of recent Claude Code versions are counted once.** Its logs repeat every message it sends in a second kind of line, and each was stored as a message of its own. That inflated message, command and tool counts, and doubled search results and the calls in Playback. Costs were not affected. A store that has them is cleaned once, at the next `stax start`.
-- **The background watcher reads only what is new.** For each batch of changes it used to read every message of the projects involved.
-- **`stax status`, `today`, `report` and the other cost commands work when the dashboard is not running.** Six hours after the last session they refused to answer. They now read the new sessions first, on a new install too.
-- **Costs for the current models.** Claude Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.1/5.2, GPT-5.4 mini/nano, GPT-5.6 and GPT-6.x, and GLM-4.7 and 5.2–5.4 had no price, so their usage was reported at $0. Sonnet 5 stays at $2/$10; the increase the rate card expected was cancelled.
-- **Usage stored before its model had a price now gets one**, at the next `stax start` or `stax etl backfill`. It used to need `etl backfill --force`.
-- **Daily, provider, model, tool and command totals no longer count messages twice** when `stax` is stopped while it is updating them. Stores that already have doubled days are recounted once at the next `stax start`.
-- **`stax memory file` finds the file.** It looked for paths where the store keeps only tool names, so it never reported past edits or failures, and read the whole history to say so. It now uses the recorded path of each tool call.
-- **Memory commands and the Claude Code hooks no longer read the whole history** to answer about one file, project or session. On a 1.5M-message store `memory worked` went from 71 s to 1, `memory ask` from 35 to under 1, and the Stop hook from 33 to 0.01.
-- **The dashboard's status badge no longer counts every event each 10 seconds**, and the Benchmark tab loads (2 s instead of never finishing on a large store).
-- **The docs, README and `--help` describe staxtrace**, not the Python tool it replaced.
-- **`stax backup auto --enable` works.** It looked for a program that no longer exists. The webhook receivers now also read their secrets as `STAXTRACE_*`.
-- **Memory search finds new sessions again.** Nothing had been adding to the index behind the `stax memory` commands since the Rust port. The watcher and `/api/refresh` now do.
-- **`stax start` picks up sessions written while it was not running**, and session logs over 128 MB are no longer skipped.
-- **The background watcher is much lighter.** It no longer copies the message history into temp files or holds a whole project in memory. It refreshes the summaries once per batch of changes and rests between batches, so a busy session cannot keep a core and the disk occupied.
-- **The dashboard can no longer be read or driven by another website.** It answers only its own host name and accepts changes only from its own pages. Opening it to a network takes `STAX_HOST`, `STAX_ALLOWED_HOSTS` and the access token from the data folder; plain `HOST` is no longer read.
+
+#### Agents
+
+- **Codex**: packed and archived logs, those of the app and the editor, and `CODEX_HOME`. Tool calls of current versions, with their failures and the files they changed. Reasoning is no longer counted twice, nor is the history a sub-agent starts with.
+- **Projects of every agent open in the dashboard**, with their messages, prompts, tool calls and playback. For most agents the page was empty.
+- **No line is lost.** One written right after a read that found nothing new was skipped for good, a log that couldn't be stored kept the others from being read, and logs over 128 MB were left out.
+- **`stax start` picks up sessions written while it was not running**, and an agent you install later without a restart.
+
+#### Memory
+
+- **`stax memory ask` answers plain questions without Ollama.** It wanted every word of the question in one message. Now it looks for those that say what the question is about.
+- **`stax memory worked` finds commands that were run**, in every session where you said of any run that it worked.
+- **`stax memory file` finds the file.** It looked for paths where the store keeps only tool names, so it never reported past edits or failures, and read the whole history to say so. It judges every edit: one that broke the build counts although a later one was right, and so does one that was taken back with git. A "no" somewhere in a long message is no longer a complaint.
+- **Memory search finds new sessions again**, and what sub-agents did. Nothing had been adding to the index behind the `stax memory` commands since the Rust port.
 - **`stax memory` stays in the project you are in.** Run from a folder with no recorded sessions, it used to search every project. It now finds nothing unless you pass `--project ''`.
+- **`stax memory sessions` finds a folder with a dash, dot or underscore in its path.** It found nothing there, or listed the sessions of a folder above. Results show the real folder. The hooks find such folders too.
+- **Memory commands and the Claude Code hooks no longer read the whole history** to answer about one file, project or session. On a 1.5M-message store `memory ask` went from 35 s to under 1, and the Stop hook from 33 to 0.01.
+
+#### Dashboard
+
+- **It can no longer be read or driven by another website.** It answers only its own host name and accepts changes only from its own pages. Opening it to a network takes `STAX_HOST`, `STAX_ALLOWED_HOSTS` and the access token from the data folder; plain `HOST` is no longer read.
+- **The chat answers.** It looks things up in your store, shows each lookup, names conversations by their first question, and says so when a model can't call tools. It stays folded until you open it.
+- **Sessions are called by what you first typed**, and each shows its prompts, replies and tool calls. Those in which nothing was said are left out.
+- **The Commands tab lists your prompts** with their cost, steps and tools.
+- **The Q&A tab shows your questions and what was answered.** Most of its questions were the output of a tool, and most answers the name of one. Press Reindex once to collect them again.
+- **Tags say what you asked for.** Topics and intents came from everything the agent read as well.
+- **Reindex on the Search and Q&A tabs** shows the new result when it is done, or why it failed.
+- **Findings, cost alerts, Compare and Yield on a project's page are about that project.** They covered all of them.
+- **It says whether sessions are being read**, and how far it is. A second dashboard takes over the reading when the first one stops.
+- **Playback** applies edits it used to call unmatched, and shows a step as done when its result reports no error. The file panel opens at once; it took up to 4 seconds at every step, and over 25 in a session that touched 170 files.
+- **The daily cost chart, the cache card and the Benchmark tab work.**
+
+#### Commands
+
+- **`stax status`, `today`, `report` and the other cost commands work when the dashboard is not running.** Six hours after the last session they refused to answer. They now read the new sessions first and say how far they are.
+- **`stax reindex`** says what it read, and **`stax etl status`** whether everything is.
+- **`stax backup`** keeps the logs of every agent, works without Claude Code and before the first backup folder exists, and `auto --enable` no longer looks for a program that is gone.
+- **`stax start` stops at once** on Ctrl-C, when its terminal closes and when a service manager asks it to.
+- **Settings from the environment** are read under the names the docs give, `STAXTRACE_…`, the secrets of the webhook receivers included.
+- **The docs, README and `--help` describe staxtrace**, not the Python tool it replaced. The option tables of the reference come from the program, the API reference has every endpoint with a real answer, and the pictures show an invented history.
+
+#### Lighter
+
+- **No page and no export loads a whole project into memory.** On a project of 290,000 messages the export passed 3 GB, a project's playback 1.5 GB, and the cost, tool and command pages 650 to 780 MB. Now the export stays under 40 MB and no page passes 500.
+- **The background watcher reads only what is new.** It no longer copies the message history into temp files, refreshes the summaries once per batch of changes, and rests between batches, so a busy session cannot keep a core and the disk occupied.
+- **Reindexing reads one session at a time.** On a store of 2 GB, Q&A took 205 seconds and 886 MB and now takes 16 seconds and 40 MB; tags went from 720 seconds to 27.
+- **`stax etl backfill`, `skills generate`, `recommend mode`, and matching sessions to pull requests** finish on large stores.
 
 ## [1.0.0] — 2026-08-23
 

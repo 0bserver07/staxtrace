@@ -381,8 +381,8 @@ It only looks; the commands to remove one are in the JSON, for you to run.
 
 | Verdict | Meaning |
 | --- | --- |
-| `ACTIVE` | in use, or changed lately |
-| `MERGED_SAFE_TO_PRUNE` | everything in it is in the main branch |
+| `ACTIVE` | something in it changed in the last two days |
+| `MERGED_SAFE_TO_PRUNE` | nothing uncommitted, and every commit is in the main branch |
 | `HAS_UNIQUE_WORK` | it has commits or changes that are nowhere else |
 
 <!-- options stax worktrees list -->
@@ -1188,7 +1188,7 @@ The environment comes before `~/.staxtrace/config.json`.
 | `proactive_types` | `STAXTRACE_PROACTIVE_TYPES` | `command-cluster,file-risk` | about what |
 | `proactive_max_per_session` | `STAXTRACE_PROACTIVE_MAX_PER_SESSION` | `3` | how often in a session |
 | `proactive_cooldown_hours` | `STAXTRACE_PROACTIVE_COOLDOWN_HOURS` | `24` | how long before the same is said again |
-| `proactive_dismiss_suppress_after` | | `3` | after how many times without an effect it stops |
+| `proactive_dismiss_suppress_after` | | `3` | after how many dismissals a hint stays away |
 
 `auto_reindex_on_ingest`, `currency`, `log_level`, `max_date_range_days` and
 `messages_initial_load` are still accepted and have no effect on what you see.
@@ -1278,7 +1278,7 @@ Besides those of the settings above:
 | `STAXTRACE_EMBED_MODEL` | its model for the search by meaning, instead of `nomic-embed-text` |
 | `STAXTRACE_GITHUB_TOKEN` or `GITHUB_TOKEN` | for [`stax ingest github`](#stax-ingest-github) |
 | `STAXTRACE_GITHUB_WEBHOOK_SECRET`, `STAXTRACE_GITLAB_WEBHOOK_SECRET`, `STAXTRACE_CI_WEBHOOK_SECRET` | for [`stax ingest webhook serve`](#stax-ingest-webhook-serve) |
-| `STAXTRACE_SYNC_KEY` | the key of [`stax sync`](#stax-sync-init), where there is no keychain |
+| `STAXTRACE_SYNC_KEY` | the key of [`stax sync`](#stax-sync-init), instead of the one in the keychain or in the data folder |
 | `STAXTRACE_PROACTIVE_DISABLED` | keeps the hooks silent, whatever the settings say |
 | `STAXTRACE_AUDIT_ALLOW_HOSTS` | hosts that [`stax audit`](#stax-audit) takes for yours |
 | `STAX_ANCHOR_DB` | the file of [`stax anchor`](#stax-anchor-set) |
@@ -1510,8 +1510,9 @@ stax msg send --to <DEST_URL> <TEXT>
 
 ### `stax sync init`
 
-Sync adds up the figures of several machines. It copies daily sums, encrypted on
-this machine, to a folder you name; no message text is in them.
+Sync adds up the figures of several machines. It copies the totals by day, project
+and session, encrypted on this machine, to a folder you name. No message text is in
+them, but the names of your projects are.
 
 <!-- options stax sync init -->
 ```text
@@ -1759,5 +1760,5 @@ stax anchor log [OPTIONS] <KEY>
 | Code | Meaning |
 | --- | --- |
 | `0` | done |
-| `1` | it failed, or a check found something; `stax memory … --json` also for a wrong option, with the reason under `error` |
+| `1` | it failed, or a check found something; `stax memory … --json` also for an unknown project, with the reason under `error` |
 | `2` | the command was given wrongly: an unknown command, option, setting or project |
