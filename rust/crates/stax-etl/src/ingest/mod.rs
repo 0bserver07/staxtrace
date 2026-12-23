@@ -645,6 +645,41 @@ mod tests {
     }
 
     #[test]
+    fn a_log_that_is_not_finished_is_looked_at_again() {
+        let dir = std::env::temp_dir().join(format!("stax-unfinished-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("rollout-one.jsonl");
+        // The tokens of the reply can still come.
+        let lines = [
+            r#"{"type":"session_meta","payload":{"id":"one","cwd":"/srv/shop"}}"#,
+            r#"{"type":"turn_context","payload":{"model":"gpt-5.4"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"words"}]}}"#,
+        ];
+        std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+        let conn = testdb::store();
+        let clock = FixedClock::new(1_700_000_100.0, "2026-07-31T00:00:00+00:00");
+        let adapter = stax_adapters::codex::CodexAdapter::with_sessions_root(&dir);
+        let adapters: Vec<Box<dyn SourceAdapter>> = vec![Box::new(adapter)];
+        let read = || {
+            let ctx = testdb::ctx();
+            ingest_changed(&conn, &adapters, &ctx, &clock, &mut |_, _| {}).unwrap();
+            let known = "SELECT mtime FROM ingest_log";
+            let known: f64 = conn.query_row(known, [], |r| r.get(0)).unwrap();
+            (testdb::count(&conn, "messages"), known > 0.0)
+        };
+        assert_eq!(read(), (1, false), "the log's time isn't noted yet");
+        assert_eq!(read(), (1, false));
+
+        // Two hours later the model was surely cut off.
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(7_200);
+        let file = std::fs::File::options().append(true).open(&log).unwrap();
+        file.set_modified(past).unwrap();
+        assert_eq!(read(), (2, true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_truncated_file_is_reparsed_from_zero() {
         let conn = testdb::store();
         let clock = FixedClock::new(1_700_000_100.0, "2026-07-31T00:00:00+00:00");

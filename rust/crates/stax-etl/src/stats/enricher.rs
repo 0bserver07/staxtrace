@@ -234,7 +234,7 @@ pub struct Record {
     /// marker opens it.
     pub content_is_interrupt: bool,
     /// `content.strip() == INTERRUPT_API` over the FULL text — an aborted-request
-    /// turn. See [`Record::is_aborted`].
+    /// turn. See [`Record::cuts_short`].
     pub content_is_api_abort: bool,
     /// The FULL text opens, after white space, with `Error` or `failed`.
     pub content_opens_with_error: bool,
@@ -291,18 +291,24 @@ pub struct Wire {
 }
 
 impl Record {
-    /// A turn the user typed, which starts an interaction: kind `user`, and not
-    /// a tool's result reported back in the user's name.
+    /// A turn the user typed, which starts an interaction: kind `user`, and neither
+    /// a tool's result reported back in the user's name nor the agent's note that
+    /// it was stopped.
     #[must_use]
     pub fn is_prompt(&self) -> bool {
-        self.kind == "user" && !self.has_tool_result
+        self.kind == "user" && !self.has_tool_result && !self.content_is_interrupt
     }
 
-    /// The session's request to the model was aborted. What a sub-agent asked for
-    /// can be, with the session going on.
+    /// It says that the reply to the session's last prompt was cut short: the
+    /// agent's note in the user's name, or a request to the model that was aborted.
+    /// What a sub-agent asked for can be, with the session going on.
     #[must_use]
-    pub fn is_aborted(&self) -> bool {
-        self.kind == "assistant" && self.content_is_api_abort && self.agent.is_none()
+    pub fn cuts_short(&self) -> bool {
+        match self.kind {
+            "user" => self.content_is_interrupt && !self.has_tool_result,
+            "assistant" => self.content_is_api_abort && self.agent.is_none(),
+            _ => false,
+        }
     }
 
     /// The order of what each agent of a session did, one after the other.
@@ -769,7 +775,7 @@ fn parse_entry(
     };
     let has_tool_result = has_result_block(msg);
     let kind = kind_name(&te.kind);
-    let prompt = kind == "user" && !has_tool_result;
+    let prompt = kind == "user" && !has_tool_result && !content_is_interrupt;
     let content = match detail {
         Detail::Full => content,
         _ if !prompt => String::new(),
@@ -1228,6 +1234,18 @@ mod tests {
         assert_eq!(ds.interactions.len(), 1);
         assert_eq!(ds.interactions[0].responses.len(), 1);
         assert_eq!(ds.interactions[0].tool_results, vec![1]);
+    }
+
+    #[test]
+    fn what_follows_the_note_that_it_was_stopped_is_still_for_the_prompt_before() {
+        let ds = build(tag(vec![
+            entry(json!({"type": "human", "timestamp": "t1", "message": {"content": "ask"}})),
+            entry(json!({"type": "human", "timestamp": "t2", "message": {
+                "content": "[Request interrupted by user]"}})),
+            entry(json!({"type": "assistant", "timestamp": "t3", "message": {"content": "late"}})),
+        ]));
+        assert_eq!(ds.interactions.len(), 1);
+        assert_eq!(ds.interactions[0].responses, [2]);
     }
 
     #[test]

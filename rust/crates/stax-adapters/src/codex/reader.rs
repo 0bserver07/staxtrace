@@ -108,7 +108,8 @@ struct Open {
 /// What a tool answered.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Answer {
-    has_failed: bool,
+    /// Whether the tool failed, if that is known.
+    has_failed: Option<bool>,
     text: String,
     /// How long all of it was.
     size: usize,
@@ -371,7 +372,11 @@ impl Reader {
     /// to the call: a script has one answer for all that it calls, and a command can
     /// run on in the background.
     fn ended(&mut self, at: i64, item: &Map<String, Value>, out: Out<'_>) {
-        let has_failed = text(item, "status") == "failed";
+        let has_failed = match text(item, "status") {
+            "completed" => Some(false),
+            "failed" => Some(true),
+            _ => None,
+        };
         let id = text(item, "id");
         let blocks = match text(item, "type") {
             "CommandExecution" if text(item, "source") != "unified_exec_interaction" => {
@@ -382,7 +387,8 @@ impl Reader {
                 self.answered(id, &["Bash"], command.unwrap_or_default(), answer)
             }
             "FileChange" => {
-                let output = text(item, if has_failed { "stderr" } else { "stdout" });
+                let is_error = has_failed == Some(true);
+                let output = text(item, if is_error { "stderr" } else { "stdout" });
                 let files = item.get("changes").and_then(Value::as_object);
                 let files = files.into_iter().flat_map(Map::keys);
                 let answer = Answer::new(has_failed, None, output);
@@ -522,8 +528,9 @@ impl Asked {
             open.for_each(|open| open.take(answer.clone()));
             return;
         }
-        let has_failed = |open: &Open| open.answer.as_ref().is_some_and(|a| a.has_failed);
-        if answer.has_failed && !self.calls.iter().any(has_failed) {
+        let has_failed = |answer: &Answer| answer.has_failed == Some(true);
+        let mut told = self.calls.iter().filter_map(|open| open.answer.as_ref());
+        if has_failed(&answer) && !told.any(has_failed) {
             // It stopped the script at the first call that hasn't ended.
             let open = self.calls.iter().position(|open| !open.has_ended);
             let open = open.unwrap_or(self.calls.len() - 1);
@@ -564,10 +571,10 @@ impl Open {
             return;
         };
         known.size += more.size;
-        if more.has_failed && !known.has_failed {
-            known.has_failed = true;
+        if more.has_failed == Some(true) && known.has_failed != Some(true) {
             known.text = more.text;
         }
+        known.has_failed = known.has_failed.max(more.has_failed);
     }
 
     /// What is known by now, as a part of a message.
@@ -576,8 +583,8 @@ impl Open {
         let mut block = json!({
             "type": "tool_result", "tool_use_id": self.id, "content": answer.text,
         });
-        if answer.has_failed {
-            block["is_error"] = true.into();
+        if let Some(has_failed) = answer.has_failed {
+            block["is_error"] = has_failed.into();
         }
         if answer.size > answer.text.len() {
             block["size"] = answer.size.into();
@@ -663,10 +670,10 @@ impl Usage {
 }
 
 impl Answer {
-    fn new(has_failed: bool, exit_code: Option<i64>, output: &str) -> Self {
-        let has_failed = has_failed || exit_code.is_some_and(|code| code != 0);
+    fn new(has_failed: Option<bool>, exit_code: Option<i64>, output: &str) -> Self {
+        let has_failed = has_failed.max(exit_code.map(|code| code != 0));
         let mut text = String::new();
-        if has_failed {
+        if has_failed == Some(true) {
             // The reason is at the end.
             if let Some(code) = exit_code {
                 text = format!("Exit code {code}\n");
@@ -695,7 +702,7 @@ impl Answer {
         {
             let code = about.get("exit_code").and_then(Value::as_i64);
             let output = answer.get("output").and_then(Value::as_str);
-            return (false, Self::new(false, code, output.unwrap_or_default()));
+            return (false, Self::new(None, code, output.unwrap_or_default()));
         }
         let first = text.lines().next().unwrap_or_default();
         let is_header = HEADERS.iter().any(|start| first.starts_with(start));
@@ -716,6 +723,7 @@ impl Answer {
                     || first.split([' ', ':']).take(4).any(|word| word == "failed"));
         let runs_on = first.starts_with("Script running")
             || header.contains("\nProcess running with session ID ");
+        let has_failed = has_failed.then_some(true);
         (runs_on, Self::new(has_failed, code, output.trim_start()))
     }
 }
@@ -1024,9 +1032,11 @@ mod tests {
         let messages = Log::new()
             .runs("c1", "cat a")
             .runs("c2", "cat b")
+            .runs("c3", "true")
             .tokens(100, 20)
             .answer("c1", &long)
             .answer("c2", &failed)
+            .answer("c3", "Exit code: 0\nWall time: 0 seconds\nOutput:\n")
             .read();
         let result = |message: &Record| message.raw["message"]["content"][0].clone();
         let worked = result(&messages[1]);
@@ -1040,6 +1050,7 @@ mod tests {
         );
         assert_eq!(failed["size"], 3_000);
         assert_eq!(failed["is_error"], true);
+        assert_eq!(result(&messages[3])["is_error"], false);
     }
 
     #[test]
@@ -1145,7 +1156,7 @@ mod tests {
 
     #[test]
     fn codex_says_itself_that_a_call_did_not_work() {
-        let answer = |text: &str| Answer::read(text).1.has_failed;
+        let has_failed = |text: &str| Answer::read(text).1.has_failed;
         for text in [
             "aborted by user after 3.2s",
             "error: no such thread",
@@ -1156,16 +1167,17 @@ mod tests {
             "Exit code: 1\nWall time: 0 seconds\nOutput:\n",
             "Command: for f in a b\ndo cat $f\ndone\nChunk ID: 2\nProcess exited with code 1\nOutput:\n",
         ] {
-            assert!(answer(text), "{text}");
+            assert_eq!(has_failed(text), Some(true), "{text}");
         }
         for text in [
             "",
             "Script completed\nWall time 0 seconds\nOutput:\nerror: printed by the script",
-            "Exit code: 0\nWall time: 0 seconds\nOutput:\nProcess exited with code 1",
             "{\"output\":\"x\"",
         ] {
-            assert!(!answer(text), "{text}");
+            assert_eq!(has_failed(text), None, "{text}");
         }
+        let text = "Exit code: 0\nWall time: 0 seconds\nOutput:\nProcess exited with code 1";
+        assert_eq!(has_failed(text), Some(false));
     }
 
     #[test]

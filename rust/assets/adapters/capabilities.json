@@ -24,7 +24,7 @@
       }
     },
     "codex": {
-      "label": "Codex CLI",
+      "label": "Codex",
       "status": "supported",
       "resume": {
         "command": "codex resume {session_id}",
@@ -32,14 +32,14 @@
         "verified": "codex resume --help on a real install, 2026-07-10"
       },
       "emits_usage_events": true,
-      "notes": "OpenAI-shape usage; the reasoning token split is attributed.",
-      "basis": "normalize/codex.py:_reasoning_tokens — reasoning split kept",
+      "notes": "The command line, the desktop app and the editor extension; packed and archived logs too. Of what a tool answered the beginning is kept, or the end if it failed.",
+      "basis": "stax-adapters/src/codex/reader.rs",
       "fields": {
         "content_text": "full",
         "tokens": "exact",
         "cost": "exact",
         "tool_calls": "full",
-        "tool_output": "full",
+        "tool_output": "partial",
         "reasoning": "exact",
         "file_touches": "full"
       }

@@ -564,8 +564,8 @@ fn tool_distribution(
     let ui = stats.get("user_interactions");
 
     if let Some(filter) = model_filter {
-        // Recompute from `command_details` so a filtered count is built from
-        // the same non-interruption rows the canonical distribution is.
+        // Recompute from `command_details`, so a filtered count is built from the
+        // same rows the canonical distribution is.
         let details = ui
             .and_then(|value| value.get("command_details"))
             .and_then(Value::as_array);
@@ -577,9 +577,6 @@ fn tool_distribution(
             let Some(detail) = detail.as_object() else {
                 continue;
             };
-            if truthy(detail.get("is_interruption")) {
-                continue;
-            }
             // `(d.get("model") or "").lower()` — a missing or null model is the
             // empty string, which only matches a filter that contains `""`.
             let model = detail
@@ -630,18 +627,6 @@ fn empty_distribution() -> JsonBody {
         Value::Object(Map::new()),
     );
     JsonBody::ok(Value::Object(obj))
-}
-
-/// Python truthiness for an optional JSON value.
-fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(o)) => !o.is_empty(),
-    }
 }
 
 #[cfg(test)]

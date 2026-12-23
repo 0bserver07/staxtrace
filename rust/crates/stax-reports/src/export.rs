@@ -706,9 +706,6 @@ fn deep_breakdowns(
             }
         }
         for prompt in prompts(&dataset) {
-            if prompt.is_interruption {
-                continue;
-            }
             let tools: Vec<&str> = prompt.tools.iter().map(String::as_str).collect();
             cmd_counts.incr(&classify_activity(py_strip(prompt.text), &tools), 1);
         }

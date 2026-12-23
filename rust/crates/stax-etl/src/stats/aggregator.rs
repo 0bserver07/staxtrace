@@ -1577,7 +1577,7 @@ fn daily(records: &[Record], tz_offset: i64, engine: &PricingEngine) -> Value {
     order.sort_by(|&a, &b| records[a].timestamp.cmp(&records[b].timestamp));
     let ordered: Vec<&Record> = order.into_iter().map(|i| &records[i]).collect();
     for (r, cut_short) in ordered.iter().zip(cut_short(&ordered)) {
-        if !r.is_prompt() || r.timestamp.is_empty() || r.content_is_interrupt {
+        if !r.is_prompt() || r.timestamp.is_empty() {
             continue;
         }
         let Some(day) = local_day(&r.timestamp, tz_offset) else {
@@ -1763,16 +1763,14 @@ fn count_search_tools(tools: &[ToolRef]) -> i64 {
 }
 
 /// For each of `ordered`, which are in time order: whether it is a prompt whose
-/// reply the user cut short. What comes next in its session says so: an agent's
-/// note in the user's name, or a request that was aborted.
+/// reply was cut short. What comes before the session's next prompt says so.
 fn cut_short(ordered: &[&Record]) -> Vec<bool> {
     let mut next: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
     let mut flags = vec![false; ordered.len()];
     for (flag, r) in flags.iter_mut().zip(ordered).rev() {
         if r.is_prompt() {
-            let after = next.insert(&r.session_id, r.content_is_interrupt);
-            *flag = after.unwrap_or(false);
-        } else if r.is_aborted() {
+            *flag = next.insert(&r.session_id, false).unwrap_or(false);
+        } else if r.cuts_short() {
             next.insert(&r.session_id, true);
         }
     }
@@ -1785,8 +1783,6 @@ pub struct Prompt<'a> {
     pub text: &'a str,
     /// The tools' names, a call each, in order.
     pub tools: Vec<String>,
-    /// The text is an agent's note that it was interrupted, not a prompt.
-    pub is_interruption: bool,
 }
 
 /// Every prompt of the dataset in time order: `_command_analysis`'s
@@ -1808,7 +1804,6 @@ pub fn prompts(ds: &EnrichedDataset) -> Vec<Prompt<'_>> {
                 .get(super::enricher::interaction_key(r).as_str())
                 .map(|ix| ix.tools_used.iter().map(ToolRef::name_key).collect())
                 .unwrap_or_default(),
-            is_interruption: r.content_is_interrupt,
         })
         .collect()
 }
@@ -1827,10 +1822,8 @@ fn command_analysis(ds: &EnrichedDataset) -> Value {
     }
 
     struct Detail {
-        is_interruption: bool,
         followed: bool,
         tools_used: i64,
-        has_tools: bool,
         model: Value,
         estimated_tokens: f64,
     }
@@ -1848,7 +1841,6 @@ fn command_analysis(ds: &EnrichedDataset) -> Value {
         if !r.is_prompt() {
             continue;
         }
-        let is_int = r.content_is_interrupt;
         let key = super::enricher::interaction_key(r);
         let Some(ix) = ix_lut.get(key.as_str()) else {
             continue;
@@ -1882,51 +1874,34 @@ fn command_analysis(ds: &EnrichedDataset) -> Value {
         d.insert("has_tools".into(), Value::Bool(tc > 0));
         d.insert("assistant_steps".into(), ji(steps));
         d.insert("model".into(), ix.model.clone());
-        d.insert("is_interruption".into(), Value::Bool(is_int));
         d.insert("followed_by_interruption".into(), Value::Bool(followed));
         d.insert("estimated_tokens".into(), jf(est_tok));
         d.insert("search_tools_used".into(), ji(search_n));
         details.push(Value::Object(d));
         flat.push(Detail {
-            is_interruption: is_int,
             followed,
             tools_used: tc,
-            has_tools: tc > 0,
             model: ix.model.clone(),
             estimated_tokens: est_tok,
         });
 
-        if !is_int {
-            n_cmds += 1;
-            total_steps += steps;
-            total_search += search_n;
-            if tc != 0 {
-                n_tooled += 1;
-                total_tools += tc;
-            }
-            dist.incr(&tc.to_string(), 1);
+        n_cmds += 1;
+        total_steps += steps;
+        total_search += search_n;
+        if tc != 0 {
+            n_tooled += 1;
+            total_tools += tc;
         }
+        dist.incr(&tc.to_string(), 1);
     }
 
-    let non_int = flat.iter().filter(|d| !d.is_interruption).count() as i64;
-    let int_followed = flat
-        .iter()
-        .filter(|d| !d.is_interruption && d.followed)
-        .count() as i64;
-    #[allow(clippy::cast_precision_loss)]
-    let ir = if non_int == 0 {
-        PyNum::Int(0)
-    } else {
-        PyNum::Float(int_followed as f64 / non_int as f64 * 100.0)
-    };
+    let int_followed = flat.iter().filter(|d| d.followed).count() as i64;
 
     let mut tc_buckets: OrderMap<Vec<bool>> = OrderMap::new();
     for d in &flat {
-        if !d.is_interruption {
-            tc_buckets
-                .entry(&d.tools_used.to_string(), Vec::new)
-                .push(d.followed);
-        }
+        tc_buckets
+            .entry(&d.tools_used.to_string(), Vec::new)
+            .push(d.followed);
     }
     let mut by_tc = Map::new();
     for (tc_val, flags) in tc_buckets.iter() {
@@ -1946,19 +1921,17 @@ fn command_analysis(ds: &EnrichedDataset) -> Value {
 
     let mut mdist: OrderMap<i64> = OrderMap::new();
     for d in &flat {
-        if !d.is_interruption && d.model.as_str() != Some("N/A") {
+        if d.model.as_str() != Some("N/A") {
             mdist.incr(&py_dict_key(&d.model), 1);
         }
     }
 
-    // `sum(d["estimated_tokens"] for d in details if not d["is_interruption"])`
-    // — floats, so the compensated path.
+    // `sum(d["estimated_tokens"] for d in details)`: floats, so the compensated
+    // path.
     let tok_sum: f64 = {
         let mut acc = Neumaier::default();
         for d in &flat {
-            if !d.is_interruption {
-                acc.add(d.estimated_tokens);
-            }
+            acc.add(d.estimated_tokens);
         }
         acc.finish()
     };
@@ -1979,19 +1952,12 @@ fn command_analysis(ds: &EnrichedDataset) -> Value {
     #[allow(clippy::cast_precision_loss)]
     let avg_s = ratio(total_steps as f64, n_cmds);
     let avg_tok = ratio(tok_sum, n_cmds);
-    let ni_with_tools = flat
-        .iter()
-        .filter(|d| d.has_tools && !d.is_interruption)
-        .count() as i64;
     #[allow(clippy::cast_precision_loss)]
-    let pct_st = ratio(ni_with_tools as f64 * 100.0, n_cmds);
+    let ir = ratio(int_followed as f64 * 100.0, n_cmds);
     #[allow(clippy::cast_precision_loss)]
     let srch_pct = ratio(total_search as f64 * 100.0, total_tools);
 
-    let real_user_messages = records
-        .iter()
-        .filter(|r| r.kind == "user" && !r.has_tool_result)
-        .count() as i64;
+    let real_user_messages = records.iter().filter(|r| r.is_prompt()).count() as i64;
 
     let mut map = Map::new();
     map.insert("real_user_messages".into(), ji(real_user_messages));
@@ -2027,12 +1993,12 @@ fn command_analysis(ds: &EnrichedDataset) -> Value {
     );
     map.insert(
         "percentage_steps_with_tools".into(),
-        round_pynum(pct_st, 1).to_json(),
+        round_pynum(pct_t, 1).to_json(),
     );
     map.insert("tool_count_distribution".into(), dist.to_json());
     map.insert("command_details".into(), Value::Array(details));
     map.insert("interruption_rate".into(), round_pynum(ir, 1).to_json());
-    map.insert("non_interruption_commands".into(), ji(non_int));
+    map.insert("non_interruption_commands".into(), ji(n_cmds));
     map.insert("commands_followed_by_interruption".into(), ji(int_followed));
     map.insert("tool_interruption_rates".into(), Value::Object(by_tc));
     map.insert("model_distribution".into(), mdist.to_json());

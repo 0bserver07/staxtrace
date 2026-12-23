@@ -11,14 +11,6 @@
 //! counts equal `get_project_stats` (the Python suite's equivalence tests pin
 //! it).
 //!
-//! # This is where DIV-002 lands in a column
-//!
-//! The classifier's fall-through sends every unplaceable entry to `"assistant"`.
-//! On the maintainer's store that is 5,656 legacy-history user turns counted as
-//! assistant messages, and it is *also* why 57 of 243 events-backed rows report
-//! `total_commands = 0`. Cent-exact mart parity means reproducing both numbers
-//! exactly (§6b divergence 2), so nothing here rounds the corner off.
-//!
 //! # Only what is new is read again
 //!
 //! `project_mart` and `command_day_mart` are both counted from a project's
@@ -96,12 +88,12 @@ impl Totals {
         }
         if record.is_prompt() {
             self.tally_prompt(record);
-        } else if record.kind == "assistant"
-            && let Some(open) = self.at.get_mut(&record.session_id)
-        {
-            self.command_steps += 1;
-            self.command_tools += i64::try_from(record.tools.len()).unwrap_or(i64::MAX);
-            if record.is_aborted() && std::mem::take(open) {
+        } else if let Some(open) = self.at.get_mut(&record.session_id) {
+            if record.kind == "assistant" {
+                self.command_steps += 1;
+                self.command_tools += i64::try_from(record.tools.len()).unwrap_or(i64::MAX);
+            }
+            if record.cuts_short() && std::mem::take(open) {
                 self.interrupted += 1;
             }
         }
@@ -113,13 +105,6 @@ impl Totals {
     }
 
     fn tally_prompt(&mut self, record: &Record) {
-        if record.content_is_interrupt {
-            // The agent's note, in the user's name.
-            if self.at.remove(&record.session_id) == Some(true) {
-                self.interrupted += 1;
-            }
-            return;
-        }
         self.commands += 1;
         self.at.insert(Arc::clone(&record.session_id), true);
         if record.is_timed() {
@@ -550,16 +535,6 @@ mod tests {
     }
 
     #[test]
-    fn div_002_a_legacy_user_turn_is_counted_as_an_assistant_message() {
-        // No `type`, no `message.role` — exactly the shape behind the 5,656.
-        let rows = vec![row(r#"{"message":{"content":"legacy user text"}}"#, "t1")];
-        let totals = count_rows(rows);
-        assert_eq!(totals.user, 0, "the bug: this IS a user turn");
-        assert_eq!(totals.assistant, 1, "…and Python counts it as an assistant");
-        assert_eq!(totals.commands, 0, "…so it is not a command either");
-    }
-
-    #[test]
     fn message_type_dims_follow_the_pipelines_rules() {
         let rows = vec![
             row(
@@ -625,9 +600,9 @@ mod tests {
     #[test]
     fn an_empty_raw_json_is_counted_as_an_assistant_not_skipped() {
         // `json.loads(rj) if rj else {}` — NULL and '' become an empty dict,
-        // which has no `type` and no `message.role`, so DIV-002's fall-through
-        // files it as an assistant message AND as a step of the command before
-        // it. "Nothing to parse" is not "nothing to count".
+        // which says of no one that it is theirs, so it is filed as an assistant
+        // message and as a step of the command before it. "Nothing to parse" is not
+        // "nothing to count".
         let rows = vec![
             row(r#"{"type":"human","message":{"content":"go"}}"#, "t1"),
             Row {
@@ -730,10 +705,15 @@ mod tests {
             numbers(vec![row(ask, "t1"), row(tools, "t2"), row(note, "t3")]),
             (1, 1, 2, 1)
         );
-        // Nobody asked for what comes after the note, nor for what comes first.
+        // Nobody asked for what comes first.
         assert_eq!(
             numbers(vec![row(tools, "t1"), row(note, "t2"), row(tools, "t3")]),
             (0, 0, 0, 0)
+        );
+        // What was under way when the user stopped it can still come in.
+        assert_eq!(
+            numbers(vec![row(ask, "t1"), row(note, "t2"), row(tools, "t3")]),
+            (1, 1, 2, 1)
         );
         // The other session's reply goes on, and only that one is cut short.
         assert_eq!(

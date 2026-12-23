@@ -54,6 +54,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
+use stax_adapters::base::SourceAdapter;
 use stax_core::settings::app_dir;
 
 use crate::click::Output;
@@ -98,21 +99,16 @@ pub enum BackupVerb {
         #[arg(long, overrides_with = "enable")]
         disable: bool,
     },
-    /// Create an incremental backup of every agent's session data.
+    /// Back up what your coding agents stored here, and staxtrace's own data.
     ///
-    /// `~/.claude` (sessions, file history, plans, tasks, todos, settings,
-    /// shell snapshots, prompt history) mirrors at the backup root, exactly as
-    /// before, so existing restores keep working. Every OTHER registered
-    /// adapter's source roots — self-declared by each adapter via
-    /// `source_roots()` / `watch_paths()`, never listed here — copy under
-    /// `sources/<adapter>/` with a `sources/manifest.json` mapping each
-    /// subdir back to its original absolute path. Excludes debug logs and
-    /// plugin binaries to save space.
+    /// `~/.claude` (sessions, file history, plans, tasks, todos, settings, shell
+    /// snapshots, prompt history) is copied as it is, without debug logs and
+    /// plugins. The session folders of every other agent go into
+    /// `sources/<agent>/`, and `sources/manifest.json` says where each came from.
     ///
-    /// Uses hard links for efficiency — unchanged files cost zero disk. Files
-    /// that vanish or partly copy because an agent is writing to the tree right
-    /// now (rsync 24 / 23) are reported, not fatal — a live machine must still be
-    /// able to finish a backup.
+    /// Unchanged files are hard links to the backup before and take no space.
+    /// Files that an agent is writing right now may be left out; that is reported
+    /// and doesn't stop the backup.
     Create {
         /// Optional label for the backup
         #[arg(long, value_name = "LABEL")]
@@ -172,6 +168,7 @@ pub fn run_backup(args: &BackupArgs) -> Result<Output> {
             label.as_deref(),
             *keep,
             to_url.as_deref(),
+            &stax_adapters::registry::registered(),
             &Env::from_process(),
             &SystemRunner,
         )),
@@ -448,13 +445,12 @@ pub fn list(root: &Path) -> Output {
         if !entry.is_dir() {
             continue;
         }
-        // `backup list` prints the *jsonl* count under the label "files" —
-        // `file_count = sum(1 for _ in b.rglob("*.jsonl"))`. Ported as found.
-        let (_, jsonl, bytes) = measure(entry);
+        let (_, logs, bytes) = measure(entry, &[]);
         let megabytes = bytes as f64 / f64::from(1_u32 << 20);
         out.push_str(&format!(
-            "  {}  ({jsonl} files, {megabytes:.1} MB)\n",
+            "  {}  ({}, {megabytes:.1} MB)\n",
             file_name(entry),
+            session_logs(logs),
         ));
     }
     Output::ok(out)
@@ -473,21 +469,16 @@ fn sorted_entries(root: &Path) -> Vec<PathBuf> {
     entries
 }
 
-/// The three `rglob` walks `list` / `create` / `restore` run, in one pass:
-/// `(total_files, jsonl_entries, total_bytes)`.
-///
-/// * `total_files` — `sum(1 for _ in b.rglob("*") if _.is_file())`. `is_file()`
-///   **follows** symlinks, so a symlink to a regular file counts.
-/// * `jsonl_entries` — `sum(1 for _ in b.rglob("*.jsonl"))`, over **every**
-///   matched entry, files and directories alike: `rglob` does not filter by
-///   kind and the reference does not either.
-/// * `total_bytes` — `sum(f.stat().st_size …)`, also following symlinks.
-///
-/// Recursion, on the other hand, uses `symlink_metadata`: `rglob` in CPython
-/// 3.12 does not descend into a symlinked directory.
-fn measure(root: &Path) -> (u64, u64, u64) {
+fn session_logs(count: u64) -> String {
+    format!("{count} session log{}", if count == 1 { "" } else { "s" })
+}
+
+/// How many files a backup has, how many of them are session logs, and how many
+/// bytes. A link to a file counts as the file; a link to a folder isn't followed.
+/// What is called one of `without` at the top is not counted.
+fn measure(root: &Path, without: &[&str]) -> (u64, u64, u64) {
     let mut total_files = 0_u64;
-    let mut jsonl = 0_u64;
+    let mut logs = 0_u64;
     let mut bytes = 0_u64;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -496,9 +487,13 @@ fn measure(root: &Path) -> (u64, u64, u64) {
         };
         for entry in reader.flatten() {
             let path = entry.path();
-            // `pathlib` matches dotfiles; there is no hidden-name exclusion.
-            if file_name(&path).ends_with(".jsonl") {
-                jsonl += 1;
+            let name = file_name(&path);
+            if dir == root && without.contains(&&*name) {
+                continue;
+            }
+            // Codex packs its older ones.
+            if name.ends_with(".jsonl") || name.ends_with(".jsonl.zst") {
+                logs += 1;
             }
             let Ok(link_meta) = std::fs::symlink_metadata(&path) else {
                 continue;
@@ -515,7 +510,7 @@ fn measure(root: &Path) -> (u64, u64, u64) {
             }
         }
     }
-    (total_files, jsonl, bytes)
+    (total_files, logs, bytes)
 }
 
 fn file_name(path: &Path) -> String {
@@ -733,11 +728,12 @@ pub fn sanitise_label(label: &str) -> String {
         .collect()
 }
 
-/// `backup_create`.
+/// `stax backup create`: what `adapters` know of, and staxtrace's own data.
 pub fn create<R: Runner + ?Sized>(
     label: Option<&str>,
     keep: u64,
     to_url: Option<&str>,
+    adapters: &[Box<dyn SourceAdapter>],
     env: &Env,
     runner: &R,
 ) -> Output {
@@ -755,12 +751,11 @@ pub fn create<R: Runner + ?Sized>(
         return out;
     }
 
-    let claude_dir = &env.claude_dir;
-    if !claude_dir.exists() {
-        out.stdout.push_str(&format!(
-            "  No {}/ found — nothing to back up.\n",
-            display(claude_dir)
-        ));
+    let claude_dir = Some(&env.claude_dir).filter(|dir| dir.exists());
+    let others = other_sources(adapters, env);
+    if claude_dir.is_none() && others.is_empty() {
+        out.stdout
+            .push_str("  No coding agent has stored anything here: nothing to back up.\n");
         return out;
     }
 
@@ -783,74 +778,23 @@ pub fn create<R: Runner + ?Sized>(
     }
 
     let previous = latest_backup(&root);
-    let argv = create_rsync_argv(claude_dir, &dest, previous.as_deref());
-
-    out.stdout
-        .push_str(&format!("  Backing up ~/.claude → {}\n", display(&dest)));
-    out.stdout.push_str(&format!(
-        "  (excluding: {}...)\n",
-        EXCLUDES
-            .iter()
-            .take(4)
-            .map(|exclude| exclude.trim_end_matches('/'))
-            .collect::<Vec<_>>()
-            .join(", ")
-    ));
-
-    match runner.run(&argv, 600) {
-        Spawn::Completed { code, stderr } => {
-            let (ok, message) =
-                stax_sync::replicate::rsync_outcome(code, &stderr, &display(claude_dir));
-            if !ok {
-                out.stdout.push_str(&format!("  rsync error: {message}\n"));
-                out.stderr.push_str(&format!(
-                    "backup create failed: rsync exited {code}: {message}\n"
-                ));
-                let _ = std::fs::remove_dir_all(&dest);
-                out.code = 1;
-                return out;
-            }
-            if !message.is_empty() {
-                out.stdout.push_str(&message);
-                out.stdout.push('\n');
-                out.stderr.push_str(&format!(
-                    "backup create: rsync exited {code} (tolerated): {}\n",
-                    stax_sync::replicate::rsync_reported(&stderr, 6)
-                ));
-            }
-            capture_state(&dest, env, &mut out);
-            report_sources(
-                &backup_adapter_sources(&dest, previous.as_deref(), env),
-                &mut out,
-            );
-            let (total_files, jsonl_files, bytes) = measure(&dest);
-            let megabytes = bytes as f64 / f64::from(1_u32 << 20);
-            out.stdout.push_str(&format!(
-                "  Done: {total_files} files ({jsonl_files} JSONL), {megabytes:.1} MB\n"
-            ));
-        }
-        Spawn::NotFound => {
-            out.stdout
-                .push_str("  rsync not found — falling back to shutil copy\n");
-            copytree_ignoring(claude_dir, &dest, &ignore_names());
-            capture_state(&dest, env, &mut out);
-            report_sources(
-                &backup_adapter_sources(&dest, previous.as_deref(), env),
-                &mut out,
-            );
-            let (total_files, _, _) = measure(&dest);
-            out.stdout
-                .push_str(&format!("  Done: {total_files} files\n"));
-        }
-        Spawn::TimedOut => {
-            out.stdout.push_str("  Backup timed out (>10 min).\n");
-            out.stderr
-                .push_str("backup create failed: rsync timed out after 600s\n");
-            let _ = std::fs::remove_dir_all(&dest);
-            out.code = 1;
-            return out;
-        }
+    if let Some(claude_dir) = claude_dir
+        && !copy_claude(claude_dir, &dest, previous.as_deref(), runner, &mut out)
+    {
+        let _ = std::fs::remove_dir_all(&dest);
+        out.code = 1;
+        return out;
     }
+    capture_state(&dest, env, &mut out);
+    let copied = copy_sources(&dest, previous.as_deref(), others);
+    report_sources(&copied, claude_dir.is_some(), &mut out);
+    let (total_files, logs, bytes) = measure(&dest, &[]);
+    let megabytes = bytes as f64 / f64::from(1_u32 << 20);
+    out.stdout.push_str(&format!(
+        "  Done: {total_files} files ({}), {megabytes:.1} MB, in {}\n",
+        session_logs(logs),
+        display(&dest)
+    ));
 
     prune_backups(&root, keep, &mut out);
 
@@ -864,8 +808,55 @@ pub fn create<R: Runner + ?Sized>(
     out
 }
 
-/// `shutil.ignore_patterns(*[e.rstrip("/") for e in excludes])` — the names the
-/// `rsync not found` fallback skips.
+/// Copy `~/.claude` into the new backup, and say whether that worked.
+fn copy_claude<R: Runner + ?Sized>(
+    claude_dir: &Path,
+    dest: &Path,
+    previous: Option<&Path>,
+    runner: &R,
+    out: &mut Output,
+) -> bool {
+    let excluded: Vec<&str> = ignore_names().into_iter().take(4).collect();
+    out.stdout.push_str(&format!(
+        "  Backing up ~/.claude (without {}...)\n",
+        excluded.join(", ")
+    ));
+    match runner.run(&create_rsync_argv(claude_dir, dest, previous), 600) {
+        Spawn::Completed { code, stderr } => {
+            let (ok, message) =
+                stax_sync::replicate::rsync_outcome(code, &stderr, &display(claude_dir));
+            if !ok {
+                out.stdout.push_str(&format!("  rsync error: {message}\n"));
+                out.stderr.push_str(&format!(
+                    "backup create failed: rsync exited {code}: {message}\n"
+                ));
+                return false;
+            }
+            if !message.is_empty() {
+                out.stdout.push_str(&message);
+                out.stdout.push('\n');
+                out.stderr.push_str(&format!(
+                    "backup create: rsync exited {code} (tolerated): {}\n",
+                    stax_sync::replicate::rsync_reported(&stderr, 6)
+                ));
+            }
+        }
+        Spawn::NotFound => {
+            out.stdout
+                .push_str("  rsync not found: copying every file, also unchanged ones\n");
+            copytree_ignoring(claude_dir, dest, &ignore_names());
+        }
+        Spawn::TimedOut => {
+            out.stdout.push_str("  Backup timed out (>10 min).\n");
+            out.stderr
+                .push_str("backup create failed: rsync timed out after 600s\n");
+            return false;
+        }
+    }
+    true
+}
+
+/// The names in `~/.claude` that aren't backed up.
 fn ignore_names() -> Vec<&'static str> {
     EXCLUDES
         .iter()
@@ -967,6 +958,9 @@ const STATE_FOLDER: &str = "staxtrace-state";
 /// What that folder is called in backups made before the rename.
 const OLD_STATE_FOLDER: &str = "stackunderflow-state";
 
+/// What a backup has at its top that isn't from `~/.claude`.
+const NOT_CLAUDES: [&str; 3] = ["sources", STATE_FOLDER, OLD_STATE_FOLDER];
+
 /// `_capture_state(dest)`.
 fn capture_state(dest: &Path, env: &Env, out: &mut Output) {
     let state_dest = dest.join(STATE_FOLDER);
@@ -1022,58 +1016,66 @@ fn sqlite_backup(src: &Path, dest: &Path) -> Result<(), String> {
         .map_err(|err| err.to_string())
 }
 
-/// `_backup_adapter_sources(dest, previous)` — `(adapter, original, subdir)`.
-fn backup_adapter_sources(
+/// Where other agents than Claude Code keep their sessions on this machine: the
+/// agent, the folder or file, and its name in a backup.
+fn other_sources<'a>(
+    adapters: &'a [Box<dyn SourceAdapter>],
+    env: &Env,
+) -> Vec<(&'a str, PathBuf, String)> {
+    let main_payload = py_resolve(&env.claude_dir);
+    let roots = adapters.iter().flat_map(|adapter| {
+        let roots = adapter.source_roots().into_iter().enumerate();
+        roots.map(|(index, root)| {
+            let subdir = format!("{index}-{}", file_name(&root));
+            (adapter.name(), root, subdir)
+        })
+    });
+    roots
+        .filter(|(_, root, _)| root.exists() && !py_resolve(root).starts_with(&main_payload))
+        .collect()
+}
+
+/// Copy `sources` into the backup: `(agent, original, subdir)` of each that worked.
+fn copy_sources(
     dest: &Path,
     previous: Option<&Path>,
-    env: &Env,
+    sources: Vec<(&str, PathBuf, String)>,
 ) -> Vec<(String, String, String)> {
     let mut copied: Vec<(String, String, String)> = Vec::new();
     let src_base = dest.join("sources");
-    let main_payload = py_resolve(&env.claude_dir);
-    for adapter in stax_adapters::registry::registered() {
-        for (index, root) in adapter.source_roots().into_iter().enumerate() {
-            if !root.exists() {
-                continue;
+    for (agent, root, subdir) in sources {
+        let target = src_base.join(agent).join(&subdir);
+        let _ = std::fs::create_dir_all(&target);
+        let mut argv = vec!["rsync".to_owned(), "-a".to_owned()];
+        if let Some(previous) = previous {
+            let prev_root = previous.join("sources").join(agent).join(&subdir);
+            if prev_root.exists() {
+                argv.push("--link-dest".to_owned());
+                argv.push(display(&prev_root));
             }
-            let resolved = py_resolve(&root);
-            if resolved == main_payload || resolved.starts_with(&main_payload) {
-                continue;
-            }
-            let subdir = format!("{index}-{}", file_name(&root));
-            let target = src_base.join(adapter.name()).join(&subdir);
-            let _ = std::fs::create_dir_all(&target);
-            let mut argv = vec!["rsync".to_owned(), "-a".to_owned()];
-            if let Some(previous) = previous {
-                let prev_root = previous.join("sources").join(adapter.name()).join(&subdir);
-                if prev_root.exists() {
-                    argv.push("--link-dest".to_owned());
-                    argv.push(display(&prev_root));
-                }
-            }
-            if root.is_dir() {
-                argv.push(format!("{}/", display(&root)));
-            } else {
-                argv.push(display(&root));
-            }
-            argv.push(format!("{}/", display(&target)));
-            match SystemRunner.run(&argv, 600) {
-                Spawn::Completed { code: 0, .. } => {}
-                Spawn::Completed { .. } | Spawn::TimedOut => continue,
-                Spawn::NotFound => {
-                    if root.is_dir() {
-                        copytree_ignoring(&root, &target, &[]);
-                    } else {
-                        let _ = std::fs::copy(&root, target.join(file_name(&root)));
-                    }
-                }
-            }
-            copied.push((
-                adapter.name().to_owned(),
-                display(&root),
-                format!("{}/{subdir}", adapter.name()),
-            ));
         }
+        if root.is_dir() {
+            argv.push(format!("{}/", display(&root)));
+        } else {
+            argv.push(display(&root));
+        }
+        argv.push(format!("{}/", display(&target)));
+        match SystemRunner.run(&argv, 600) {
+            Spawn::Completed { code: 0, .. } => {}
+            Spawn::Completed { .. } | Spawn::TimedOut => continue,
+            Spawn::NotFound => {
+                if root.is_dir() {
+                    copytree_ignoring(&root, &target, &[]);
+                } else {
+                    let _ = std::fs::copy(&root, target.join(file_name(&root)));
+                }
+            }
+        }
+        copied.push((
+            agent.to_owned(),
+            display(&root),
+            format!("{agent}/{subdir}"),
+        ));
     }
     if !copied.is_empty() {
         let mut names: Vec<&str> = copied.iter().map(|(name, _, _)| name.as_str()).collect();
@@ -1110,8 +1112,7 @@ fn backup_adapter_sources(
     copied
 }
 
-/// `_report_sources(copied)`.
-fn report_sources(copied: &[(String, String, String)], out: &mut Output) {
+fn report_sources(copied: &[(String, String, String)], has_claude: bool, out: &mut Output) {
     let mut agents: Vec<&str> = copied.iter().map(|(name, _, _)| name.as_str()).collect();
     agents.sort_unstable();
     agents.dedup();
@@ -1119,8 +1120,9 @@ fn report_sources(copied: &[(String, String, String)], out: &mut Output) {
         out.stdout
             .push_str("  Sources: no other agents with data on this machine.\n");
     } else {
+        let other = if has_claude { "other " } else { "" };
         out.stdout.push_str(&format!(
-            "  Sources: {} root(s) from {} other agent(s): {}\n",
+            "  Sources: {} root(s) from {} {other}agent(s): {}\n",
             copied.len(),
             agents.len(),
             agents.join(", ")
@@ -1221,7 +1223,22 @@ pub fn restore<R: Runner + ?Sized, C: Confirm + ?Sized>(
     }
 
     let dest = &env.claude_dir;
-    let (total_files, _, _) = measure(&source);
+    let (total_files, _, _) = measure(&source, &NOT_CLAUDES);
+    let others = source.join("sources");
+    let others = if others.exists() {
+        format!(
+            "  The sessions of other agents stay in {}; manifest.json there says where each folder belongs.\n",
+            display(&others)
+        )
+    } else {
+        String::new()
+    };
+    if total_files == 0 {
+        out.stdout
+            .push_str("  This backup has nothing from ~/.claude.\n");
+        out.stdout.push_str(&others);
+        return out;
+    }
 
     if dry_run {
         out.stdout.push_str(&format!(
@@ -1229,6 +1246,7 @@ pub fn restore<R: Runner + ?Sized, C: Confirm + ?Sized>(
             display(&source),
             display(dest)
         ));
+        out.stdout.push_str(&others);
         return out;
     }
 
@@ -1254,14 +1272,18 @@ pub fn restore<R: Runner + ?Sized, C: Confirm + ?Sized>(
     ));
     let argv = restore_rsync_argv(&source, dest);
     match runner.run(&argv, 300) {
-        Spawn::Completed { code: 0, .. } => out.stdout.push_str("  Restore complete.\n"),
+        Spawn::Completed { code: 0, .. } => {
+            out.stdout.push_str("  Restore complete.\n");
+            out.stdout.push_str(&others);
+        }
         Spawn::Completed { stderr, .. } => {
             out.stdout
                 .push_str(&format!("  rsync error: {}\n", stderr.trim()));
         }
         Spawn::NotFound => {
-            copytree_ignoring(&source, dest, &["sources", STATE_FOLDER, OLD_STATE_FOLDER]);
-            out.stdout.push_str("  Restore complete (via shutil).\n");
+            copytree_ignoring(&source, dest, &NOT_CLAUDES);
+            out.stdout.push_str("  Restore complete.\n");
+            out.stdout.push_str(&others);
         }
         // `subprocess.TimeoutExpired` is NOT caught here (it IS in `create`), so
         // the reference dies with a traceback at exit **1**. The port declines
@@ -1476,7 +1498,7 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.ends_with("  2026-07-30_120000  (1 files, 0.0 MB)\n"),
+            out.ends_with("  2026-07-30_120000  (1 session log, 0.0 MB)\n"),
             "{out}"
         );
         assert_eq!(out.lines().count(), 3, "header, blank, one row: {out}");
@@ -1490,7 +1512,7 @@ mod tests {
         std::fs::write(root.join("b/.hidden/a.jsonl"), "x").unwrap();
         let out = list(&root).stdout;
         assert!(
-            out.contains("(1 files,"),
+            out.contains("(1 session log,"),
             "pathlib rglob has no dot rule: {out}"
         );
     }
@@ -1502,7 +1524,7 @@ mod tests {
         std::fs::create_dir_all(root.join("b")).unwrap();
         // 1.5 MiB exactly.
         std::fs::write(root.join("b/blob"), vec![0_u8; 1_572_864]).unwrap();
-        assert!(list(&root).stdout.contains("(0 files, 1.5 MB)"));
+        assert!(list(&root).stdout.contains("(0 session logs, 1.5 MB)"));
     }
 
     #[test]
@@ -1525,6 +1547,59 @@ mod tests {
         let out = verify(&root, Some("../etc"));
         assert_eq!(out.code, 1);
         assert_eq!(out.stdout, "  Invalid backup name.\n");
+    }
+
+    /// A home with nothing in it, and the sessions of Codex if it `has_codex`.
+    fn home(scratch: &Scratch, has_codex: bool) -> (Env, Vec<Box<dyn SourceAdapter>>) {
+        if has_codex {
+            scratch.file(".codex/sessions/2026/12/rollout-1.jsonl", "{}\n");
+            scratch.file(".codex/sessions/2026/11/rollout-2.jsonl.zst", "packed");
+        }
+        let env = Env {
+            state_dir: scratch.path().join(".staxtrace"),
+            claude_dir: scratch.path().join(".claude"),
+            home: scratch.path().to_owned(),
+            system: "Linux".to_owned(),
+            now_epoch_secs: 1_800_000_000,
+            stax_bin: None,
+        };
+        let codex = stax_adapters::codex::CodexAdapter::with_home(&scratch.path().join(".codex"));
+        (env, vec![Box::new(codex)])
+    }
+
+    #[test]
+    fn without_claude_code_the_other_agents_are_backed_up() {
+        let scratch = Scratch::new("codex-only");
+        let (env, adapters) = home(&scratch, true);
+        let made = create(Some("try"), 10, None, &adapters, &env, &SystemRunner);
+        assert_eq!(made.code, 0, "{}", made.stdout);
+        assert!(made.stdout.contains("from 1 agent(s): codex"));
+        assert!(made.stdout.contains("(2 session logs)"), "{}", made.stdout);
+
+        let backup = latest_backup(&env.backup_root()).unwrap();
+        let sources = backup.join("sources");
+        let log = "codex/0-sessions/2026/11/rollout-2.jsonl.zst";
+        assert_eq!(std::fs::read(sources.join(log)).unwrap(), b"packed");
+        assert!(sources.join("manifest.json").exists());
+
+        let back = restore(
+            &file_name(&backup),
+            true,
+            &env,
+            &SystemRunner,
+            &mut StdinConfirm,
+        );
+        assert!(back.stdout.contains("nothing from ~/.claude"));
+        assert!(back.stdout.contains("manifest.json"), "{}", back.stdout);
+    }
+
+    #[test]
+    fn where_no_agent_was_used_there_is_nothing_to_back_up() {
+        let scratch = Scratch::new("nobody");
+        let (env, adapters) = home(&scratch, false);
+        let made = create(None, 10, None, &adapters, &env, &SystemRunner);
+        assert!(made.stdout.contains("nothing to back up"));
+        assert!(!env.backup_root().exists());
     }
 
     #[test]
