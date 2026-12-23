@@ -2658,28 +2658,36 @@ pub mod outcome {
         Ok(Some((fields, read_to)))
     }
 
-    /// How much an outcome says about a session with several actions: one that
-    /// went wrong more than one that went right, a clear answer more than none.
-    fn weight(fields: &OutcomeFields) -> (u8, f64) {
+    /// How much an outcome says about a session with several actions: one of the
+    /// `wanted` more than any other, one that went wrong more than one that went
+    /// right, a clear answer more than none.
+    fn weight(fields: &OutcomeFields, wanted: &[&str]) -> (bool, u8, f64) {
         let outcome = match fields.outcome.as_str() {
             "reverted" => 3,
             "failed" => 2,
             "worked" => 1,
             _ => 0,
         };
-        (outcome, fields.outcome_confidence)
+        let asked_for = wanted.contains(&fields.outcome.as_str());
+        (asked_for, outcome, fields.outcome_confidence)
     }
 
     /// What became of the actions at `places` of one session, in order. When
     /// they went differently, the one that says most.
+    ///
+    /// What a tool returned decides nothing, and `is_sidechain` is stored after
+    /// it: asking would read all of a session's files and output from the disk.
     fn judge(
         conn: &Connection,
         session_fk: i64,
         places: &[i64],
         file: Option<&str>,
+        wanted: &[&str],
     ) -> Result<Option<OutcomeFields>> {
         let mut messages = conn.prepare_cached(
-            "SELECT id, seq, role, content_text, tools_json, is_sidechain \
+            "SELECT id, seq, role, content_text, tools_json, \
+                    CASE WHEN role = 'user' AND content_text = '' THEN 0 \
+                         ELSE is_sidechain END \
              FROM messages WHERE session_fk = ? AND seq >= ? ORDER BY seq, id",
         )?;
         // A store from before commands were recorded has none to offer.
@@ -2713,9 +2721,16 @@ pub mod outcome {
             else {
                 break;
             };
+            // Nothing says more than the user that it worked, if that is asked.
+            if wanted == ["worked"]
+                && fields.outcome == "worked"
+                && fields.outcome_confidence >= CONF_EXPLICIT
+            {
+                return Ok(Some(fields));
+            }
             if said
                 .as_ref()
-                .is_none_or(|said| weight(&fields) >= weight(said))
+                .is_none_or(|said| weight(&fields, wanted) >= weight(said, wanted))
             {
                 said = Some(fields);
             }
@@ -2768,7 +2783,8 @@ pub mod outcome {
 
         let mut out: Vec<SessionMatch> = Vec::new();
         for (session_fk, mut session_match) in meta_rows {
-            let Some(fields) = judge(conn, session_fk, &places[&session_fk], file)? else {
+            let places = &places[&session_fk];
+            let Some(fields) = judge(conn, session_fk, places, file, wanted_outcomes)? else {
                 continue;
             };
             if !wanted_outcomes.contains(&fields.outcome.as_str()) {
@@ -3492,11 +3508,7 @@ pub fn find_sessions_where_action_worked(
         params.push(rusqlite::types::Value::Text(iso.clone()));
     }
     let sql = format!(
-        "SELECT s.id AS sfk, MAX(m.seq) AS anchor_seq \
-         FROM messages m \
-         JOIN sessions s ON s.id = m.session_fk \
-         JOIN projects p ON p.id = s.project_id \
-         WHERE {} GROUP BY s.id",
+        "SELECT m.session_fk, m.seq FROM messages m WHERE {}",
         where_clauses.join(" AND ")
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -3505,9 +3517,9 @@ pub fn find_sessions_where_action_worked(
             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let ran = last_tool_calls(conn, needle, filters.project, since_iso.as_deref())?;
+    let ran = tool_calls(conn, needle, filters.project, since_iso.as_deref())?;
     said.extend(ran.unwrap_or_default());
-    let mut places = SubAgents::of(conn)?.last_places(conn, said)?;
+    let mut places = SubAgents::of(conn)?.places(conn, said)?;
 
     narrow_to_file(conn, &mut places, filters.file_path, &mut None)?;
 
@@ -3684,23 +3696,26 @@ impl SubAgents {
         }
         Ok(out)
     }
-
-    /// The last of `places` in each session.
-    fn last_places(
-        &self,
-        conn: &Connection,
-        places: Vec<(i64, i64)>,
-    ) -> Result<HashMap<i64, Vec<i64>>> {
-        let mut last = self.places(conn, places)?;
-        for seqs in last.values_mut() {
-            seqs.drain(..seqs.len().saturating_sub(1));
-        }
-        Ok(last)
-    }
 }
 
-/// Where a message sits: `sessions.id` and its place in the session.
-const POSITION_SQL: &str = "SELECT session_fk, seq FROM messages WHERE id = ?";
+/// Where the messages `ids` sit: `sessions.id` and the place in the session.
+///
+/// Many at a time: `messages` is a view over a table per month, and asking all
+/// of them for one message after the other takes ten times as long.
+fn positions(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, (i64, i64)>> {
+    let mut out = HashMap::with_capacity(ids.len());
+    for ids in ids.chunks(500) {
+        let mut found = conn.prepare_cached(&format!(
+            "SELECT id, session_fk, seq FROM messages WHERE id IN ({})",
+            placeholders(ids.len())
+        ))?;
+        let mut rows = found.query(rusqlite::params_from_iter(ids))?;
+        while let Some(row) = rows.next()? {
+            out.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
+        }
+    }
+    Ok(out)
+}
 
 /// Whether the store records single tool calls (`message_tool_mart`). One made
 /// before that table existed, or never refreshed, does not.
@@ -3745,7 +3760,6 @@ fn file_calls(
     since_iso: Option<&str>,
     mode: outcome::Mode,
 ) -> Result<Option<Vec<FileCall>>> {
-    use rusqlite::OptionalExtension as _;
     use rusqlite::types::Value;
 
     if !calls_recorded(conn) {
@@ -3768,32 +3782,27 @@ fn file_calls(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    let mut position = conn.prepare(POSITION_SQL)?;
-    let mut out = Vec::with_capacity(calls.len());
-    for (message_id, session_id) in calls {
-        let found = position
-            .query_row([message_id], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?;
-        if let Some((session_fk, seq)) = found {
-            out.push(FileCall {
-                session_fk,
-                session_id,
-                seq,
-            });
-        }
-    }
-    Ok(Some(out))
+    let ids: Vec<i64> = calls.iter().map(|(message_id, _)| *message_id).collect();
+    let positions = positions(conn, &ids)?;
+    let placed = calls.into_iter().filter_map(|(message_id, session_id)| {
+        let (session_fk, seq) = *positions.get(&message_id)?;
+        Some(FileCall {
+            session_fk,
+            session_id,
+            seq,
+        })
+    });
+    Ok(Some(placed.collect()))
 }
 
-/// The last call per session to a tool whose name or command contains `needle`,
-/// as `(sessions.id, seq)`. `None` when the store keeps no record of single calls.
-fn last_tool_calls(
+/// The calls to a tool whose name or command contains `needle`, as
+/// `(sessions.id, seq)`. `None` when the store keeps no record of single calls.
+fn tool_calls(
     conn: &Connection,
     needle: &str,
     project: Option<&str>,
     since_iso: Option<&str>,
 ) -> Result<Option<Vec<(i64, i64)>>> {
-    use rusqlite::OptionalExtension as _;
     use rusqlite::types::Value;
 
     if !calls_recorded(conn) {
@@ -3807,7 +3816,7 @@ fn last_tool_calls(
         "t.tool_name LIKE ?1"
     };
     let mut sql = format!(
-        "SELECT t.message_id, MAX(t.ts) FROM message_tool_mart t \
+        "SELECT DISTINCT t.message_id FROM message_tool_mart t \
          JOIN projects p ON p.id = t.project_id WHERE {what} AND t.ts >= ?2"
     );
     let mut params = vec![
@@ -3818,23 +3827,14 @@ fn last_tool_calls(
         sql.push_str(" AND p.slug = ?3");
         params.push(Value::Text(slug.to_owned()));
     }
-    sql.push_str(" GROUP BY t.session_id");
-    let last = conn
+    let calls = conn
         .prepare(&sql)?
         .query_map(rusqlite::params_from_iter(params), |row| {
             row.get::<_, i64>(0)
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    let mut position = conn.prepare(POSITION_SQL)?;
-    let mut out = Vec::with_capacity(last.len());
-    for message_id in last {
-        let found = position
-            .query_row([message_id], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?;
-        out.extend(found);
-    }
-    Ok(Some(out))
+    Ok(Some(positions(conn, &calls)?.into_values().collect()))
 }
 
 /// Every edit of the file `resolved` or of one under it, by session.
@@ -4543,7 +4543,7 @@ fn action_worked_fts(
         return Ok(None); // index unpopulated → caller runs the combined scan
     };
 
-    // ── exact tool half: the recorded calls, else LIKE + MAX(seq) anchor ──
+    // ── exact tool half: the recorded calls, else LIKE ──
     let mut where_clauses = vec!["m.tools_json LIKE ?".to_string()];
     let mut params: Vec<rusqlite::types::Value> =
         vec![rusqlite::types::Value::Text(format!("%{needle}%"))];
@@ -4556,14 +4556,10 @@ fn action_worked_fts(
         params.push(rusqlite::types::Value::Text(iso.to_owned()));
     }
     let tool_sql = format!(
-        "SELECT s.id AS sfk, MAX(m.seq) AS anchor_seq \
-         FROM messages m \
-         JOIN sessions s ON s.id = m.session_fk \
-         JOIN projects p ON p.id = s.project_id \
-         WHERE {} GROUP BY s.id",
+        "SELECT m.session_fk, m.seq FROM messages m WHERE {}",
         where_clauses.join(" AND ")
     );
-    let mut found = match last_tool_calls(conn, needle, project, since_iso)? {
+    let mut found = match tool_calls(conn, needle, project, since_iso)? {
         Some(calls) => calls,
         None => conn
             .prepare(&tool_sql)?
@@ -4573,7 +4569,7 @@ fn action_worked_fts(
             .collect::<rusqlite::Result<Vec<_>>>()?,
     };
 
-    // ── content half: FTS-selected sessions → bounded anchor lookup ──
+    // ── content half: FTS-selected sessions → where they say it ──
     let content_sids: Vec<String> = hits
         .iter()
         .filter(|hit| !hit.session_id.is_empty())
@@ -4606,9 +4602,8 @@ fn action_worked_fts(
             chunk_params.push(rusqlite::types::Value::Text(iso.to_owned()));
         }
         let sql = format!(
-            "SELECT s.id AS sfk, {WORK_OF} AS sid, MAX(m.seq) AS anchor_seq \
-             FROM messages m JOIN sessions s ON s.id = m.session_fk \
-             WHERE {} GROUP BY s.id",
+            "SELECT s.id, {WORK_OF}, m.seq \
+             FROM messages m JOIN sessions s ON s.id = m.session_fk WHERE {}",
             clauses.join(" AND ")
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -4621,13 +4616,13 @@ fn action_worked_fts(
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (fk, sid, content_anchor) in rows {
-            found.push((fk, content_anchor));
+        for (fk, sid, place) in rows {
+            found.push((fk, place));
             let more = more_by_sid.get(&sid).copied().unwrap_or(0);
             more_by_fk.insert(sub_agents.session(fk), more);
         }
     }
-    let mut places = sub_agents.last_places(conn, found)?;
+    let mut places = sub_agents.places(conn, found)?;
 
     // `--file` narrowing, after both halves are unioned — the reference does it
     // here too, so a file filter never changes which half found a session.
@@ -6324,7 +6319,7 @@ mod tests {
 
         // `memory worked` looks for tools by name, on the same record.
         let named = |tool: &str, project: Option<&str>| {
-            last_tool_calls(&conn, tool, project, None)
+            tool_calls(&conn, tool, project, None)
                 .expect("runs")
                 .expect("recorded")
                 .len()
@@ -6395,6 +6390,21 @@ mod tests {
         };
         assert_eq!(worked("pytest"), [SESSION]);
         assert!(worked("cargo test").is_empty());
+
+        // It was run again, and nobody said anything about that.
+        conn.execute_batch(
+            r#"INSERT INTO messages_202601
+                 (id, session_fk, seq, timestamp, role, content_text, tools_json)
+               VALUES
+                 (37, 2, 8, '2026-01-03T09:17:00+00:00', 'assistant', '', '["Bash"]'),
+                 (38, 2, 9, '2026-01-03T09:18:00+00:00', 'user', 'now the docs', '[]');
+               INSERT INTO message_tool_mart
+                 (message_id, project_id, session_id, ts, tool_name, command)
+               VALUES (37, 1, 'bbbbbbbb-2222-4222-8222-222222222222',
+                       '2026-01-03T09:17:00+00:00', 'Bash', 'pytest -q');"#,
+        )
+        .expect("another run");
+        assert_eq!(worked("pytest"), [SESSION]);
     }
 
     /// The work of a sub-agent is found in the session that started it, and what
