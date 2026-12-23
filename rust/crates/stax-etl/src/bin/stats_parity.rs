@@ -158,7 +158,16 @@ fn dump(args: &[String]) -> Result<()> {
     let engine = dataset::default_engine()?;
 
     let started = std::time::Instant::now();
-    let (messages, stats) = dataset::get_project_stats_with(&conn, &ids, tz_offset, &engine)?;
+    // The two halves as the server asks for them, each checked against the pair.
+    let stats = dataset::project_stats(&conn, &ids, tz_offset, &engine)?;
+    let messages = dataset::project_messages(&conn, &ids)?;
+    if want_messages {
+        let pair = dataset::get_project_stats_with(&conn, &ids, tz_offset, &engine)?;
+        anyhow::ensure!(
+            pair == (messages.clone(), stats.clone()),
+            "the halves differ from the pair"
+        );
+    }
     let elapsed = started.elapsed().as_secs_f64();
 
     let dir = Path::new(outdir);

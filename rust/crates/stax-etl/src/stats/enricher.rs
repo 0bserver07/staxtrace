@@ -7,14 +7,13 @@
 //! * `aggregator.summarise` (wave 5, RS-3-062) reads all nineteen, plus the
 //!   whole `Interaction` chain, for one project at a time.
 //!
-//! Carrying the aggregator's needs on the mart path would mean cloning every
-//! tool block's `input` (which holds `Write` file bodies) and holding every
-//! `raw_json` blob of a 383K-message store alive for the length of a mart
-//! refresh. Rather than fork the builder — two copies of `_parse_entry` is
-//! exactly how the two ports drift — the two heavy fields are gated behind
-//! [`Detail`]: [`build`] is the mart path, unchanged, and [`build_detailed`] is
-//! the aggregator's. Everything else is populated on both paths, because
-//! everything else is a small string.
+//! # What a record keeps
+//!
+//! A project can hold hundreds of thousands of messages and over a gigabyte of
+//! log lines, and every record of it is in memory at once. So a record keeps
+//! what its reader needs and no more, which is what [`Detail`] says, and no
+//! record keeps the log line it came from. Text that repeats on every record of
+//! a project (the session, the provider) is stored once and shared.
 //!
 //! # What is still not ported
 //!
@@ -33,21 +32,28 @@
 //! `build_enriched_dataset`'s keep their `ORDER BY m.timestamp` exactly as
 //! Python wrote them.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use serde_json::Value;
 
-use super::classifier::{INTERRUPT_API, INTERRUPT_PREFIX, TaggedEntry};
-use super::pytext::{py_char_prefix, py_str, py_strip, py_truthy};
+use stax_adapters::claude::is_request_copy;
+
+use super::classifier::{INTERRUPT_API, INTERRUPT_PREFIX, RawEntry, TaggedEntry, tag_one};
+use super::pytext::{py_char_prefix, py_lstrip, py_str, py_strip, py_truthy};
 use super::sha256;
 
-/// How much of each entry to materialise.
-///
-/// The variants differ in exactly two fields — [`Record::raw_data`] and
-/// [`ToolRef::block`] — and in nothing else. See the module docs.
+/// How much of each entry to keep. Each level keeps what the one before it does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Detail {
-    /// The mart path: no raw payload, tool blocks reduced to their dedup key.
+    /// Counting: a prompt's first 64 characters (its identity), and tools
+    /// reduced to their dedup key.
     Lean,
-    /// The aggregator path: every field Python's `Record` carries.
+    /// Statistics: whole prompts and the tools' names. Not the text of replies
+    /// and tool results, nor what the tools were called with: the aggregator
+    /// asks a few yes/no questions of those, answered while the message is read.
+    Stats,
+    /// Showing messages: everything the message list prints.
     Full,
 }
 
@@ -158,8 +164,11 @@ pub struct ToolBlock {
     pub name: Value,
     /// `blk.get("id", "")`.
     pub id: Value,
-    /// `blk.get("input", {})`.
+    /// `blk.get("input", {})`. `Null` below [`Detail::Full`].
     pub input: Value,
+    /// Whether this call searched files, worked out while `input` was at hand.
+    /// `None` on [`Detail::Full`] builds, which still have the `input`.
+    pub searched: Option<bool>,
 }
 
 /// One tool-use block.
@@ -172,8 +181,9 @@ pub struct ToolRef {
     /// would be falsy — those blocks are never deduplicated and every
     /// occurrence counts.
     pub id_key: Option<String>,
-    /// The full block, on [`Detail::Full`] builds only.
-    pub block: Option<ToolBlock>,
+    /// The call itself, above [`Detail::Lean`]. Shared, because a command's
+    /// `tools_used` lists the same calls its replies do.
+    pub block: Option<Arc<ToolBlock>>,
 }
 
 impl ToolRef {
@@ -205,9 +215,9 @@ impl ToolRef {
 #[derive(Debug, Clone)]
 pub struct Record {
     /// `te.session_id`.
-    pub session_id: String,
+    pub session_id: Arc<str>,
     /// `te.kind`.
-    pub kind: String,
+    pub kind: &'static str,
     /// `raw.get("timestamp", "")`.
     pub timestamp: String,
     /// `msg.get("model", "N/A") if msg else "N/A"` — kept as the wire value,
@@ -216,12 +226,10 @@ pub struct Record {
     pub model: Value,
     /// `_text_from(raw)` — the flattening extraction, not the classifier's.
     ///
-    /// Under [`Detail::Lean`] this is only the first 64 chars: the interaction
-    /// key's material, which is the one thing the mart path reads from it. The
-    /// two predicates the mart path also needs are computed from the full text
-    /// before it is dropped — [`Record::content_is_interrupt`] and
-    /// [`Record::content_is_api_abort`]. A project's worth of full texts was the
-    /// bulk of the resident's per-tick peak.
+    /// Below [`Detail::Full`] only a prompt has it (see [`Record::is_prompt`]),
+    /// and under [`Detail::Lean`] only its first 64 chars, the interaction key's
+    /// material. What else is asked of the text is worked out from all of it
+    /// before it is dropped: the three `content_…` fields below.
     pub content: String,
     /// `_is_interrupt_text(content)` over the FULL text — an interruption
     /// marker opens it.
@@ -229,6 +237,8 @@ pub struct Record {
     /// `content.strip() == INTERRUPT_API` over the FULL text — an aborted-request
     /// turn, which `_next_is_interrupt` looks for after a command.
     pub content_is_api_abort: bool,
+    /// The FULL text opens, after white space, with `Error` or `failed`.
+    pub content_opens_with_error: bool,
     /// `_usage_from(msg)` plus the `reasoning` overlay.
     pub tokens: TokenBag,
     /// `_tools_from(msg)`.
@@ -237,10 +247,34 @@ pub struct Record {
     pub is_error: bool,
     /// `te.error_category`.
     pub error_category: Option<String>,
+    /// The `tool_use_id` of every failed `tool_result` block, as dict keys.
+    /// Empty under [`Detail::Lean`].
+    pub failed_tool_ids: Vec<String>,
     /// `te.is_interruption`.
     pub is_interruption: bool,
     /// `_has_result_block(msg)`.
     pub has_tool_result: bool,
+    /// The fields only the message list prints, on [`Detail::Full`] builds.
+    pub wire: Option<Box<Wire>>,
+    /// `te.provider`.
+    pub provider: Arc<str>,
+    /// `_speed_from(msg)` — `"fast"` or `"standard"`.
+    pub speed: &'static str,
+    /// Whether `tokens["cache_read"]` is truthy — the `cache.hit_rate` numerator.
+    pub cache_read_truthy: bool,
+    /// Python's `rec.model and rec.model != "N/A"`, precomputed.
+    pub model_named: bool,
+    /// `messages.id`, or 0 for an entry that did not come from the store.
+    pub row_id: i64,
+    /// Where SQLite sorts the row's own `timestamp` column: NULL (0) before
+    /// empty (1) before a time (2). See [`Builder::finish_in_time_order`].
+    time_rank: u8,
+}
+
+/// The parts of a log line that identify it, passed through to the message list
+/// exactly as the agent wrote them.
+#[derive(Debug, Clone, Default)]
+pub struct Wire {
     /// `raw.get("uuid", "")`.
     pub uuid: Value,
     /// `raw.get("parentUuid")` — `null` when absent, which is what Python's
@@ -252,19 +286,22 @@ pub struct Record {
     pub message_id: Value,
     /// `raw.get("cwd", "")`.
     pub cwd: Value,
-    /// The whole decoded log line. [`Value::Null`] on [`Detail::Lean`] builds.
-    pub raw_data: Value,
-    /// `te.provider`.
-    pub provider: String,
-    /// `_speed_from(msg)` — `"fast"` or `"standard"`.
-    pub speed: String,
-    /// Whether `tokens["cache_read"]` is truthy — the `cache.hit_rate` numerator.
-    pub cache_read_truthy: bool,
-    /// Python's `rec.model and rec.model != "N/A"`, precomputed.
-    pub model_named: bool,
 }
 
 impl Record {
+    /// A turn the user typed, which starts an interaction: kind `user`, and not
+    /// a tool's result reported back in the user's name.
+    #[must_use]
+    pub fn is_prompt(&self) -> bool {
+        self.kind == "user" && !self.has_tool_result
+    }
+
+    /// Whether the row's own `timestamp` column held a time.
+    #[must_use]
+    pub fn is_timed(&self) -> bool {
+        self.time_rank == 2
+    }
+
     /// The `(model, speed)` tuple every cost collector groups on, as a key.
     ///
     /// Only meaningful when [`Record::model_named`]; the collectors all check
@@ -301,7 +338,7 @@ pub struct Interaction {
     /// Indices of the tool-result records in this chain.
     pub tool_results: Vec<usize>,
     /// `rec.session_id` of the command.
-    pub session_id: String,
+    pub session_id: Arc<str>,
     /// `rec.timestamp` of the command.
     pub start_time: String,
     /// The latest assistant timestamp seen, seeded from the command's.
@@ -364,13 +401,118 @@ pub fn build_with<I: IntoIterator<Item = TaggedEntry>>(
     tagged: I,
     detail: Detail,
 ) -> EnrichedDataset {
-    // step 1 — extract_records
-    let records: Vec<Record> = tagged
-        .into_iter()
-        .map(|te| parse_entry(te, detail))
-        .collect();
+    let mut builder = Builder::new(detail);
+    for entry in tagged {
+        builder.push_tagged(entry);
+    }
+    builder.finish()
+}
 
-    // step 2 — group_interactions
+/// Builds a dataset one entry at a time. Each payload is reduced to its record
+/// and dropped before the next is read, so a project never sits in memory as
+/// parsed JSON.
+pub struct Builder {
+    detail: Detail,
+    records: Vec<Record>,
+    names: HashSet<Arc<str>>,
+}
+
+impl Builder {
+    /// An empty dataset to be.
+    #[must_use]
+    pub fn new(detail: Detail) -> Self {
+        Self::with_capacity(detail, 0)
+    }
+
+    /// [`Builder::new`] with room for `records`.
+    #[must_use]
+    pub fn with_capacity(detail: Detail, records: usize) -> Self {
+        Self {
+            detail,
+            records: Vec::with_capacity(records),
+            names: HashSet::new(),
+        }
+    }
+
+    /// Classify an entry and keep its record. A copy of a request that an
+    /// earlier build stored as a message has none: see
+    /// [`stax_adapters::claude::REQUEST_COPY`].
+    pub fn push(&mut self, entry: RawEntry) {
+        if !is_request_copy(&entry.payload) {
+            self.push_tagged(tag_one(entry));
+        }
+    }
+
+    /// [`Builder::push`] for a `messages` row: `timestamp` is the row's column.
+    pub fn push_row(&mut self, row_id: i64, timestamp: Option<&str>, entry: RawEntry) {
+        let kept = self.records.len();
+        self.push(entry);
+        if let Some(record) = self.records.get_mut(kept) {
+            record.row_id = row_id;
+            record.time_rank = match timestamp {
+                None => 0,
+                Some("") => 1,
+                Some(_) => 2,
+            };
+        }
+    }
+
+    fn push_tagged(&mut self, entry: TaggedEntry) {
+        let session_id = self.shared(&entry.session_id);
+        let provider = self.shared(&entry.provider);
+        self.records
+            .push(parse_entry(entry, self.detail, session_id, provider));
+    }
+
+    fn shared(&mut self, text: &str) -> Arc<str> {
+        if let Some(known) = self.names.get(text) {
+            return Arc::clone(known);
+        }
+        let new: Arc<str> = Arc::from(text);
+        self.names.insert(Arc::clone(&new));
+        new
+    }
+
+    /// The dataset, its records in the order they were pushed.
+    #[must_use]
+    pub fn finish(self) -> EnrichedDataset {
+        assemble(self.records)
+    }
+
+    /// The dataset, its records as `ORDER BY timestamp` returns the rows. Rows
+    /// with equal timestamps stay in the order they were pushed.
+    #[must_use]
+    pub fn finish_in_time_order(self) -> EnrichedDataset {
+        assemble(self.in_time_order())
+    }
+
+    /// The records alone, as [`Builder::finish_in_time_order`] orders them.
+    pub(super) fn in_time_order(mut self) -> Vec<Record> {
+        // Only a row with a time of its own (rank 2) is ordered by it: for the
+        // others `Record::timestamp` came from the payload.
+        fn key(r: &Record) -> (u8, &str) {
+            (
+                r.time_rank,
+                if r.time_rank == 2 { &r.timestamp } else { "" },
+            )
+        }
+        self.records.sort_by(|a, b| key(a).cmp(&key(b)));
+        self.records
+    }
+}
+
+/// The dataset of records that are already in order.
+pub(crate) fn assemble(records: Vec<Record>) -> EnrichedDataset {
+    let interactions = deduplicate(group(&records));
+    EnrichedDataset {
+        records,
+        interactions,
+    }
+}
+
+/// Step 2, `group_interactions`: each prompt with the replies and tool results
+/// that follow it. Two prompts with the same time and text are still two here.
+pub(super) fn group(records: &[Record]) -> Vec<Interaction> {
     let mut order: Vec<usize> = (0..records.len()).collect();
     // Python: `sorted(self.records, key=lambda r: r.timestamp or "")`, stable.
     order.sort_by(|&a, &b| records[a].timestamp.cmp(&records[b].timestamp));
@@ -382,8 +524,7 @@ pub fn build_with<I: IntoIterator<Item = TaggedEntry>>(
         if rec.kind == "summary" || rec.kind == "compact_summary" || rec.kind == "task" {
             continue;
         }
-        let is_user_command = rec.kind == "user" && !rec.has_tool_result;
-        if is_user_command {
+        if rec.is_prompt() {
             if let Some(prev) = active.take() {
                 interactions.push(prev);
             }
@@ -423,7 +564,11 @@ pub fn build_with<I: IntoIterator<Item = TaggedEntry>>(
     if let Some(last) = active.take() {
         interactions.push(last);
     }
+    interactions
+}
 
+/// Steps 3 and 4: one interaction per key, its tools counted once each.
+fn deduplicate(interactions: Vec<Interaction>) -> Vec<Interaction> {
     // step 3 — deduplicate_interactions (insertion-ordered, first-wins on ties)
     let mut keys: Vec<String> = Vec::new();
     let mut best: std::collections::HashMap<String, Interaction> = std::collections::HashMap::new();
@@ -470,11 +615,7 @@ pub fn build_with<I: IntoIterator<Item = TaggedEntry>>(
         });
         ix.tools_used = deduped;
     }
-
-    EnrichedDataset {
-        records,
-        interactions,
-    }
+    interactions
 }
 
 /// `f"{rec.timestamp}|{rec.content[:64]}"` — the material behind `_make_id`
@@ -502,7 +643,12 @@ fn absorb_tools(winner: &mut Interaction, loser: &Interaction) {
 }
 
 /// `enricher._parse_entry`.
-fn parse_entry(te: TaggedEntry, detail: Detail) -> Record {
+fn parse_entry(
+    te: TaggedEntry,
+    detail: Detail,
+    session_id: Arc<str>,
+    provider: Arc<str>,
+) -> Record {
     let raw = te.payload;
     // `msg = raw.get("message") if isinstance(raw.get("message"), dict) else {}`
     let msg = raw.get("message").and_then(Value::as_object);
@@ -528,33 +674,39 @@ fn parse_entry(te: TaggedEntry, detail: Detail) -> Record {
     let content_is_interrupt =
         content.starts_with(INTERRUPT_PREFIX) || content.starts_with(INTERRUPT_API);
     let content_is_api_abort = py_strip(&content) == INTERRUPT_API;
+    let content_opens_with_error = {
+        let text = py_lstrip(&content);
+        text.starts_with("Error") || text.starts_with("failed")
+    };
+    let has_tool_result = has_result_block(msg);
+    let kind = kind_name(&te.kind);
+    let prompt = kind == "user" && !has_tool_result;
     let content = match detail {
-        Detail::Lean => py_char_prefix(&content, 64).to_string(),
         Detail::Full => content,
+        _ if !prompt => String::new(),
+        Detail::Stats => content,
+        Detail::Lean => py_char_prefix(&content, 64).to_string(),
     };
     let tools = tools_from(msg, detail);
-    let has_tool_result = has_result_block(msg);
-    let speed = speed_from(msg);
-    let uuid = raw
-        .get("uuid")
-        .cloned()
-        .unwrap_or_else(|| Value::String(String::new()));
-    let parent_uuid = raw.get("parentUuid").cloned().unwrap_or(Value::Null);
-    let is_sidechain = raw
-        .get("isSidechain")
-        .cloned()
-        .unwrap_or(Value::Bool(false));
-    let message_id = match msg {
-        Some(m) if !m.is_empty() => m
-            .get("id")
-            .cloned()
-            .unwrap_or_else(|| Value::String(String::new())),
-        _ => Value::String(String::new()),
+    let failed_tool_ids = match detail {
+        Detail::Lean => Vec::new(),
+        Detail::Stats | Detail::Full => failed_tool_ids(msg),
     };
-    let cwd = raw
-        .get("cwd")
-        .cloned()
-        .unwrap_or_else(|| Value::String(String::new()));
+    let speed = speed_from(msg);
+    let wire = (detail == Detail::Full).then(|| {
+        let or_empty =
+            |v: Option<&Value>| v.cloned().unwrap_or_else(|| Value::String(String::new()));
+        Box::new(Wire {
+            uuid: or_empty(raw.get("uuid")),
+            parent_uuid: raw.get("parentUuid").cloned().unwrap_or(Value::Null),
+            is_sidechain: raw
+                .get("isSidechain")
+                .cloned()
+                .unwrap_or(Value::Bool(false)),
+            message_id: or_empty(msg.and_then(|m| m.get("id"))),
+            cwd: or_empty(raw.get("cwd")),
+        })
+    });
     let timestamp = match raw.get("timestamp") {
         None => String::new(),
         Some(Value::String(s)) => s.clone(),
@@ -569,32 +721,28 @@ fn parse_entry(te: TaggedEntry, detail: Detail) -> Record {
     };
 
     Record {
-        session_id: te.session_id,
-        kind: te.kind,
+        session_id,
+        kind,
         timestamp,
         model,
         content,
         content_is_interrupt,
         content_is_api_abort,
+        content_opens_with_error,
         cache_read_truthy: tokens.cache_read != 0,
         tokens,
         tools,
         is_error: te.is_error,
         error_category: te.error_category,
+        failed_tool_ids,
         is_interruption: te.is_interruption,
         has_tool_result,
-        uuid,
-        parent_uuid,
-        is_sidechain,
-        message_id,
-        cwd,
-        raw_data: match detail {
-            Detail::Lean => Value::Null,
-            Detail::Full => raw,
-        },
-        provider: te.provider,
+        wire,
+        provider,
         speed,
         model_named,
+        row_id: 0,
+        time_rank: 2,
     }
 }
 
@@ -681,14 +829,37 @@ fn reasoning_from(raw: &Value, msg: Option<&serde_json::Map<String, Value>>) -> 
 }
 
 /// `enricher._speed_from`.
-fn speed_from(msg: Option<&serde_json::Map<String, Value>>) -> String {
+fn speed_from(msg: Option<&serde_json::Map<String, Value>>) -> &'static str {
     let priority = msg
         .and_then(|m| m.get("usage"))
         .and_then(Value::as_object)
         .and_then(|u| u.get("service_tier"))
         .and_then(Value::as_str)
         == Some("priority");
-    if priority { "fast" } else { "standard" }.to_string()
+    if priority { "fast" } else { "standard" }
+}
+
+/// `determine_kind`'s answer as one of its five names.
+fn kind_name(kind: &str) -> &'static str {
+    ["user", "summary", "compact_summary", "task"]
+        .into_iter()
+        .find(|name| *name == kind)
+        .unwrap_or("assistant")
+}
+
+/// `_ErrorCostCollector._tool_names_for_error`'s half of the work that needs the
+/// message: the `tool_use_id` of each `tool_result` block that reports an error.
+fn failed_tool_ids(msg: Option<&serde_json::Map<String, Value>>) -> Vec<String> {
+    let blocks = msg.and_then(|m| m.get("content")).and_then(Value::as_array);
+    blocks
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        .filter(|b| b.get("is_error").is_some_and(py_truthy))
+        .filter_map(|b| b.get("tool_use_id").filter(|id| py_truthy(id)))
+        .map(super::aggregator::py_dict_key)
+        .collect()
 }
 
 /// `enricher._text_from` — readable text from a JSONL entry.
@@ -771,23 +942,32 @@ fn tools_from(msg: Option<&serde_json::Map<String, Value>>, detail: Detail) -> V
                 }),
                 _ => None,
             },
-            block: match detail {
-                Detail::Lean => None,
-                Detail::Full => Some(ToolBlock {
-                    name: o
-                        .get("name")
-                        .cloned()
-                        .unwrap_or_else(|| Value::String("Unknown".to_string())),
-                    id: o
-                        .get("id")
-                        .cloned()
-                        .unwrap_or_else(|| Value::String(String::new())),
-                    input: o
-                        .get("input")
-                        .cloned()
-                        .unwrap_or_else(|| Value::Object(serde_json::Map::new())),
-                }),
-            },
+            block: (detail != Detail::Lean).then(|| {
+                let name = o
+                    .get("name")
+                    .cloned()
+                    .unwrap_or_else(|| Value::String("Unknown".to_string()));
+                let id = o
+                    .get("id")
+                    .cloned()
+                    .unwrap_or_else(|| Value::String(String::new()));
+                let empty = Value::Object(serde_json::Map::new());
+                let input = o.get("input").unwrap_or(&empty);
+                Arc::new(match detail {
+                    Detail::Full => ToolBlock {
+                        name,
+                        id,
+                        input: input.clone(),
+                        searched: None,
+                    },
+                    Detail::Lean | Detail::Stats => ToolBlock {
+                        searched: Some(super::aggregator::searches_files(&name, input)),
+                        name,
+                        id,
+                        input: Value::Null,
+                    },
+                })
+            }),
         })
         .collect()
 }
@@ -975,26 +1155,76 @@ mod tests {
     }
 
     #[test]
-    fn detail_gates_exactly_two_fields() {
-        let payload = json!({"type": "assistant", "timestamp": "t", "message": {
-            "model": "claude-opus-4-8",
-            "usage": {"input_tokens": 3, "output_tokens": 4,
-                      "cache_creation_input_tokens": 5, "cache_read_input_tokens": 6},
-            "content": [{"type": "tool_use", "id": "x", "name": "Read",
-                         "input": {"file_path": "/a"}}]}});
-        let lean = build(tag(vec![entry(payload.clone())]));
-        let full = build_detailed(tag(vec![entry(payload)]));
-        assert_eq!(lean.records[0].raw_data, Value::Null);
-        assert!(full.records[0].raw_data.is_object());
-        assert!(lean.records[0].tools[0].block.is_none());
-        assert_eq!(full.records[0].tools[0].name_key(), "Read");
-        // Everything else is identical.
-        for r in [&lean.records[0], &full.records[0]] {
+    fn each_level_keeps_what_its_reader_needs() {
+        let ask = "a".repeat(80);
+        let entries = || {
+            tag(vec![
+                entry(json!({"type": "human", "timestamp": "t1", "uuid": "u1",
+                             "message": {"content": ask}})),
+                entry(json!({"type": "assistant", "timestamp": "t2", "message": {
+                    "model": "claude-opus-4-8",
+                    "usage": {"input_tokens": 3, "output_tokens": 4,
+                              "cache_creation_input_tokens": 5, "cache_read_input_tokens": 6},
+                    "content": [{"type": "text", "text": "a reply"},
+                                {"type": "tool_use", "id": "x", "name": "Bash",
+                                 "input": {"command": "grep -r x ."}}]}})),
+                entry(
+                    json!({"type": "human", "timestamp": "t3", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "x", "is_error": true,
+                     "content": "Error: no such file"}]}}),
+                ),
+            ])
+        };
+        let lean = build(entries());
+        let stats = build_with(entries(), Detail::Stats);
+        let full = build_detailed(entries());
+
+        // The prompt: its identity, all of it, all of it.
+        let prompt = |ds: &EnrichedDataset| ds.records[0].content.len();
+        assert_eq!((prompt(&lean), prompt(&stats), prompt(&full)), (64, 80, 80));
+        // Replies and tool results: only a message list has their text…
+        for i in [1, 2] {
+            assert_eq!(lean.records[i].content, "");
+            assert_eq!(stats.records[i].content, "");
+            assert_ne!(full.records[i].content, "");
+        }
+        // …and what a log line says about itself.
+        assert!(lean.records[0].wire.is_none() && stats.records[0].wire.is_none());
+        assert_eq!(full.records[0].wire.as_ref().unwrap().uuid, json!("u1"));
+        // A tool call: nothing, that it searched, what it ran.
+        assert!(lean.records[1].tools[0].block.is_none());
+        let call = stats.records[1].tools[0].block.as_deref().unwrap();
+        assert_eq!((&call.input, call.searched), (&Value::Null, Some(true)));
+        let call = full.records[1].tools[0].block.as_deref().unwrap();
+        assert_eq!(call.input, json!({"command": "grep -r x ."}));
+        assert_eq!(stats.records[2].failed_tool_ids, ["x"]);
+
+        // Everything else is identical, the answers taken from dropped text too.
+        for ds in [&lean, &stats, &full] {
+            let r = &ds.records[1];
             assert_eq!(r.tokens, TokenBag::quad(3, 4, 5, 6));
             assert_eq!(r.model.as_str(), Some("claude-opus-4-8"));
             assert!(r.model_named);
             assert_eq!(r.speed, "standard");
+            assert!(ds.records[2].content_opens_with_error);
+            assert_eq!(ds.interactions[0].key, full.interactions[0].key);
         }
+    }
+
+    #[test]
+    fn a_project_stores_its_session_and_provider_once() {
+        let ds = build(tag(vec![
+            entry(json!({"type": "human", "message": {"content": "a"}})),
+            entry(json!({"type": "assistant", "message": {"content": "b"}})),
+        ]));
+        assert!(Arc::ptr_eq(
+            &ds.records[0].session_id,
+            &ds.records[1].session_id
+        ));
+        assert!(Arc::ptr_eq(
+            &ds.records[0].provider,
+            &ds.records[1].provider
+        ));
     }
 
     #[test]
@@ -1035,7 +1265,7 @@ mod tests {
             let ds = build(tag(vec![entry(
                 json!({"type": "assistant", "message": {"usage": {"service_tier": tier}}}),
             )]));
-            ds.records[0].speed.clone()
+            ds.records[0].speed
         };
         assert_eq!(mk(json!("priority")), "fast");
         assert_eq!(mk(json!("standard")), "standard");
