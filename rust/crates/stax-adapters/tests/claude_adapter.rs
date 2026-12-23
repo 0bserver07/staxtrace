@@ -42,6 +42,67 @@ fn enumerate_finds_jsonl_files() {
 }
 
 #[test]
+fn the_logs_of_sub_agents_are_listed_after_the_sessions() {
+    let home = TempDir::new("claude-sub-agents");
+    for log in [
+        "-app/one.jsonl",
+        "-app/one/subagents/agent-b.jsonl",
+        "-app/one/subagents/agent-b.meta.json",
+        "-app/one/subagents/workflows/wf_1/agent-a.jsonl",
+        "-app/one/subagents/workflows/wf_1/journal.jsonl",
+        "-app/one/tool-results/agent-c.jsonl",
+        "-app/two.jsonl",
+        // Its own log can be deleted before those of its sub-agents.
+        "-old/three/subagents/agent-d.jsonl",
+    ] {
+        home.write(&format!(".claude/projects/{log}"), "{}\n");
+    }
+    let refs = adapter_for(&home).enumerate();
+    let found: Vec<(&str, &str)> = refs
+        .iter()
+        .map(|log| (&*log.project_slug, &*log.session_id))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("-app", "one"),
+            ("-app", "two"),
+            ("-app", "agent-b"),
+            ("-app", "agent-a"),
+            ("-old", "agent-d"),
+        ]
+    );
+}
+
+/// What takes room and tells nothing is left out of a sub-agent's lines, and of
+/// nobody else's.
+#[test]
+fn a_sub_agents_lines_are_read_without_their_dead_weight() {
+    let logged = [
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hm","signature":"c2ln"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]},"uuid":"u1"}"#,
+        r#"{"type":"user","toolUseResult":{"stdout":"a.png"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"a.png"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}]},"uuid":"u2"}"#,
+    ];
+    let light = logged.map(|line| {
+        line.replace(r#","signature":"c2ln""#, "")
+            .replace(r#""toolUseResult":{"stdout":"a.png"},"#, "")
+            .replace("AAAA", "<elided: image/png base64, 4 bytes>")
+    });
+    let home = TempDir::new("claude-dead-weight");
+    let log = logged.join("\n") + "\n";
+    home.write(".claude/projects/-app/one.jsonl", &log);
+    home.write(".claude/projects/-app/one/subagents/agent-a.jsonl", &log);
+
+    let adapter = adapter_for(&home);
+    let read: Vec<Vec<String>> = (adapter.enumerate().iter())
+        .map(|log| {
+            let lines = adapter.read(log, 0).into_iter();
+            lines.map(|line| line.raw.to_string()).collect()
+        })
+        .collect();
+    assert_eq!(read, [logged.map(str::to_owned), light]);
+}
+
+#[test]
 fn enumerate_legacy_project_from_history() {
     let home = TempDir::new("claude-legacy-enumerate");
     home.write(
@@ -211,28 +272,29 @@ fn read_history_skips_malformed_entries() {
 }
 
 #[test]
-fn service_tier_maps_only_priority_to_fast() {
-    // Getting Opus billed at 1× when it should be 6× under-reports spend; the
-    // inverse over-charges every standard record, which is far worse. Only the
-    // documented `priority` value flips the flag.
-    for (tier, expected) in [
-        (r#","service_tier":"priority""#, Speed::Fast),
-        (r#","service_tier":"standard""#, Speed::Standard),
-        (r#","service_tier":null"#, Speed::Standard),
-        (r#","service_tier":"batch""#, Speed::Standard),
+fn only_usage_speed_says_a_reply_ran_in_fast_mode() {
+    for (usage, expected) in [
+        (r#","service_tier":"standard","speed":"fast""#, Speed::Fast),
+        (
+            r#","service_tier":"standard","speed":"standard""#,
+            Speed::Standard,
+        ),
+        (r#","speed":null"#, Speed::Standard),
+        // A capacity commitment, billed at the standard price.
+        (r#","service_tier":"priority""#, Speed::Standard),
         ("", Speed::Standard),
     ] {
-        let home = TempDir::new("claude-tier");
+        let home = TempDir::new("claude-speed");
         home.write(
             ".claude/projects/-a/abc.jsonl",
             &format!(
-                r#"{{"sessionId":"abc","type":"assistant","timestamp":"2026-01-01T00:00:01Z","uuid":"u","message":{{"role":"assistant","model":"claude-opus-4-5","content":[{{"type":"text","text":"hi"}}],"usage":{{"input_tokens":5,"output_tokens":2{tier}}}}}}}
+                r#"{{"sessionId":"abc","type":"assistant","timestamp":"2026-01-01T00:00:01Z","uuid":"u","message":{{"role":"assistant","model":"claude-opus-4-5","content":[{{"type":"text","text":"hi"}}],"usage":{{"input_tokens":5,"output_tokens":2{usage}}}}}}}
 "#
             ),
         );
         let adapter = adapter_for(&home);
         let records = adapter.read(&adapter.enumerate()[0], 0);
-        assert_eq!(records[0].speed, expected, "service_tier {tier:?}");
+        assert_eq!(records[0].speed, expected, "{usage:?}");
     }
 }
 

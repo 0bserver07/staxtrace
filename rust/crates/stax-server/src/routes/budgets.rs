@@ -196,8 +196,7 @@ fn build_payload(state: &AppState, tz_offset: i64, write: Option<&Write>) -> Han
     }
 
     // `_build_payload` resolves currency FIRST, then the budget, then spend.
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
     let (monthly_usd, daily_usd) = read_budget(&app_dir);
 
     let conn = state

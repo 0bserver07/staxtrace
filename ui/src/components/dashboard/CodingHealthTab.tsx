@@ -11,6 +11,7 @@ import {
   IconTerminal,
   IconX,
 } from '@tabler/icons-react'
+import { counted } from '../../services/format'
 import { dismissPattern, getPatterns, type PatternsSince } from '../../services/patterns'
 import type {
   DismissPatternRequest,
@@ -145,7 +146,7 @@ function SignatureCard({ sig }: { sig: PatternErrorSignature }) {
           </span>
         </div>
         <div className="flex items-center gap-2 text-[11px] text-gray-500 whitespace-nowrap tabular-nums">
-          <span>{sig.session_count} sessions</span>
+          <span>{counted(sig.session_count, 'session')}</span>
           <span>·</span>
           <span>{sig.count}×</span>
           <span>·</span>
@@ -240,7 +241,7 @@ function buildAlmostList(report: PatternsReportData): WouldFireNudge[] {
       typeLabel: 'error',
       badgeColor: 'red',
       icon: <IconRefresh size={14} />,
-      text: `Recurring "${s.signature}" (${s.session_count} sessions). Next step that worked: ${hint.action}.`,
+      text: `Recurring "${s.signature}" (${counted(s.session_count, 'session')}). Next step that worked: ${hint.action}.`,
     })
   }
 
@@ -434,14 +435,14 @@ export default function CodingHealthTab({ projectName }: CodingHealthTabProps) {
             icon={<IconAlertTriangle size={16} />}
             title="Sessions with failures"
             value={totals.sessions_with_failures.toLocaleString()}
-            sub={`of ${totals.session_count.toLocaleString()} sessions in window`}
+            sub={`of ${counted(totals.session_count, 'session')} in window`}
             color="text-red-500"
           />
           <StatCard
             icon={<IconFileText size={16} />}
             title="Files at risk"
             value={(report?.file_risk.length ?? 0).toLocaleString()}
-            sub={`${totals.files_touched.toLocaleString()} files touched`}
+            sub={`${counted(totals.files_touched, 'file')} touched`}
             color="text-yellow-500"
           />
           <StatCard
@@ -455,7 +456,7 @@ export default function CodingHealthTab({ projectName }: CodingHealthTabProps) {
             icon={<IconHistory size={16} />}
             title="Interruptions"
             value={totals.interruption_count.toLocaleString()}
-            sub={`across ${totals.interruption_session_count.toLocaleString()} sessions`}
+            sub={`across ${counted(totals.interruption_session_count, 'session')}`}
             color="text-purple-500"
           />
         </div>

@@ -22,16 +22,19 @@
 //! terminal, so the header is plain text. `len()` is characters, and so is
 //! `ljust`'s width.
 
+use std::path::Path;
+
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use serde_json::Value;
+use stax_core::queries::folder_of_project;
 use stax_reports::scope::Instant;
-use stax_reports::worktrees::{
-    SystemHost, assemble_worktrees_payload, attribute_fragments, usd_currency_payload,
-};
+use stax_reports::worktrees::{SystemHost, assemble_worktrees_payload, attribute_fragments};
 
 use crate::click::Output;
+use crate::clickx::usage_error;
 use crate::compare::sort_keys;
+use crate::project_name;
 use crate::reports::open_store;
 
 /// `stax worktrees`.
@@ -47,7 +50,7 @@ pub struct WorktreesArgs {
 pub enum WorktreesVerb {
     /// List known worktrees with a verdict: ACTIVE, MERGED_SAFE_TO_PRUNE, or HAS_UNIQUE_WORK.
     ///
-    /// Reads the live store and renders the same payload ``GET /api/worktrees``
+    /// Reads the live store and renders the same payload `GET /api/worktrees`
     /// returns. Works without a running server. Read-only: git is only queried,
     /// never mutated — prune commands ship in the json payload as a preview for
     /// you to run yourself.
@@ -64,7 +67,8 @@ pub enum WorktreesVerb {
 /// `worktrees list`.
 #[derive(Debug, Args)]
 pub struct ListArgs {
-    /// Project log path or repo root to scan; omit to scan every known root.
+    /// Project to look at, by the name the reports show or its folder. Default:
+    /// all.
     #[arg(long = "project", value_name = "PROJECT", allow_hyphen_values = true)]
     pub project: Option<String>,
     /// Output format (text or json).
@@ -92,7 +96,7 @@ fn run_list(args: &ListArgs) -> Result<Output> {
         .and_then(stax_core::queries::pyjson::Value::as_str)
         .unwrap_or("USD")
         .to_owned();
-    let currency = usd_currency_payload(&configured).map_err(|message| anyhow::anyhow!(message))?;
+    let currency = stax_reports::currency::active_currency_payload(&configured);
 
     let conn = open_store()?;
     // `datetime.now(UTC).isoformat()` is read INSIDE the assembler, i.e. after
@@ -101,13 +105,19 @@ fn run_list(args: &ListArgs) -> Result<Output> {
     // true: an eagerly-evaluated `Instant::now_utc()` here would be read before
     // the assembler had opened its first `git`, which is what this comment used
     // to claim it was not (DIV-378).
-    let payload = assemble_worktrees_payload(
-        &conn,
-        args.project.as_deref(),
-        &SystemHost,
-        currency,
-        || Instant::now_utc().isoformat(),
-    );
+    let root = match args.project.as_deref() {
+        // A repository, or a project by any of its names.
+        Some(name) if !name.is_empty() && !Path::new(name).is_dir() => {
+            match project_name::given(&conn, Some(name)) {
+                Ok(slug) => slug.map(|slug| folder_of_project(&conn, &slug)),
+                Err(why) => return Ok(usage_error("worktrees list", "[OPTIONS]", &why)),
+            }
+        }
+        root => root.map(str::to_owned),
+    };
+    let payload = assemble_worktrees_payload(&conn, root.as_deref(), &SystemHost, currency, || {
+        Instant::now_utc().isoformat()
+    });
     drop(conn);
 
     if args.format == "json" {
@@ -400,20 +410,5 @@ mod tests {
         );
         value.as_object_mut().unwrap().remove("currency");
         assert!(render_worktrees_text(&value).contains("$2.00"));
-    }
-
-    #[test]
-    fn the_usd_payload_is_the_four_keys_with_a_float_rate() {
-        let payload = usd_currency_payload("USD").expect("USD");
-        assert_eq!(
-            stax_reports::render::render_json(&payload),
-            "{\n  \"code\": \"USD\",\n  \"symbol\": \"$\",\n  \"rate_from_usd\": 1.0,\n  \"warning\": null\n}",
-            "`rate_from_usd` is the FLOAT 1.0"
-        );
-        // A non-ISO code silently becomes USD before resolution.
-        assert!(usd_currency_payload("us").is_ok());
-        assert!(usd_currency_payload("").is_ok());
-        assert!(usd_currency_payload("usd").is_ok(), "uppercased first");
-        assert!(usd_currency_payload("EUR").is_err(), "DIV-052");
     }
 }

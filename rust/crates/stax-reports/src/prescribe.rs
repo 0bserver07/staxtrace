@@ -11,8 +11,7 @@
 //! `open()`, and no filesystem import anywhere in the Python module — a
 //! source-scan test in `tests/python-legacy: reports/test_prescribe.py` locks
 //! that down. The port keeps the property: nothing in this file touches
-//! `std::fs` except the model-catalog read, which is package DATA and is
-//! injected as a path.
+//! `std::fs`.
 //!
 //! # `difflib` had to come with it
 //!
@@ -52,13 +51,12 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::path::Path;
 
 use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value};
-use stax_etl::pricing::RawTokens;
-use stax_etl::pricing::costs::PricingEngine;
+use stax_etl::pricing::manifest::Model;
+use stax_etl::pricing::{PricingEngine, Usage, today};
 
 use crate::optimize::{
     CLAUDE_MD_TOKEN_THRESHOLD, WASTE_PRICING_MODEL, WasteKind, approx_tokens, round_half_even,
@@ -102,11 +100,9 @@ const BASELINE_MONTH_DAYS: f64 = 30.0;
 
 /// `_ROUTING_CAVEATS`.
 const ROUTING_CAVEATS: [&str; 2] = [
-    "Candidate costs are a rate-card swap of the observed token shape, not a \
-     re-run — a different model may tokenize differently or need more/fewer \
-     output tokens for the same task.",
-    "Monthly figures extrapolate the window spend by 30 / observed active \
-     days; they assume the window is representative.",
+    "These are the same tokens at another model's prices, not a second run: \
+     another model may need more or fewer of them for the same work.",
+    "A month is 30 days like the ones with activity in this period.",
 ];
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -442,7 +438,7 @@ fn extract_sections(
             let slug = heading_slug(&heading_line);
             let pointer = format!(
                 "> Body moved to docs/claude-md/{slug}.md (~{body_tokens} tokens) — \
-                 slimmed by StackUnderflow; move the original text there before \
+                 slimmed by staxtrace; move the original text there before \
                  adopting this file."
             );
             out.push(block.clone());
@@ -1123,72 +1119,6 @@ fn table_or_view_exists(conn: &Connection, name: &str) -> bool {
     .is_ok()
 }
 
-/// One `(pricer, model_id, label)` routing candidate.
-#[derive(Debug, Clone)]
-pub struct Candidate {
-    /// The `compute_cost` routing key.
-    pub pricer: String,
-    /// The model id.
-    pub model: String,
-    /// The human label the rationale prints.
-    pub label: String,
-}
-
-/// The model catalogue, compiled in.
-///
-/// The second runtime read of the Python package directory the decommission
-/// report missed (DIV-400) — `routes/whatif.rs` makes the same one. Same rule as
-/// the rate card: a file on disk wins, the compiled-in copy answers when there
-/// is none, and it is the *same* file read at build time rather than a
-/// transcription.
-pub const EMBEDDED_MODEL_CANDIDATES: &str =
-    include_str!("../../../assets/infra/model_candidates.json");
-
-/// `infra/model_candidates.json`'s text — from `package_dir` when it is there,
-/// from the binary when it is not.
-///
-/// A file that exists but cannot be read (permissions) yields the compiled-in
-/// copy too, because both callers already treat an unreadable catalogue as an
-/// empty one; there is no error channel here to widen.
-#[must_use]
-pub fn read_model_candidates(package_dir: &Path) -> String {
-    let path = package_dir.join("infra").join("model_candidates.json");
-    std::fs::read_to_string(path).unwrap_or_else(|_| EMBEDDED_MODEL_CANDIDATES.to_owned())
-}
-
-/// `infra/model_catalog.routing_candidates()` — the `routing_candidate: true`
-/// entries of `infra/model_candidates.json`.
-///
-/// Package DATA, injected as a path rather than discovered, so a test can point
-/// at a fixture catalog. A missing or malformed file yields an empty list,
-/// which makes every rule silently not fire — the same shape a store with no
-/// `usage_events` produces.
-#[must_use]
-pub fn routing_candidates(package_dir: &Path) -> Vec<Candidate> {
-    let text = read_model_candidates(package_dir);
-    let Ok(raw) = serde_json::from_str::<Value>(&text) else {
-        return Vec::new();
-    };
-    let Some(entries) = raw.get("candidates").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    entries
-        .iter()
-        .filter(|e| {
-            // `e.get("routing_candidate", True)` — an ABSENT key means true.
-            e.get("routing_candidate")
-                .is_none_or(|v| v.as_bool().unwrap_or(false))
-        })
-        .filter_map(|e| {
-            Some(Candidate {
-                pricer: e.get("pricer")?.as_str()?.to_owned(),
-                model: e.get("model")?.as_str()?.to_owned(),
-                label: e.get("label")?.as_str()?.to_owned(),
-            })
-        })
-        .collect()
-}
-
 /// One `usage_events` rollup row.
 #[derive(Debug, Clone)]
 struct Rollup {
@@ -1198,10 +1128,7 @@ struct Rollup {
     events: i64,
     sessions: i64,
     days_active: i64,
-    input_tokens: i64,
     output_tokens: i64,
-    cache_read_tokens: i64,
-    cache_create_tokens: i64,
     reasoning_tokens: i64,
     cost_usd: f64,
 }
@@ -1250,13 +1177,10 @@ fn load_model_rollups(
     let (where_sql, params) = scope_where(scope, project_ids);
     let sql = format!(
         "SELECT model, provider, COALESCE(speed, 'standard') AS speed, \
-                COUNT(*) AS events, \
+                SUM(calls) AS events, \
                 COUNT(DISTINCT session_id) AS sessions, \
                 COUNT(DISTINCT day) AS days_active, \
-                COALESCE(SUM(input_tokens), 0) AS input_tokens, \
                 COALESCE(SUM(output_tokens), 0) AS output_tokens, \
-                COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens, \
-                COALESCE(SUM(cache_create_tokens), 0) AS cache_create_tokens, \
                 COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens, \
                 COALESCE(SUM(cost_usd), 0.0) AS cost_usd \
          FROM usage_events \
@@ -1276,12 +1200,9 @@ fn load_model_rollups(
                 events: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
                 sessions: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
                 days_active: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
-                input_tokens: row.get::<_, Option<i64>>(6)?.unwrap_or(0),
-                output_tokens: row.get::<_, Option<i64>>(7)?.unwrap_or(0),
-                cache_read_tokens: row.get::<_, Option<i64>>(8)?.unwrap_or(0),
-                cache_create_tokens: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
-                reasoning_tokens: row.get::<_, Option<i64>>(10)?.unwrap_or(0),
-                cost_usd: row.get::<_, Option<f64>>(11)?.unwrap_or(0.0),
+                output_tokens: row.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                reasoning_tokens: row.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                cost_usd: row.get::<_, Option<f64>>(8)?.unwrap_or(0.0),
             })
         })?
         .collect()
@@ -1345,23 +1266,35 @@ fn load_quality_by_model(
     out
 }
 
-/// `_DATE_SUFFIX_RE = -\d{8}$` — strip a trailing `-YYYYMMDD`.
-fn strip_date_suffix(model: &str) -> &str {
-    let bytes = model.as_bytes();
-    if bytes.len() >= 9
-        && bytes[bytes.len() - 9] == b'-'
-        && bytes[bytes.len() - 8..].iter().all(u8::is_ascii_digit)
-    {
-        return &model[..model.len() - 9];
-    }
-    model
+/// The letters `model`'s name starts with, which its vendor's models share:
+/// `claude`, `gpt`, `gemini`.
+fn family(model: &Model) -> &str {
+    let id = model.ids[0].as_str();
+    id.split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or(id)
 }
 
-/// `_same_model(model, candidate_id)` — date-suffix aware.
-fn same_model(model: &str, candidate_id: &str) -> bool {
-    let a = strip_date_suffix(model);
-    let b = strip_date_suffix(candidate_id);
-    a == b || a.starts_with(&format!("{b}-")) || b.starts_with(&format!("{a}-"))
+/// What the replies used that a rollup counts.
+fn used_by(
+    conn: &Connection,
+    engine: &PricingEngine,
+    rollup: &Rollup,
+    scope: Option<&Scope>,
+    project_ids: Option<&[i64]>,
+) -> Usage {
+    let (where_sql, params) = scope_where(scope, project_ids);
+    let these = [
+        Some(&rollup.model),
+        rollup.provider.as_ref(),
+        rollup.speed.as_ref(),
+    ];
+    let these = these.map(|text| text.map_or(SqlValue::Null, |text| text.clone().into()));
+    let filter = format!(
+        "WHERE model IS ? AND provider IS ? AND COALESCE(speed, 'standard') IS ? {where_sql}"
+    );
+    let params = rusqlite::params_from_iter(these.into_iter().chain(params));
+    Usage::of(conn, engine, &filter, params).unwrap_or_default()
 }
 
 /// `_classify_work_type(...)` — `(work_type, reasoning_share)`.
@@ -1564,7 +1497,6 @@ fn non_empty_or(value: Option<&str>, default: &str) -> String {
 pub fn build_routing_recommendations(
     conn: &Connection,
     engine: &PricingEngine,
-    candidates: &[Candidate],
     scope: Option<&Scope>,
     project_ids: Option<&[i64]>,
 ) -> Value {
@@ -1634,29 +1566,24 @@ pub fn build_routing_recommendations(
             continue; // nothing priced → no dollar claim to make
         }
 
-        let shape = RawTokens::canonical(
-            r.input_tokens,
-            r.output_tokens,
-            r.cache_create_tokens,
-            r.cache_read_tokens,
-        );
-
-        // Reprice the observed shape on every SAME-PROVIDER candidate. A
-        // candidate that prices at or below zero is skipped outright — a $0
-        // candidate would fabricate a 100% saving.
-        let mut priced: Vec<(f64, String, String)> = Vec::new();
-        for cand in candidates {
-            if cand.pricer != provider || same_model(&model, &cand.model) {
-                continue;
-            }
-            let cost = engine
-                .compute_cost(&shape, &cand.model, &cand.pricer, &speed, None)
-                .total_cost;
-            if cost <= 0.0 {
-                continue;
-            }
-            priced.push((cost, cand.model.clone(), cand.label.clone()));
+        // What the same tokens cost on the vendor's other models. One without a
+        // cost would be a saving of everything.
+        let Some((this, _)) = engine.entry(&model) else {
+            continue;
+        };
+        if matches!(work_type, "mixed" | "unattributed") {
+            continue;
         }
+        let used = used_by(conn, engine, r, scope, project_ids);
+        let priced: Vec<(f64, String, String)> = engine
+            .offered()
+            .filter(|(_, other)| family(other) == family(this) && other.ids != this.ids)
+            .map(|(_, other)| {
+                let cost = used.cost(engine, &other.ids[0], &speed, &today());
+                (cost, other.ids[0].clone(), other.name.clone())
+            })
+            .filter(|(cost, ..)| *cost > 0.0)
+            .collect();
         if priced.is_empty() {
             continue;
         }
@@ -1678,9 +1605,9 @@ pub fn build_routing_recommendations(
                         "downshift_low_reasoning",
                         best,
                         format!(
-                            "Only {} of {model}'s output tokens were reasoning in this \
-                             window — light work its rate card overprices. Routing it to {} \
-                             would have cost ${} instead of ${} ({} less).",
+                            "Only {} of what {model} wrote was reasoning, so a smaller \
+                             model may do. On {} the same tokens would have cost ${} \
+                             instead of ${} ({} less).",
                             percent(reasoning_share, 1),
                             best.2,
                             grouped_fixed(best.0, 2),
@@ -1705,9 +1632,9 @@ pub fn build_routing_recommendations(
                         "downshift_short_output",
                         best,
                         format!(
-                            "{model} averaged {} output tokens per event — short \
-                             completions. Routing them to {} would have cost ${} instead \
-                             of ${} ({} less).",
+                            "{model}'s replies were short, {} tokens on average, so a \
+                             smaller model may do. On {} the same tokens would have cost \
+                             ${} instead of ${} ({} less).",
                             grouped_fixed(avg_out, 0),
                             best.2,
                             grouped_fixed(best.0, 2),
@@ -1715,8 +1642,8 @@ pub fn build_routing_recommendations(
                             percent(savings_share, 0),
                         ),
                         vec![
-                            "Reasoning attribution is unavailable for this provider — \
-                             this recommendation is based on output size alone.",
+                            "This agent does not log how much of a reply was reasoning, \
+                             so this goes by the length of the replies alone.",
                         ],
                         r,
                         work_type,
@@ -1806,9 +1733,7 @@ mod tests {
     use super::*;
 
     fn engine() -> PricingEngine {
-        let package = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
-        PricingEngine::from_manifest_path(&crate::pricing::manifest_path(&package))
-            .expect("the shipped manifest")
+        PricingEngine::embedded()
     }
 
     fn preview(text: &str) -> Value {
@@ -2053,21 +1978,6 @@ mod tests {
     }
 
     #[test]
-    fn the_date_suffix_rule_treats_a_dated_id_as_the_same_model() {
-        assert!(same_model(
-            "claude-sonnet-4-5-20250929",
-            "claude-sonnet-4-5"
-        ));
-        assert!(same_model(
-            "claude-sonnet-4-5",
-            "claude-sonnet-4-5-20250929"
-        ));
-        // The prefix leg: one id is the other plus a `-`-separated suffix.
-        assert!(same_model("claude-opus-4", "claude-opus-4-8"));
-        assert!(!same_model("claude-opus-4-8", "claude-haiku-4-5"));
-    }
-
-    #[test]
     fn zero_reasoning_tokens_means_unattributed_not_low_reasoning() {
         // The whole point of the v026 attribution column: 0 is "we could not
         // measure it", never "it did no reasoning".
@@ -2102,7 +2012,6 @@ mod tests {
             stax_memory::pyjson::dumps_http(&build_routing_recommendations(
                 &conn,
                 &engine(),
-                &[],
                 None,
                 None
             )),
@@ -2113,76 +2022,103 @@ mod tests {
     #[test]
     fn an_empty_project_id_filter_returns_empty_and_never_widens_to_the_store() {
         let conn = seeded();
-        let all = build_routing_recommendations(&conn, &engine(), &[], None, None);
-        assert_eq!(all["models"].as_array().expect("array").len(), 1);
+        let all = build_routing_recommendations(&conn, &engine(), None, None);
+        assert_eq!(all["models"].as_array().expect("array").len(), 3);
         // `Some([])` is "a filter that matched nothing", NOT "no filter".
-        let none = build_routing_recommendations(&conn, &engine(), &[], None, Some(&[]));
+        let none = build_routing_recommendations(&conn, &engine(), None, Some(&[]));
         assert_eq!(none["models"].as_array().expect("array").len(), 0);
         assert_eq!(none["observed_days"], Value::from(0));
     }
 
     #[test]
-    fn a_downshift_fires_on_short_output_with_the_attribution_caveat() {
+    fn short_replies_get_a_cheaper_model_of_the_same_vendor() {
         let conn = seeded();
-        let candidates = routing_candidates(
-            &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets"),
-        );
-        assert!(!candidates.is_empty(), "the shipped catalog loads");
-        let payload = build_routing_recommendations(&conn, &engine(), &candidates, None, None);
-        // Byte-compared against the reference run on the identical store. The
-        // rationale sentence, the four-place rounding and the key order are all
-        // in here on purpose — every one of them is a contract.
+        let answer = build_routing_recommendations(&conn, &engine(), None, None);
+        let models = answer["models"].as_array().unwrap();
+        let of = |model: &str| models.iter().find(|row| row["model"] == model).unwrap();
+        // Two lines of its log are one reply.
+        assert_eq!(of("claude-opus-4-8")["events"], 4);
+        assert_eq!(of("claude-opus-4-8")["output_tokens"], 400);
+
+        let advice = answer["recommendations"].as_array().unwrap();
+        let from: Vec<_> = advice.iter().map(|rec| &rec["from_model"]).collect();
         assert_eq!(
-            stax_memory::pyjson::dumps_http(&payload),
-            concat!(
-                r#"{"recommendations":[{"rec_id":"downshift_short_output","#,
-                r#""work_type":"short-output (reasoning unattributed)","#,
-                r#""from_model":"claude-opus-4-8","provider":"anthropic","speed":"standard","#,
-                r#""to_model":"claude-haiku-4-5-20251001","to_label":"Claude Haiku 4.5","#,
-                r#""window_cost_usd":15.0,"candidate_window_cost_usd":1.0005,"#,
-                r#""window_delta_usd":-13.9995,"estimated_monthly_delta_usd":-419.985,"#,
-                r#""evidence":{"events":1,"sessions":1,"days_active":1,"output_tokens":100,"#,
-                r#""reasoning_tokens":0,"reasoning_share":0.0,"#,
-                r#""avg_output_tokens_per_event":100.0,"avg_quality_score":null,"#,
-                r#""graded_sessions":0},"#,
-                r#""rationale":"claude-opus-4-8 averaged 100 output tokens per event — "#,
-                r#"short completions. Routing them to Claude Haiku 4.5 would have cost "#,
-                r#"$1.00 instead of $15.00 (93% less).","#,
-                r#""caveats":["Reasoning attribution is unavailable for this provider — "#,
-                r#"this recommendation is based on output size alone."]}],"#,
-                r#""models":[{"model":"claude-opus-4-8","provider":"anthropic","#,
-                r#""speed":"standard","events":1,"sessions":1,"days_active":1,"#,
-                r#""window_cost_usd":15.0,"output_tokens":100,"reasoning_tokens":0,"#,
-                r#""reasoning_share":0.0,"reasoning_attributed":false,"#,
-                r#""work_type":"short-output (reasoning unattributed)","#,
-                r#""avg_quality_score":null,"graded_sessions":0}],"#,
-                r#""observed_days":1,"monthly_factor":30.0,"#,
-                r#""caveats":["Candidate costs are a rate-card swap of the observed token "#,
-                r#"shape, not a re-run — a different model may tokenize differently or need "#,
-                r#"more/fewer output tokens for the same task.","#,
-                r#""Monthly figures extrapolate the window spend by 30 / observed active "#,
-                r#"days; they assume the window is representative."]}"#,
-            )
+            from,
+            ["claude-opus-4-8", "gpt-6.1-sol"],
+            "the most saved first"
         );
+
+        // The agent is `claude`, the vendor Anthropic. Three of its prompts are
+        // long for Haiku, which costs five times as much then.
+        let opus = &advice[0];
+        assert_eq!(opus["rec_id"], "downshift_short_output");
+        assert_eq!(opus["provider"], "claude");
+        assert_eq!(opus["to_model"], "claude-haiku-5-5");
+        assert_eq!(opus["to_label"], "Claude Haiku 5.5");
+        assert_eq!(opus["window_cost_usd"], 1.5);
+        let haiku = 0.05 * 0.1 + 0.6 * 0.1 * 5.0 + (140.0 * 0.5 + 260.0 * 2.5) / 1e6;
+        assert_eq!(opus["candidate_window_cost_usd"], round_half_even(haiku, 4));
+        assert_eq!(
+            opus["rationale"],
+            "claude-opus-4-8's replies were short, 100 tokens on average, so a smaller model \
+             may do. On Claude Haiku 5.5 the same tokens would have cost $0.31 instead of \
+             $1.50 (80% less)."
+        );
+        assert_eq!(opus["caveats"].as_array().unwrap().len(), 1);
+
+        let sol = &advice[1];
+        assert_eq!(sol["rec_id"], "downshift_low_reasoning");
+        assert_eq!(sol["to_model"], "gpt-6-luna");
+        assert_eq!(
+            sol["rationale"],
+            "Only 2.0% of what gpt-6.1-sol wrote was reasoning, so a smaller model may do. On \
+             GPT-6 Luna the same tokens would have cost $0.05 instead of $1.00 (95% less)."
+        );
+        assert_eq!(sol["caveats"], serde_json::json!([]));
     }
 
-    /// A store with one expensive, short-output Opus rollup — the shape the
-    /// `downshift_short_output` rule is built for.
+    #[test]
+    fn advice_keeps_to_the_period_and_the_project() {
+        let conn = seeded();
+        let scope = Scope::new(Some("2026-07-02".to_owned()), None, "test");
+        let costs = |scope: Option<&Scope>, projects: Option<&[i64]>| -> Vec<Value> {
+            let answer = build_routing_recommendations(&conn, &engine(), scope, projects);
+            let advice = answer["recommendations"].as_array().unwrap().iter();
+            advice
+                .map(|rec| rec["candidate_window_cost_usd"].clone())
+                .collect()
+        };
+        assert_eq!(costs(None, None), [0.3057, 0.05]);
+        assert_eq!(costs(Some(&scope), None), [0.1003]);
+        assert_eq!(costs(None, Some(&[2])), [0.05]);
+    }
+
+    /// Short replies of Claude Code, some of Codex with little reasoning in them,
+    /// and long ones of a model whose vendor offers no cheaper one.
     fn seeded() -> Connection {
         let conn = Connection::open_in_memory().expect("in-memory");
+        stax_core::schema::apply(&conn).expect("schema");
         conn.execute_batch(
-            "CREATE TABLE usage_events (
-                 project_id INTEGER, session_id TEXT, ts TEXT, day TEXT,
-                 model TEXT, provider TEXT, speed TEXT,
-                 input_tokens INTEGER, output_tokens INTEGER,
-                 cache_read_tokens INTEGER, cache_create_tokens INTEGER,
-                 reasoning_tokens INTEGER, cost_usd REAL);
-             INSERT INTO usage_events VALUES
-                 (1, 's1', '2026-07-01T00:00:00+00:00', '2026-07-01',
-                  'claude-opus-4-8', 'anthropic', 'standard',
-                  1000000, 100, 0, 0, 0, 15.0);",
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO usage_events (source_message_fk, project_id, session_id, ts, day, model,
+                     provider, input_tokens, output_tokens, reasoning_tokens, calls, cost_usd,
+                     cost_source, role)
+                 VALUES (1, 1, 'a', '2026-07-01T09', '2026-07-01', 'claude-opus-4-8', 'claude',
+                         50000, 100, 0, 1, 0.3, 'rate_card', 'assistant'),
+                        (2, 1, 'a', '2026-07-01T10', '2026-07-01', 'claude-opus-4-8', 'claude',
+                         200000, 60, 0, 1, 0.4, 'rate_card', 'assistant'),
+                        (3, 1, 'a', '2026-07-01T10', '2026-07-01', 'claude-opus-4-8', 'claude',
+                         0, 40, 0, 0, 0.0, 'rate_card', 'assistant'),
+                        (4, 1, 'a', '2026-07-01T11', '2026-07-01', 'claude-opus-4-8', 'claude',
+                         200000, 100, 0, 1, 0.4, 'rate_card', 'assistant'),
+                        (5, 1, 'b', '2026-07-02T09', '2026-07-02', 'claude-opus-4-8', 'claude',
+                         200000, 100, 0, 1, 0.4, 'rate_card', 'assistant'),
+                        (6, 2, 'c', '2026-07-01T09', '2026-07-01', 'gpt-6.1-sol', 'codex',
+                         0, 100000, 2000, 1, 1.0, 'rate_card', 'assistant'),
+                        (7, 2, 'd', '2026-07-01T09', '2026-07-01', 'o3', 'codex',
+                         0, 100, 0, 1, 1.0, 'rate_card', 'assistant');",
         )
-        .expect("schema");
+        .expect("events");
         conn
     }
 }

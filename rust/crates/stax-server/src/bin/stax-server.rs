@@ -22,7 +22,7 @@ const STATIC_DIR_ENV: &str = "STAX_STATIC_DIR";
 #[derive(Parser, Debug)]
 #[command(
     name = "stax-server",
-    about = "Serve the StackUnderflow dashboard from the Rust port",
+    about = "Serve the staxtrace dashboard",
     long_about = None,
 )]
 struct Cli {
@@ -34,15 +34,13 @@ struct Cli {
     #[arg(long, default_value_t = DEFAULT_PORT)]
     port: u16,
 
-    /// Data directory (`$STACKUNDERFLOW_HOME`). Defaults to the same
+    /// Data directory (`$STAXTRACE_HOME`). Defaults to the same
     /// resolution `settings.app_dir()` performs.
     #[arg(long)]
     data_dir: Option<PathBuf>,
 
-    /// The `stackunderflow/` package directory — `deps.BASE_DIR`.
-    /// `data/models.toml` and `infra/model_candidates.json` are read from it
-    /// when it exists, and fall back to the copies compiled into the binary
-    /// when it does not.
+    /// A directory to read the price table `data/models.toml` from, instead of
+    /// the copy compiled into the binary.
     #[arg(long)]
     package_dir: Option<PathBuf>,
 
@@ -97,7 +95,20 @@ struct Cli {
     /// `stax-cli`'s dependency graph deliberately contains no axum.
     #[arg(long)]
     webhooks_only: bool,
+
+    /// Stop when standard input closes.
+    ///
+    /// `stax start` holds the other end of it, so this server never outlives
+    /// the command that started it, however that command ended.
+    #[arg(long)]
+    stop_with_stdin: bool,
 }
+
+/// How long requests in flight get to finish once the server is told to stop.
+///
+/// Without a limit an open dashboard tab would hold it forever: the live page
+/// keeps one request open for as long as it is shown.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -110,6 +121,8 @@ async fn main() -> Result<()> {
     );
 
     let app_dir = cli.data_dir.unwrap_or_else(stax_core::settings::app_dir);
+    // M8 of the 2026-11-13 review: keep the data dir private to its owner.
+    stax_core::settings::tighten_app_dir(&app_dir);
     let store_path = app_dir.join("store.db");
     let package_dir = cli.package_dir.unwrap_or_else(default_package_dir);
     let static_dir = cli.static_dir.or_else(|| {
@@ -117,7 +130,14 @@ async fn main() -> Result<()> {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
     });
-    let config = Config::load(&app_dir);
+    let mut config = Config::load(&app_dir);
+    // L11 of the 2026-11-13 review: the CORS allow-list is built from
+    // `config.port`, which defaults to 8081 while a standalone server binds
+    // 8096, so the origin of whatever ran on 8081 was trusted here. Use the
+    // port actually requested (0 asks the OS for one; leave the config alone).
+    if cli.port != 0 {
+        config.port = cli.port;
+    }
 
     if let Some(request) = &cli.analyze {
         let (payload, code) =
@@ -146,7 +166,7 @@ async fn main() -> Result<()> {
 
     anyhow::ensure!(
         store_path.is_file(),
-        "no store at {} — point --data-dir at a StackUnderflow home",
+        "no store at {} — point --data-dir at a staxtrace data folder",
         store_path.display()
     );
 
@@ -160,6 +180,38 @@ async fn main() -> Result<()> {
         stax_server::app(state)
     };
 
+    // M3 of the 2026-11-13 review: the dashboard has no login, so a bind
+    // beyond loopback needs the explicit opt-in the Host guard needs anyway.
+    // The webhook receiver serves no store data and legitimately faces out.
+    let allowed_hosts = std::env::var("STAX_ALLOWED_HOSTS").unwrap_or_default();
+    if !cli.webhooks_only
+        && !cli.host.is_loopback()
+        && !allowed_hosts
+            .split(',')
+            .any(|entry| !entry.trim().is_empty())
+    {
+        anyhow::bail!(
+            "refusing to bind {}: the dashboard has no login, so anyone who can reach \
+             that address could read every transcript. Bind 127.0.0.1, or expose it on \
+             purpose by setting STAX_ALLOWED_HOSTS to the host names clients will use.",
+            cli.host
+        );
+    }
+
+    // H1 of the same review: anyone who can reach an exposed address can send
+    // `Host: localhost`, so a network bind also asks for the access token.
+    let app = if cli.webhooks_only || cli.host.is_loopback() {
+        app
+    } else {
+        let token = stax_server::access_token::load_or_create(&app_dir)
+            .context("preparing the access token")?;
+        println!(
+            "access token: {} (open the dashboard once with ?token=<token>)",
+            stax_server::access_token::token_path(&app_dir).display()
+        );
+        stax_server::access_token::require(app, &token)
+    };
+
     let addr = SocketAddr::new(cli.host, cli.port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -169,25 +221,70 @@ async fn main() -> Result<()> {
     let bound = listener.local_addr().context("reading the bound address")?;
     println!("stax-server listening on http://{bound}");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown())
-        .await
-        .context("serving")?;
-    Ok(())
+    let (stopping, stopped) = tokio::sync::oneshot::channel();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        stop_requested(cli.stop_with_stdin).await;
+        let _ = stopping.send(());
+    });
+    let out_of_time = async move {
+        // An error here means the server ended by itself; the other arm has it.
+        if stopped.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(STOP_GRACE).await;
+    };
+    tokio::select! {
+        served = server => served.context("serving")?,
+        () = out_of_time => {}
+    }
+    // Returning would wait for every query still running on a worker thread.
+    std::process::exit(0);
 }
 
-/// `deps.BASE_DIR` when the binary runs out of this worktree.
-///
-/// Still the compile-time repo layout, which is what every campaign invocation
-/// wants and what keeps the parity harness reading one shared tree. It is no
-/// longer load-bearing: as of wave-10 item 2c the static bundle is compiled in,
-/// and `data/models.toml` / `infra/model_candidates.json` fall back to their
-/// compiled-in copies when this path does not exist — so a binary run from a
-/// machine with no `stackunderflow/` at all still serves.
+/// The repo this binary was built in, so an edit of its price table shows without
+/// a new build. Anywhere else the path does not exist and the compiled-in copy
+/// answers.
 fn default_package_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets")
 }
 
-async fn shutdown() {
-    let _ = tokio::signal::ctrl_c().await;
+/// Ctrl+C, a request to terminate, or the end of the command that started us.
+async fn stop_requested(stop_with_stdin: bool) {
+    let interrupted = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        () = interrupted => {}
+        () = terminated() => {}
+        () = stdin_closed(), if stop_with_stdin => {}
+    }
+}
+
+#[cfg(unix)]
+async fn terminated() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+        Ok(mut asked) => {
+            asked.recv().await;
+        }
+        Err(_) => std::future::pending().await,
+    }
+}
+
+#[cfg(not(unix))]
+async fn terminated() {
+    std::future::pending().await
+}
+
+/// Standard input reached its end. Read on a thread of its own, because a
+/// blocked read would hold up a worker.
+async fn stdin_closed() {
+    let (closed, wait) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        let _ = closed.send(());
+    });
+    let _ = wait.await;
 }

@@ -46,9 +46,10 @@
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 use stax_adapters::base::{Record, SessionRef, SourceAdapter, SourceKind};
+use stax_core::subagent::{self, AGENT, WORK_OF};
 
-use super::pyraw;
-use super::{Clock, guard};
+use super::{Clock, guard, old_codex, pyraw};
+use crate::normalize::pass::MESSAGE_COLUMNS;
 use crate::normalize::{self, MsgRow, NormalizeContext};
 
 /// Columns every partition table exposes — kept in sync with the migration's
@@ -102,32 +103,16 @@ const COLUMN_DEFAULTS: [(&str, &str); 8] = [
 const NORMALIZE_CHUNK: usize = 500;
 
 /// The `messages → sessions → projects` join the normalizer's row dict comes
-/// from. Same shape the watcher and the backfill pass use.
-const MSG_JOIN_SQL: &str = "
-    SELECT m.id            AS id,
-           m.session_fk    AS session_fk,
-           m.seq           AS seq,
-           m.timestamp     AS timestamp,
-           m.role          AS role,
-           m.model         AS model,
-           m.input_tokens  AS input_tokens,
-           m.output_tokens AS output_tokens,
-           m.cache_read_tokens AS cache_read_tokens,
-           m.cache_create_tokens AS cache_create_tokens,
-           m.content_text  AS content_text,
-           m.tools_json    AS tools_json,
-           m.raw_json      AS raw_json,
-           m.is_sidechain  AS is_sidechain,
-           m.uuid          AS uuid,
-           m.parent_uuid   AS parent_uuid,
-           m.speed         AS speed,
-           s.session_id    AS session_id,
-           s.project_id    AS project_id,
-           p.provider      AS provider
-      FROM messages m
-      JOIN sessions s ON s.id = m.session_fk
-      JOIN projects p ON p.id = s.project_id
-";
+/// from: [`MESSAGE_COLUMNS`], then what the pass over the whole store adds.
+fn msg_join_sql() -> String {
+    format!(
+        "SELECT {}, {WORK_OF}, s.project_id, p.provider, {AGENT} \
+           FROM messages m \
+           JOIN sessions s ON s.id = m.session_fk \
+           JOIN projects p ON p.id = s.project_id",
+        MESSAGE_COLUMNS.map(|name| format!("m.{name}")).join(", ")
+    )
+}
 
 /// What one [`ingest_file`] call did.
 ///
@@ -155,7 +140,7 @@ pub struct FileReport {
 /// Ingest all new records from `session` in a single transaction.
 ///
 /// For `SourceKind::File` the `ingest_log` row stores `processed_offset =
-/// max(seq)` (the byte position of the last yielded line), or `file_size` when
+/// max(seq)` (the byte position of the last yielded line), and what it was when
 /// the file yielded nothing. For `SourceKind::Database` the row stores
 /// `last_rowid = max(record.seq)`, and the next pass resumes from that rowid
 /// keyed on `(file_path, session_id)`.
@@ -166,6 +151,41 @@ pub struct FileReport {
 /// is re-read next pass. The adapter itself cannot fail: `read_into` has no
 /// `Result`, which is the Rust half of "enumerate/read never raise".
 pub fn ingest_file(
+    conn: &Connection,
+    adapter: &dyn SourceAdapter,
+    session: &SessionRef,
+    since_offset: i64,
+    ctx: &NormalizeContext,
+    clock: &dyn Clock,
+) -> Result<FileReport> {
+    let mut report = ingest_file_without_marts(conn, adapter, session, since_offset, ctx, clock)?;
+
+    // Refresh marts AFTER the per-file commit, so the mart upserts run against
+    // fully-committed events. Each mart is watermarked + idempotent on its own —
+    // if marts can't refresh (registry empty, SQL error), Python logs at DEBUG
+    // and moves on; the next pass catches up.
+    if report.messages_added > 0 {
+        match crate::marts::watermark::refresh_all_marts(conn, &clock.iso_utc()) {
+            Ok(_) => report.marts_refreshed = true,
+            Err(err) => report.notes.push(format!(
+                "ingest.writer: refresh_all_marts after {} failed: {err}",
+                session.provider
+            )),
+        }
+    }
+    Ok(report)
+}
+
+/// [`ingest_file`] without the mart refresh, for a caller that ingests a batch
+/// of files and refreshes once when the batch is done.
+///
+/// The marts are watermarked, so one refresh after N files covers exactly what
+/// N per-file refreshes did — at the cost of one refresh rather than N. The
+/// watcher's cycle is that caller: it already ends with `refresh_all_marts`.
+///
+/// # Errors
+/// As [`ingest_file`]: any SQLite error, after the transaction has rolled back.
+pub fn ingest_file_without_marts(
     conn: &Connection,
     adapter: &dyn SourceAdapter,
     session: &SessionRef,
@@ -189,20 +209,6 @@ pub fn ingest_file(
         Err(err) => {
             conn.execute_batch("ROLLBACK")?;
             return Err(err);
-        }
-    }
-
-    // Refresh marts AFTER the per-file commit, so the mart upserts run against
-    // fully-committed events. Each mart is watermarked + idempotent on its own —
-    // if marts can't refresh (registry empty, SQL error), Python logs at DEBUG
-    // and moves on; the next pass catches up.
-    if report.messages_added > 0 {
-        match crate::marts::watermark::refresh_all_marts(conn, &clock.iso_utc()) {
-            Ok(_) => report.marts_refreshed = true,
-            Err(err) => report.notes.push(format!(
-                "ingest.writer: refresh_all_marts after {} failed: {err}",
-                session.provider
-            )),
         }
     }
     Ok(report)
@@ -292,9 +298,25 @@ fn ingest_body(
              WHERE id = ?4",
             rusqlite::params![count_added as i64, newest, oldest, session_fk],
         )?;
+        // A session whose own log is gone lasted as long as its sub-agents.
+        conn.execute(
+            "UPDATE sessions SET last_ts = MAX(COALESCE(last_ts, ''), ?2), \
+             first_ts = COALESCE(MIN(first_ts, ?3), NULLIF(?3, '')) \
+             WHERE message_count = 0 AND (project_id, session_id) = ( \
+               SELECT project_id, spawned_by_session_id FROM sessions \
+                WHERE id = ?1 AND agent_role = ?4)",
+            rusqlite::params![session_fk, newest, oldest, subagent::ROLE],
+        )?;
     }
 
-    write_ingest_log(conn, session, max_seq, count_added, clock)?;
+    // When the log changed, and never if a reply in it isn't complete: then it is
+    // looked at again, though it may stay as it is.
+    let changed = if adapter.is_unfinished(session) {
+        0.0
+    } else {
+        session.file_mtime
+    };
+    write_ingest_log(conn, session, changed, max_seq, clock)?;
 
     // The per-file normalize + insert hook. Converts the messages we just
     // inserted into `usage_events` rows in the same transaction. Idempotent via
@@ -341,10 +363,16 @@ fn handle_record(
         // First record of this file: now we know there is something to attach.
         // Both upserts are idempotent, so a resumed read of an already-known
         // file just re-finds the existing rows.
+        if *max_seq == 0 {
+            old_codex::take_out(conn, session)?;
+        }
         let project_id = upsert_project(conn, session)?;
-        *session_fk = Some(upsert_session(conn, project_id, session)?);
+        *session_fk = Some(upsert_session(conn, project_id, session, record)?);
     }
     let fk = session_fk.expect("set immediately above");
+    // Also of a record the store already has, or a file read again from its
+    // start would be read from there every time it grows.
+    *max_seq = record.seq.max(*max_seq);
     let (changes, msg_id) = insert_message(conn, fk, record)?;
     if changes {
         *count_added += 1;
@@ -369,9 +397,6 @@ fn handle_record(
         {
             *min_ts = Some(record.timestamp.clone());
         }
-        if record.seq > *max_seq {
-            *max_seq = record.seq;
-        }
     }
     Ok(())
 }
@@ -380,8 +405,8 @@ fn handle_record(
 fn write_ingest_log(
     conn: &Connection,
     session: &SessionRef,
+    changed: f64,
     max_seq: i64,
-    count_added: u64,
     clock: &dyn Clock,
 ) -> Result<()> {
     let path = stax_core::queries::paths::path_to_string(&session.file_path);
@@ -406,7 +431,7 @@ fn write_ingest_log(
                     path,
                     session.provider,
                     session.session_id,
-                    session.file_mtime,
+                    changed,
                     session.file_size as i64,
                     max_seq,
                     clock.unix_seconds(),
@@ -414,18 +439,12 @@ fn write_ingest_log(
             )?;
         }
         SourceKind::File => {
-            // File-backed sources resume from the highest seq observed (= the
-            // byte offset of the last yielded line). `session_id` is NULL so a
-            // single .jsonl is one ingest_log row regardless of how many
-            // sessions live inside it.
-            //
-            // First-time ingest with no records: store `file_size` so we don't
-            // re-scan empty / non-conversational files on every pass.
-            let stored_offset = if count_added > 0 {
-                max_seq
-            } else {
-                session.file_size as i64
-            };
+            // File-backed sources resume behind the highest seq observed (= the
+            // byte offset of the last yielded line), never from the end of the
+            // file: what follows a resume offset is read, what starts at it is
+            // not, so the first line written after a pass that found nothing
+            // would be lost. `session_id` is NULL so a single .jsonl is one
+            // ingest_log row regardless of how many sessions live inside it.
             conn.execute(
                 "INSERT INTO ingest_log \
                  (file_path, provider, session_id, storage_kind, \
@@ -441,9 +460,9 @@ fn write_ingest_log(
                 rusqlite::params![
                     path,
                     session.provider,
-                    session.file_mtime,
+                    changed,
                     session.file_size as i64,
-                    stored_offset,
+                    max_seq,
                     clock.unix_seconds(),
                 ],
             )?;
@@ -486,12 +505,37 @@ fn upsert_project(conn: &Connection, session: &SessionRef) -> Result<i64> {
     Ok(conn.last_insert_rowid())
 }
 
+/// The row of the session `session` reads, made if there is none.
+///
+/// A sub-agent's file has the id of the session that started it on every line,
+/// beginning with `first`. That session gets a row too: its own log may have been
+/// deleted, and the sub-agent's work is counted as its own.
+fn upsert_session(
+    conn: &Connection,
+    project_id: i64,
+    session: &SessionRef,
+    first: &Record,
+) -> Result<i64> {
+    let sub_agent = first.is_sidechain && first.session_id != session.session_id;
+    if !sub_agent {
+        return find_or_add_session(conn, project_id, &session.session_id, None);
+    }
+    find_or_add_session(conn, project_id, &first.session_id, None)?;
+    let parent = Some(first.session_id.as_str());
+    find_or_add_session(conn, project_id, &session.session_id, parent)
+}
+
 /// `_upsert_session` — find-or-insert on `(project_id, session_id)`.
-fn upsert_session(conn: &Connection, project_id: i64, session: &SessionRef) -> Result<i64> {
+pub(super) fn find_or_add_session(
+    conn: &Connection,
+    project_id: i64,
+    session_id: &str,
+    sub_agent_of: Option<&str>,
+) -> Result<i64> {
     let existing: Option<i64> = conn
         .query_row(
             "SELECT id FROM sessions WHERE project_id = ? AND session_id = ?",
-            rusqlite::params![project_id, session.session_id],
+            rusqlite::params![project_id, session_id],
             |row| row.get(0),
         )
         .optional()?;
@@ -499,8 +543,14 @@ fn upsert_session(conn: &Connection, project_id: i64, session: &SessionRef) -> R
         return Ok(id);
     }
     conn.execute(
-        "INSERT INTO sessions (project_id, session_id) VALUES (?, ?)",
-        rusqlite::params![project_id, session.session_id],
+        "INSERT INTO sessions (project_id, session_id, agent_role, spawned_by_session_id) \
+         VALUES (?, ?, ?, ?)",
+        rusqlite::params![
+            project_id,
+            session_id,
+            sub_agent_of.map(|_| subagent::ROLE),
+            sub_agent_of,
+        ],
     )?;
     Ok(conn.last_insert_rowid())
 }
@@ -652,7 +702,7 @@ pub fn ensure_partition(conn: &Connection, partition: &str) -> Result<bool> {
 }
 
 /// `_list_partitions` — every partition table name, sorted.
-fn list_partitions(conn: &Connection) -> Result<Vec<String>> {
+pub(super) fn list_partitions(conn: &Connection) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(
         "SELECT name FROM sqlite_master WHERE type = 'table' \
          AND (name GLOB 'messages_[0-9][0-9][0-9][0-9][0-9][0-9]' \
@@ -833,12 +883,21 @@ fn normalize_new_messages(
 
     for chunk in message_ids.chunks(NORMALIZE_CHUNK) {
         let placeholders = vec!["?"; chunk.len()].join(",");
-        let sql = format!("{MSG_JOIN_SQL} WHERE m.id IN ({placeholders}) ORDER BY m.id");
+        let sql = format!(
+            "{} WHERE m.id IN ({placeholders}) ORDER BY m.id",
+            msg_join_sql()
+        );
         let mut stmt = conn.prepare(&sql)?;
         let rows: Vec<MsgRow> = stmt
             .query_map(params_from_iter(chunk.iter().copied()), |row| {
                 let mut out = MsgRow::new();
-                for (index, name) in crate::normalize::pass::SELECTED_COLUMNS.iter().enumerate() {
+                let columns = MESSAGE_COLUMNS.iter().chain(&[
+                    "session_id",
+                    "project_id",
+                    "provider",
+                    "agent",
+                ]);
+                for (index, name) in columns.enumerate() {
                     out.insert(
                         *name,
                         crate::normalize::pass::sqlite_to_py(row.get_ref(index)?),
@@ -856,8 +915,8 @@ fn normalize_new_messages(
                 report.rows_raised += 1;
                 continue;
             };
-            for event in &events {
-                if crate::normalize::pass::insert_event(conn, row, event)? {
+            for event in events {
+                if crate::normalize::pass::insert_event(conn, ctx, row, event)? {
                     report.events_inserted += 1;
                 } else {
                     report.events_skipped_duplicate += 1;
@@ -949,12 +1008,13 @@ mod tests {
         assert_eq!(report.messages_added, 0);
         assert_eq!(testdb::count(&conn, "projects"), 0, "no ghost project");
         assert_eq!(testdb::count(&conn, "sessions"), 0, "no ghost session");
-        // …but the file IS marked processed, so the enumerate pass skips it.
-        assert_eq!(testdb::count(&conn, "ingest_log"), 1);
-        let offset: i64 = conn
-            .query_row("SELECT processed_offset FROM ingest_log", [], |r| r.get(0))
+        // …but the file IS logged, so it is left alone until it changes.
+        let (size, offset): (i64, i64) = conn
+            .query_row("SELECT size, processed_offset FROM ingest_log", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .unwrap();
-        assert_eq!(offset, 4096, "an empty read stores file_size, not 0");
+        assert_eq!((size, offset), (4096, 0));
         assert!(
             !report.marts_refreshed,
             "count_added == 0 gates the refresh"
@@ -1170,6 +1230,32 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM daily_mart", [], |r| r.get(0))
             .unwrap();
         assert_eq!(daily, 1, "the post-commit refresh advanced the marts");
+    }
+
+    #[test]
+    fn without_marts_the_refresh_is_left_to_the_caller() {
+        let conn = testdb::store();
+        let adapter = testdb::FakeAdapter::new(
+            "claude",
+            vec![
+                testdb::record(0, "2026-04-25T00:00:00+00:00"),
+                testdb::billable_record(7),
+            ],
+        );
+        let session = testdb::session_ref("claude", "-a-proj", "s1", 1_700_000_000.0, 2048);
+        let report = ingest_file_without_marts(
+            &conn,
+            &adapter,
+            &session,
+            0,
+            &testdb::ctx(),
+            &FixedClock::new(1_700_000_100.0, "2026-07-31T00:00:00+00:00"),
+        )
+        .unwrap();
+        assert_eq!((report.messages_added, report.events_inserted), (2, 1));
+        assert!(!report.marts_refreshed);
+        assert_eq!(testdb::count(&conn, "mart_watermark"), 0);
+        assert_eq!(testdb::count(&conn, "daily_mart"), 0);
     }
 
     #[test]

@@ -48,10 +48,8 @@ const INGEST_SCHEMA: &str = r"
         message_count INTEGER NOT NULL DEFAULT 0,
         first_ts      TEXT,
         last_ts       TEXT,
-        -- v013's four ALTER-added columns. The writer never binds them; the
-        -- post-ingest hook (`ingest::teams`) is the only thing that does, and
-        -- without them here that hook's tests would run against a store shape
-        -- no real machine has.
+        -- v013's four ALTER-added columns. The writer binds two of them for a
+        -- sub-agent, the post-ingest hook (`ingest::teams`) all four.
         team_id               TEXT,
         spawned_by_session_id TEXT,
         spawn_prompt          TEXT,
@@ -99,7 +97,11 @@ const INGEST_SCHEMA: &str = r"
         cost_usd            REAL NOT NULL DEFAULT 0.0,
         cost_source         TEXT NOT NULL DEFAULT 'rate_card',
         role                TEXT NOT NULL DEFAULT 'assistant',
-        raw_extras          TEXT);
+        raw_extras          TEXT,
+        reply_id            TEXT,
+        agent               TEXT,
+        calls               INTEGER NOT NULL DEFAULT 1,
+        cache_create_1h_tokens INTEGER NOT NULL DEFAULT 0);
     CREATE UNIQUE INDEX uniq_events_msg ON usage_events(source_message_fk);
 
     CREATE TABLE ingest_log (
@@ -147,12 +149,7 @@ pub fn count(conn: &Connection, table: &str) -> i64 {
     .unwrap_or_else(|err| panic!("counting {table}: {err}"))
 }
 
-/// The unprimed pricing context — `etl backfill`'s state (DIV-016).
-///
-/// Delegates to `normalize::test_support::ctx` rather than locating
-/// `models.toml` again: DIV-035's lesson is that a second copy of a shared thing
-/// manufactures differences, and a second copy of the rate-card *path* would let
-/// the ingest tests price against a manifest the normalizer tests never see.
+/// The shipped price table, from the one place the normalizer tests take it.
 pub fn ctx() -> NormalizeContext {
     crate::normalize::test_support::ctx()
 }

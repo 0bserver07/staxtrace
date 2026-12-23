@@ -27,12 +27,13 @@
 //! pins it here.
 
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 pub mod command;
 pub mod daily;
 pub mod dims;
 pub mod json;
+pub(crate) mod lookup;
 pub mod message_tool;
 pub mod model_day;
 pub mod project;
@@ -57,8 +58,7 @@ pub trait MartBuilder {
     /// Drop + repopulate this mart from scratch.
     ///
     /// The concrete default from `base.py`: `DELETE FROM <name>_mart` then
-    /// `refresh(conn, 0)`. Every Python subclass overrides it with the identical
-    /// body except `command`, which owns a second table.
+    /// `refresh(conn, 0)`. `command` overrides it because it owns a second table.
     fn rebuild_from_scratch(&self, conn: &Connection) -> Result<()> {
         conn.execute(&format!("DELETE FROM {}_mart", self.name()), [])?;
         self.refresh(conn, 0)?;
@@ -85,6 +85,39 @@ pub fn all() -> Vec<Box<dyn MartBuilder>> {
     ]
 }
 
+/// Run `write` as one commit, or as part of the caller's transaction.
+pub(crate) fn in_one_commit(conn: &Connection, write: impl FnOnce() -> Result<()>) -> Result<()> {
+    if !conn.is_autocommit() {
+        return write();
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    write()?;
+    Ok(tx.commit()?)
+}
+
+/// Run a mart's `INSERT OR REPLACE` for the keys in `(since, max]`, and for a
+/// `since` of 0, which means all of them, clear the table first.
+///
+/// The rows are replaced from all of their events, never added to. A window is
+/// added in one commit and recorded in [`watermark`] in another, so a process
+/// stopped between the two, or two refreshing at once, used to count the window
+/// twice. Replacing gives the same row however often it runs.
+fn replace_keys(
+    conn: &Connection,
+    table: &str,
+    since_event_id: i64,
+    insert: &str,
+    max_id: i64,
+) -> Result<()> {
+    in_one_commit(conn, || {
+        if since_event_id == 0 {
+            conn.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+        conn.execute(insert, rusqlite::params![since_event_id, max_id])?;
+        Ok(())
+    })
+}
+
 /// `SELECT MAX(id) FROM usage_events`, `0` when the table is empty.
 ///
 /// Every one of the eight Python modules defines this same private helper; it
@@ -108,9 +141,11 @@ pub(crate) mod testdb {
     pub const SCHEMA: &str = r"
         CREATE TABLE projects (
             id INTEGER PRIMARY KEY, provider TEXT NOT NULL, slug TEXT NOT NULL,
-            display_name TEXT NOT NULL, UNIQUE (provider, slug));
+            path TEXT, display_name TEXT NOT NULL, UNIQUE (provider, slug));
         CREATE TABLE sessions (
-            id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, session_id TEXT NOT NULL);
+            id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, session_id TEXT NOT NULL,
+            first_ts TEXT, last_ts TEXT, message_count INTEGER NOT NULL DEFAULT 0,
+            agent_role TEXT, spawned_by_session_id TEXT);
         CREATE TABLE messages (
             id INTEGER PRIMARY KEY, session_fk INTEGER NOT NULL, seq INTEGER NOT NULL,
             timestamp TEXT, role TEXT, content_text TEXT, tools_json TEXT, raw_json TEXT);
@@ -122,7 +157,8 @@ pub(crate) mod testdb {
             input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
             cache_read_tokens INTEGER NOT NULL DEFAULT 0,
             cache_create_tokens INTEGER NOT NULL DEFAULT 0,
-            cost_usd REAL NOT NULL DEFAULT 0.0);
+            cost_usd REAL NOT NULL DEFAULT 0.0, reply_id TEXT, agent TEXT,
+            calls INTEGER NOT NULL DEFAULT 1);
         CREATE UNIQUE INDEX uniq_events_msg ON usage_events(source_message_fk);
         CREATE TABLE daily_mart (
             day TEXT NOT NULL, project_id INTEGER NOT NULL, provider TEXT NOT NULL,
@@ -181,12 +217,6 @@ pub(crate) mod testdb {
             calls_total INTEGER NOT NULL DEFAULT 0, cache_read INTEGER NOT NULL DEFAULT 0,
             cache_create INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (day, project_id, provider, tool_name));
-        CREATE TABLE command_mart (
-            day TEXT NOT NULL, project_id INTEGER NOT NULL, command_name TEXT NOT NULL,
-            event_count INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0.0,
-            tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
-            session_count INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (day, project_id, command_name));
         CREATE TABLE command_day_mart (
             day TEXT NOT NULL, project_id INTEGER NOT NULL,
             command_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, project_id));
@@ -194,7 +224,8 @@ pub(crate) mod testdb {
             id INTEGER PRIMARY KEY, message_id INTEGER NOT NULL, project_id INTEGER NOT NULL,
             session_id TEXT NOT NULL, ts TEXT NOT NULL, day TEXT NOT NULL,
             tool_name TEXT NOT NULL, file_path TEXT, byte_count INTEGER,
-            call_index INTEGER NOT NULL, UNIQUE (message_id, tool_name, call_index));
+            call_index INTEGER NOT NULL, command TEXT,
+            UNIQUE (message_id, tool_name, call_index));
         CREATE TABLE mart_watermark (
             mart_name TEXT PRIMARY KEY, last_event_id INTEGER NOT NULL DEFAULT 0,
             last_refresh_ts TEXT NOT NULL);
@@ -250,6 +281,12 @@ pub(crate) mod testdb {
                 tools_json,
                 raw_json
             ],
+        )
+        .unwrap();
+        // As the writer does.
+        c.execute(
+            "UPDATE sessions SET last_ts = MAX(COALESCE(last_ts, ''), ?) WHERE id = ?",
+            rusqlite::params![ts, session_fk],
         )
         .unwrap();
     }
@@ -371,7 +408,6 @@ mod tests {
             "provider_day_mart",
             "model_day_mart",
             "tool_mart",
-            "command_mart",
             "command_day_mart",
             "message_tool_mart",
         ] {

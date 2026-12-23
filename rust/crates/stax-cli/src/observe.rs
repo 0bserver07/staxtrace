@@ -168,7 +168,11 @@ pub fn render_lines(batch: &Batch) -> String {
         if text.chars().count() > 200 {
             text = text.chars().take(200).collect::<String>() + "…";
         }
-        out.push_str(&format!("[{ts} {role}] {text}\n"));
+        // L16: rows come from another machine's store.
+        out.push_str(&crate::click::terminal_safe(&format!(
+            "[{ts} {role}] {text}"
+        )));
+        out.push('\n');
     }
     out
 }

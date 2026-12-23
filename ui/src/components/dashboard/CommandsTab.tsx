@@ -1,261 +1,224 @@
-import { useState, useMemo } from 'react'
-import { IconChevronDown, IconChevronRight } from '@tabler/icons-react'
-import type { DashboardData, Message } from '../../types/api'
-import type { Column } from '../common/DataTable'
-import DataTable from '../common/DataTable'
-import Badge from '../common/Badge'
-import { formatModelName } from '../../services/format'
+import { Fragment, useEffect, useState } from 'react'
+import { useQuery, keepPreviousData } from '@tanstack/react-query'
+import {
+  IconAlertTriangle,
+  IconChevronDown,
+  IconChevronLeft,
+  IconChevronRight,
+  IconSortAscending,
+  IconSortDescending,
+} from '@tabler/icons-react'
+import type { CommandRow } from '../../types/api'
+import { getCommands, type CommandSort } from '../../services/api'
+import { useCurrency } from '../../services/currency'
+import { useFilters } from '../../services/filters'
+import { formatCost, formatModelName, formatNumber } from '../../services/format'
+import EmptyState from '../common/EmptyState'
+import InteractionView, { fetchInteraction, formatTimestamp } from '../common/InteractionView'
+import LoadingSpinner from '../common/LoadingSpinner'
 
 interface CommandsTabProps {
-  data: DashboardData
+  projectName: string
 }
 
-interface CommandRow {
-  index: number
-  groupKey: string
-  command: Message
-  assistantMessage?: Message
-  toolsUsed: string[]
-  model: string | null
-  timestamp: string
+const PER_PAGE = 50
+
+const SORTED_COLUMNS: { sort: CommandSort; label: string; width: string }[] = [
+  { sort: 'time', label: 'When', width: 'w-36' },
+  { sort: 'steps', label: 'Steps', width: 'w-20' },
+  { sort: 'tools', label: 'Tools', width: 'w-20' },
+  { sort: 'tokens', label: 'Tokens', width: 'w-24' },
+  { sort: 'cost', label: 'Cost', width: 'w-24' },
+]
+
+function totalTokens(row: CommandRow): number {
+  const t = row.tokens
+  return (t.input ?? 0) + (t.output ?? 0) + (t.cache_creation ?? 0) + (t.cache_read ?? 0)
 }
 
-function extractCommands(messages: Message[]): CommandRow[] {
-  // Group consecutive messages by session_id, then pick user messages as commands
-  const commands: CommandRow[] = []
-  let idx = 1
+/** The prompt in full and what was done for it, read when a row is opened. */
+function CommandDetail({ id }: { id: string }) {
+  const { data, isLoading, error } = useQuery({
+    queryKey: ['interaction', id],
+    queryFn: () => fetchInteraction(id),
+    staleTime: 60_000,
+  })
+  if (isLoading) return <LoadingSpinner size="sm" message="Loading..." />
+  if (error || !data) {
+    return (
+      <div className="text-xs text-red-700 dark:text-red-400">
+        Failed to load it: {error instanceof Error ? error.message : 'unknown error'}
+      </div>
+    )
+  }
+  return <InteractionView ix={data} />
+}
 
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i]!
-    if (msg.type !== 'user') continue
+/**
+ * Everything you asked for in this project, and what each prompt took. The
+ * server sorts and pages, so the order is that of all prompts and not of the
+ * page.
+ */
+export default function CommandsTab({ projectName }: CommandsTabProps) {
+  const { currency } = useCurrency()
+  const { filters } = useFilters()
+  const [sort, setSort] = useState<CommandSort>('time')
+  const [order, setOrder] = useState<'asc' | 'desc'>('desc')
+  const [page, setPage] = useState(0)
+  const [openId, setOpenId] = useState<string | null>(null)
 
-    // Look ahead for the assistant response in the same session
-    let assistantMsg: Message | undefined
-    const toolsSet = new Set<string>()
+  useEffect(() => {
+    setPage(0)
+  }, [filters.providers, filters.models])
 
-    for (let j = i + 1; j < messages.length; j++) {
-      const next = messages[j]!
-      if (next.session_id !== msg.session_id) break
-      if (next.type === 'user') break // next user command
-      if (next.type === 'assistant' && !assistantMsg) {
-        assistantMsg = next
-      }
-      for (const tool of (next.tools ?? [])) {
-        toolsSet.add(typeof tool === 'string' ? tool : tool.name)
-      }
+  const { data, isLoading, isFetching, error } = useQuery({
+    queryKey: ['commands', projectName, sort, order, page, filters.providers, filters.models],
+    queryFn: () =>
+      getCommands(
+        { sort, order, offset: page * PER_PAGE, limit: PER_PAGE },
+        { providers: filters.providers, models: filters.models },
+      ),
+    placeholderData: keepPreviousData,
+  })
+
+  const sortBy = (column: CommandSort) => {
+    if (column === sort) {
+      setOrder((o) => (o === 'desc' ? 'asc' : 'desc'))
+    } else {
+      setSort(column)
+      setOrder('desc')
     }
-
-    const groupKey = msg.uuid || `${msg.session_id}_${msg.timestamp}_${idx}`
-
-    commands.push({
-      index: idx++,
-      groupKey,
-      command: msg,
-      assistantMessage: assistantMsg,
-      toolsUsed: Array.from(toolsSet),
-      model: assistantMsg?.model ?? msg.model,
-      timestamp: msg.timestamp,
-    })
+    setPage(0)
   }
 
-  return commands
-}
-
-function formatTimestamp(ts: string): string {
-  try {
-    const d = new Date(ts)
-    return d.toLocaleString(undefined, {
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    })
-  } catch {
-    return ts
+  if (isLoading) return <LoadingSpinner size="md" message="Reading the project's prompts..." />
+  if (error) {
+    return (
+      <div className="bg-red-100 dark:bg-red-900/20 border border-red-300 dark:border-red-800 rounded-lg p-3 text-red-700 dark:text-red-400 text-xs">
+        Failed to load the commands: {error instanceof Error ? error.message : 'unknown error'}
+      </div>
+    )
   }
-}
-
-function escapeCsvField(value: string): string {
-  if (value.includes(',') || value.includes('"') || value.includes('\n')) {
-    return `"${value.replace(/"/g, '""')}"`
+  const rows = data?.commands ?? []
+  const total = data?.total ?? 0
+  if (total === 0) {
+    return <EmptyState title="No commands" description="No prompt of yours was found in this project." />
   }
-  return value
-}
-
-export default function CommandsTab({ data }: CommandsTabProps) {
-  const [expandedId, setExpandedId] = useState<string | null>(null)
-
-  // messages_page is { messages: Message[], ... } — extract the array
-  const messages = data.messages_page?.messages ?? []
-  const commands = useMemo(() => extractCommands(messages), [messages])
-
-  const columns: Column<CommandRow>[] = useMemo(() => [
-    {
-      key: 'index',
-      label: '#',
-      width: '50px',
-      align: 'right',
-      render: (row) => (
-        <span className="text-gray-500 text-xs">{row.index}</span>
-      ),
-      sortValue: (row) => row.index,
-    },
-    {
-      key: 'command',
-      label: 'Command',
-      render: (row) => (
-        <div className="flex items-start gap-1.5 min-w-0">
-          {expandedId === row.groupKey ? (
-            <IconChevronDown size={14} className="text-gray-500 mt-0.5 shrink-0" />
-          ) : (
-            <IconChevronRight size={14} className="text-gray-500 mt-0.5 shrink-0" />
-          )}
-          <span className="text-gray-700 dark:text-gray-300 whitespace-pre-wrap break-words min-w-0">
-            {row.command.content.length > 400
-              ? row.command.content.slice(0, 400) + '…'
-              : row.command.content}
-          </span>
-        </div>
-      ),
-    },
-    {
-      key: 'timestamp',
-      label: 'Timestamp',
-      width: '140px',
-      render: (row) => (
-        <span className="text-gray-600 dark:text-gray-400 text-xs whitespace-nowrap">
-          {formatTimestamp(row.timestamp)}
-        </span>
-      ),
-      sortValue: (row) => new Date(row.timestamp).getTime(),
-    },
-    {
-      key: 'model',
-      label: 'Model',
-      width: '160px',
-      render: (row) => (
-        row.model
-          ? <span className="text-gray-600 dark:text-gray-400 text-xs" title={row.model}>{formatModelName(row.model)}</span>
-          : <span className="text-gray-500 text-xs">-</span>
-      ),
-    },
-    {
-      key: 'tools',
-      label: 'Tools Used',
-      width: '200px',
-      render: (row) => (
-        row.toolsUsed.length > 0 ? (
-          <div className="flex flex-wrap gap-1">
-            {row.toolsUsed.map(tool => (
-              <Badge key={tool} color="purple" size="sm">{tool}</Badge>
-            ))}
-          </div>
-        ) : (
-          <span className="text-gray-500 text-xs">-</span>
-        )
-      ),
-      sortValue: (row) => row.toolsUsed.length,
-    },
-    {
-      key: 'tokens',
-      label: 'Tokens',
-      width: '80px',
-      align: 'right',
-      render: (row) => {
-        // Show per-message token count if available
-        const t = row.command.tokens
-        if (t) {
-          const total = t.input + t.output
-          return (
-            <span className="text-gray-600 dark:text-gray-400 text-xs" title={`In: ${t.input} / Out: ${t.output}`}>
-              {total.toLocaleString()}
-            </span>
-          )
-        }
-        return <span className="text-gray-500 text-xs">-</span>
-      },
-    },
-  ], [expandedId])
-
-  const handleRowClick = (row: CommandRow) => {
-    setExpandedId(prev => prev === row.groupKey ? null : row.groupKey)
-  }
-
-  const exportCsv = (rows: CommandRow[]): string => {
-    const headers = ['#', 'Command', 'Timestamp', 'Model', 'Tools Used']
-    const lines = [headers.join(',')]
-    for (const row of rows) {
-      lines.push([
-        String(row.index),
-        escapeCsvField(row.command.content),
-        escapeCsvField(row.timestamp),
-        escapeCsvField(row.model ?? ''),
-        escapeCsvField(row.toolsUsed.join('; ')),
-      ].join(','))
-    }
-    return lines.join('\n')
-  }
+  const pages = Math.ceil(total / PER_PAGE)
 
   return (
-    <div className="space-y-2">
-      <div className="flex items-center justify-between">
+    <div className="space-y-2" data-testid="commands-tab">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
         <h2 className="text-sm font-semibold text-gray-800 dark:text-gray-200">
-          User Commands
+          Commands
           <span className="ml-2 text-xs text-gray-500 font-normal">
-            {commands.length} command{commands.length !== 1 ? 's' : ''}
+            {total.toLocaleString()} prompt{total === 1 ? '' : 's'}, with what was done for each
           </span>
         </h2>
+        {pages > 1 && (
+          <div className="flex items-center gap-2 text-xs text-gray-600 dark:text-gray-400">
+            <button
+              type="button"
+              onClick={() => setPage((p) => Math.max(0, p - 1))}
+              disabled={page === 0}
+              className="inline-flex items-center gap-1 px-2 py-1 bg-white dark:bg-gray-800 rounded border border-gray-300 dark:border-gray-700 disabled:opacity-50"
+            >
+              <IconChevronLeft size={12} /> Prev
+            </button>
+            <span className="tabular-nums">
+              Page {page + 1} of {pages}
+            </span>
+            <button
+              type="button"
+              onClick={() => setPage((p) => Math.min(pages - 1, p + 1))}
+              disabled={page >= pages - 1}
+              className="inline-flex items-center gap-1 px-2 py-1 bg-white dark:bg-gray-800 rounded border border-gray-300 dark:border-gray-700 disabled:opacity-50"
+            >
+              Next <IconChevronRight size={12} />
+            </button>
+          </div>
+        )}
       </div>
 
-      <DataTable
-        columns={columns}
-        data={commands}
-        keyFn={(row) => row.groupKey}
-        searchable
-        searchPlaceholder="Filter commands..."
-        searchFn={(row, query) =>
-          row.command.content.toLowerCase().includes(query) ||
-          (row.model?.toLowerCase().includes(query) ?? false) ||
-          row.toolsUsed.some(t => t.toLowerCase().includes(query))
-        }
-        onRowClick={handleRowClick}
-        perPageOptions={[25, 50, 100, 200]}
-        defaultPerPage={25}
-        exportFilename="commands.csv"
-        exportFn={exportCsv}
-        emptyMessage="No user commands found"
-      />
-
-      {/* Expanded command detail */}
-      {expandedId && (() => {
-        const row = commands.find(c => c.groupKey === expandedId)
-        if (!row) return null
-        return (
-          <div className="bg-gray-100/70 dark:bg-gray-800/50 border border-gray-200 dark:border-gray-700 rounded-lg p-4 text-sm">
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-xs text-gray-600 dark:text-gray-400 font-medium uppercase tracking-wider">
-                Full Command Text
-              </span>
-              <button
-                onClick={() => setExpandedId(null)}
-                className="text-xs text-gray-500 hover:text-gray-700 dark:hover:text-gray-300"
-              >
-                Close
-              </button>
-            </div>
-            <pre className="text-gray-700 dark:text-gray-300 whitespace-pre-wrap break-words font-mono text-xs leading-relaxed max-h-96 overflow-y-auto">
-              {row.command.content}
-            </pre>
-            <div className="mt-3 pt-3 border-t border-gray-200 dark:border-gray-700">
-              <span className="text-xs text-gray-500">
-                Session: {row.command.session_id}
-                {row.model && <> | Model: <span title={row.model}>{formatModelName(row.model)}</span></>}
-                {row.toolsUsed.length > 0 && <> | Tools: {row.toolsUsed.join(', ')}</>}
-              </span>
-            </div>
-          </div>
-        )
-      })()}
+      <div
+        className={`overflow-x-auto rounded-lg border border-gray-200 dark:border-gray-800 ${isFetching ? 'opacity-60' : ''}`}
+      >
+        <table className="w-full text-xs">
+          <thead className="bg-gray-100/70 dark:bg-gray-800/50 text-gray-600 dark:text-gray-400">
+            <tr>
+              <th className="px-3 py-2 text-left font-medium">Prompt</th>
+              <th className="px-3 py-2 text-left font-medium w-40">Model</th>
+              {SORTED_COLUMNS.map((column) => (
+                <th
+                  key={column.sort}
+                  className={`px-3 py-2 font-medium ${column.width} ${column.sort === 'time' ? 'text-left' : 'text-right'}`}
+                  aria-sort={sort === column.sort ? (order === 'desc' ? 'descending' : 'ascending') : 'none'}
+                >
+                  <button
+                    type="button"
+                    onClick={() => sortBy(column.sort)}
+                    className="inline-flex items-center gap-1 hover:text-gray-900 dark:hover:text-gray-100"
+                  >
+                    {column.label}
+                    {sort === column.sort &&
+                      (order === 'desc' ? <IconSortDescending size={12} /> : <IconSortAscending size={12} />)}
+                  </button>
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-gray-200 dark:divide-gray-800">
+            {rows.map((row) => {
+              // A resumed session repeats the prompts of the one before.
+              const key = `${row.session_id}:${row.interaction_id}`
+              const open = openId === key
+              return (
+                <Fragment key={key}>
+                  <tr
+                    onClick={() => setOpenId(open ? null : key)}
+                    className="cursor-pointer align-top hover:bg-gray-100/60 dark:hover:bg-gray-800/40"
+                  >
+                    <td className="px-3 py-2 text-gray-700 dark:text-gray-300">
+                      <button type="button" aria-expanded={open} className="flex items-start gap-1.5 text-left min-w-0">
+                        {open ? (
+                          <IconChevronDown size={14} className="text-gray-500 mt-0.5 shrink-0" />
+                        ) : (
+                          <IconChevronRight size={14} className="text-gray-500 mt-0.5 shrink-0" />
+                        )}
+                        <span className="break-words min-w-0">{row.prompt_preview || '(no text)'}</span>
+                        {row.had_error && (
+                          <IconAlertTriangle
+                            size={13}
+                            className="text-amber-500 mt-0.5 shrink-0"
+                            aria-label="A tool call failed on the way"
+                          />
+                        )}
+                      </button>
+                    </td>
+                    <td className="px-3 py-2 text-gray-600 dark:text-gray-400" title={row.models_used.join(', ')}>
+                      {row.models_used.map(formatModelName).join(', ') || '-'}
+                    </td>
+                    <td className="px-3 py-2 text-gray-600 dark:text-gray-400 whitespace-nowrap">
+                      {formatTimestamp(row.timestamp)}
+                    </td>
+                    <td className="px-3 py-2 text-right tabular-nums">{row.steps.toLocaleString()}</td>
+                    <td className="px-3 py-2 text-right tabular-nums">{row.tools_used.toLocaleString()}</td>
+                    <td className="px-3 py-2 text-right tabular-nums">{formatNumber(totalTokens(row))}</td>
+                    <td className="px-3 py-2 text-right tabular-nums">{formatCost(row.cost, currency)}</td>
+                  </tr>
+                  {open && (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-3 bg-gray-50 dark:bg-gray-900/40">
+                        <CommandDetail id={row.interaction_id} />
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
     </div>
   )
 }

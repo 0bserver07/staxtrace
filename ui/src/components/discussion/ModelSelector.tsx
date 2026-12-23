@@ -25,7 +25,7 @@ export default function ModelSelector({ models, currentModel, onSelectModel, onR
         className="flex-1 bg-white dark:bg-gray-800 text-sm text-gray-700 dark:text-gray-300 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 focus:outline-none focus:border-blue-500 min-w-0"
       >
         {models.length === 0 && (
-          <option value="">No models available</option>
+          <option value="">none found</option>
         )}
         {models.map((model) => (
           <option key={model.name} value={model.name}>

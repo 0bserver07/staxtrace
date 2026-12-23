@@ -1,26 +1,5 @@
-//! `routes/agent_teams.py` — 3 endpoints, wave 5 (batch E).
-//!
-//! | Item | Method | FastAPI path | axum path | State |
-//! |---|---|---|---|---|
-//! | `RS-5-042` | `GET` | `/api/agent-teams` | same | ported |
-//! | `RS-5-043` | `GET` | `/api/agent-teams/{session_id}` | same | ported |
-//! | `RS-5-044` | `GET` | `/api/agent-teams/{session_id}/agent/{agent_session_id}` | same | ported |
-//!
-//! This file's previous body was the 25-line deferred stub whose doc comment is
-//! where DIV-082 ("a module that answers only its 404 is the shape ruled
-//! against") came from. It is closed here.
-//!
-//! # Scope: the READ path, over whatever the tables already hold
-//!
-//! **DIV-042 is not this module's to close.** The ingest-side `PostIngestHook`
-//! that materialises team metadata is a stub in the port, so `sessions.team_id`
-//! and `agent_teams` are written by the *reference's* ingest only. That does not
-//! block parity: both servers read ONE shared store, so both see the same 50
-//! `agent_teams` rows and the same 321 team-tagged sessions on the harness home,
-//! and these three endpoints compare like against like. What DIV-042 costs here
-//! is *coverage*, not correctness — a project whose teams were never
-//! materialised falls to the heuristic paths on both sides, which is exactly
-//! what `A-graph` and `A-list-scoped` exercise.
+//! `/api/agent-teams`: the sessions that worked with agents, one of them with
+//! its agents, and what an agent wrote. See `services/agent_teams.rs`.
 //!
 //! # The one shape that had to be measured
 //!
@@ -84,6 +63,10 @@ fn any_500(err: &anyhow::Error) -> HttpError {
 
 fn sql_500(err: &rusqlite::Error) -> HttpError {
     HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+}
+
+fn to_json(value: &impl serde::Serialize) -> Result<Value, HttpError> {
+    serde_json::to_value(value).map_err(|err| any_500(&err.into()))
 }
 
 /// `limit: int = Query(50, ge=1, le=500)` — coercion then bounds.
@@ -159,7 +142,7 @@ fn is_integer_literal(text: &str) -> bool {
 
 // ── GET /api/agent-teams ─────────────────────────────────────────────────────
 
-/// `list_agent_teams` — recent sessions that spawned at least one sub-agent.
+/// Recent sessions that led a team or started sub-agents.
 ///
 /// An empty store answers `{"teams": []}`; it never 500s on a fresh install.
 async fn list_agent_teams(State(state): State<AppState>, RawQuery(raw): RawQuery) -> HandlerResult {
@@ -168,19 +151,14 @@ async fn list_agent_teams(State(state): State<AppState>, RawQuery(raw): RawQuery
         Ok(limit) => limit,
         Err(body) => return Ok(body),
     };
-    // `project: str | None = Query(None)` — ABSENT is `None`, and `?project=`
-    // is `Some("")`. The service reads those two differently; see its
-    // `indexed_teams_match_project`.
     let project = query.get("project").map(str::to_owned);
 
     let worker = state.clone();
     let teams = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, HttpError> {
         let conn = worker.connect().map_err(|err| any_500(&err))?;
-        // `schema.apply(conn)` runs here in Python — a migration on every
-        // request. Not ported (DIV-102); the port never writes DDL.
         let rows = service::list_team_sessions(&conn, limit, project.as_deref())
             .map_err(|err| sql_500(&err))?;
-        Ok(rows.iter().map(service::TeamSummary::to_dict).collect())
+        rows.iter().map(to_json).collect()
     })
     .await
     .map_err(|err| join_failure(&err))??;
@@ -192,7 +170,7 @@ async fn list_agent_teams(State(state): State<AppState>, RawQuery(raw): RawQuery
 
 // ── GET /api/agent-teams/{session_id} ────────────────────────────────────────
 
-/// `get_agent_team` — the full lead → agents graph.
+/// A session and its agents.
 ///
 /// 404 when no session with that id exists; 200 with an EMPTY `agents` array
 /// when it exists but spawned nothing, so the dashboard can tell "wrong url"
@@ -205,12 +183,8 @@ async fn get_agent_team(
     let wanted = session_id.clone();
     let graph = tokio::task::spawn_blocking(move || -> Result<Option<Value>, HttpError> {
         let conn = worker.connect().map_err(|err| any_500(&err))?;
-        // LAW 2 — the store's price book, not `default_engine`.
-        let engine =
-            crate::pricing::engine(&conn, worker.package_dir()).map_err(|err| any_500(&err))?;
-        let graph =
-            service::build_team_graph(&conn, &engine, &wanted).map_err(|err| sql_500(&err))?;
-        Ok(graph.map(|graph| graph.to_dict()))
+        let graph = service::build_team_graph(&conn, &wanted).map_err(|err| sql_500(&err))?;
+        graph.map(|graph| to_json(&graph)).transpose()
     })
     .await
     .map_err(|err| join_failure(&err))??;
@@ -225,7 +199,7 @@ async fn get_agent_team(
 
 // ── GET /api/agent-teams/{session_id}/agent/{agent_session_id} ───────────────
 
-/// `get_agent_team_transcript` — one agent's full message list.
+/// The messages of one agent.
 ///
 /// The 404 fires when either session is missing OR when the two live in
 /// different projects — one detail string for three different causes, which is

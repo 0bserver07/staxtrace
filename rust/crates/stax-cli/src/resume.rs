@@ -49,6 +49,7 @@ use stax_core::queries::paths;
 use stax_core::queries::pyint::PyInt;
 use stax_core::settings;
 use stax_core::store::Store;
+use stax_core::subagent::LISTED;
 use stax_memory::{ProviderBlock, ResumeEnvelope, ResumeSession, ResumeTemplate};
 
 // ── the command surface ──────────────────────────────────────────────────────
@@ -66,8 +67,8 @@ use stax_memory::{ProviderBlock, ResumeEnvelope, ResumeSession, ResumeTemplate};
 /// precedence over an `Args` struct's), which carries the Python docstring.
 #[derive(Debug, Args)]
 pub struct ResumeArgs {
-    /// Run against a registered remote's dataset instead of the local store
-    /// (agent-remotes Phase 1; see `stax remote ls`).
+    /// Ask another machine's store instead of this one's, by its name in
+    /// `stax remote ls`.
     #[arg(long = "at", value_name = "REMOTE")]
     pub at: Option<String>,
 
@@ -241,30 +242,13 @@ pub fn resolve_capabilities_path(raw: Option<&OsStr>, cwd: &Path, exe: Option<&P
 
 // ── the store query (`discovery.resume_candidates`) ──────────────────────────
 
-/// Fold a resolved filesystem path into the store's slug space.
-///
-/// `discovery.py:749` — every separator *and* every underscore becomes `-`,
-/// with a leading `-` and no trailing one. Lossless in this direction, which is
-/// the entire reason matching happens here instead of in path space.
-///
-/// Note the degenerate case, ported as-is: `/` yields the empty string, and
-/// every slug then matches the `slug.startswith(query_slug + "-")` arm — so
-/// `resume /` lists every project in the store.
+/// The name an agent files `resolved`'s sessions under: see [`paths::flatten`].
+/// Without the trailing `-`, so `/` is the empty name every other one starts
+/// with, and `resume /` lists every project in the store.
 #[must_use]
 pub fn query_slug(resolved: &str) -> String {
-    let trimmed = resolved.trim_matches(|c| c == '/' || c == '\\');
-    let mut slug = String::with_capacity(trimmed.len() + 1);
-    slug.push('-');
-    for ch in trimmed.chars() {
-        slug.push(match ch {
-            '/' | '\\' | '_' => '-',
-            other => other,
-        });
-    }
-    while slug.ends_with('-') {
-        slug.pop();
-    }
-    slug
+    let name = paths::flatten(resolved.trim_matches(['/', '\\']));
+    format!("-{name}").trim_end_matches('-').to_owned()
 }
 
 /// `haystack.startswith(prefix + "-")`, without building the concatenation.
@@ -321,9 +305,10 @@ pub fn resume_candidates(
             slug: slug.to_owned(),
             stored_path: nonempty_text(row.get_ref(3)?),
         };
-        if slug == query || starts_with_segment(slug, &query) {
+        let name = paths::flatten(slug);
+        if name == query || starts_with_segment(&name, &query) {
             matched.push((id, project));
-        } else if starts_with_segment(&query, slug) {
+        } else if starts_with_segment(&query, &name) {
             ancestors.push((id, project));
         }
     }
@@ -344,17 +329,10 @@ pub fn resume_candidates(
     let placeholders = std::iter::repeat_n("?", matched.len())
         .collect::<Vec<_>>()
         .join(",");
-    // Byte-for-byte `discovery.py:781`'s concatenated literal — the SQL text is
-    // what the planner keys on, so the shape ports verbatim (§6b). The
-    // `, s.session_id` tiebreaker is part of that literal as of desk ruling 1
-    // (DIV-021, 2026-07-31): it landed in Python first, and the port follows.
     let sql = format!(
-        "{}{}{}{}{}",
-        "SELECT s.project_id, s.session_id, s.first_ts, s.last_ts,",
-        "       s.message_count",
-        "  FROM sessions s",
-        format_args!(" WHERE s.project_id IN ({placeholders})"),
-        " ORDER BY s.last_ts DESC, s.session_id",
+        "SELECT s.project_id, s.session_id, s.first_ts, s.last_ts, s.message_count \
+         FROM sessions s WHERE s.project_id IN ({placeholders}) AND {LISTED} \
+         ORDER BY s.last_ts DESC, s.session_id"
     );
     let cap = limit_per_provider.max(1);
     let mut sessions = conn.prepare(&sql)?;
@@ -805,7 +783,7 @@ mod tests {
                id INTEGER PRIMARY KEY,
                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                session_id TEXT NOT NULL, first_ts TEXT, last_ts TEXT,
-               message_count INTEGER NOT NULL DEFAULT 0,
+               message_count INTEGER NOT NULL DEFAULT 0, agent_role TEXT,
                UNIQUE (project_id, session_id));",
         )
         .expect("the fixture schema");
@@ -825,6 +803,13 @@ mod tests {
                 )
                 .expect("inserting a session");
             }
+            // One of its sub-agents is no session to resume.
+            conn.execute(
+                "INSERT INTO sessions (project_id, session_id, last_ts, agent_role)
+                 VALUES (?, 'agent-1', '2099-01-01T00:00:00+00:00', 'sidechain')",
+                [pid],
+            )
+            .expect("inserting a sub-agent");
         }
     }
 
@@ -898,12 +883,13 @@ mod tests {
     fn the_query_path_folds_into_slug_space() {
         assert_eq!(query_slug("/Users/t/my_ws"), "-Users-t-my-ws");
         assert_eq!(
-            query_slug("/media/tmos/dev_dev/year26"),
-            "-media-tmos-dev-dev-year26"
+            query_slug("/media/user/dev_dev/year26"),
+            "-media-user-dev-dev-year26"
         );
         // Trailing separators go before folding, so no trailing `-` survives.
         assert_eq!(query_slug("/Users/t/my_ws/"), "-Users-t-my-ws");
-        assert_eq!(query_slug("C:\\Users\\t\\ws"), "-C:-Users-t-ws");
+        assert_eq!(query_slug("/Users/t/my.site"), "-Users-t-my-site");
+        assert_eq!(query_slug("C:\\Users\\t\\ws"), "-C--Users-t-ws");
         // The degenerate root: empty, and therefore a prefix of every slug.
         assert_eq!(query_slug("/"), "");
         assert!(starts_with_segment("-Users-t", ""));

@@ -41,7 +41,9 @@ use stax_reports::benchmark_stats::CI_LEVEL;
 use stax_reports::scope::{Instant, Scope, parse_period};
 
 use crate::click::{Output, PROGRAM, UsageError};
+use crate::clickx::usage_error;
 use crate::context_replay::resolve_context_budget;
+use crate::project_name;
 use crate::reports::open_store;
 
 /// `_BENCH_PERIOD_ALIASES` — insertion order, which is what the error lists.
@@ -74,7 +76,7 @@ pub enum BenchmarkVerb {
 /// `benchmark show`.
 #[derive(Debug, Args)]
 pub struct ShowArgs {
-    /// today | week | month | all
+    /// today, week, month or all
     #[arg(
         long = "period",
         value_name = "PERIOD",
@@ -82,7 +84,8 @@ pub struct ShowArgs {
         allow_hyphen_values = true
     )]
     pub period: String,
-    /// Project slug/path to scope to. Default: whole store.
+    /// Project to look at, by the name the reports show or its folder.
+    /// Default: all.
     #[arg(long = "project", value_name = "PROJECT", allow_hyphen_values = true)]
     pub project: Option<String>,
     /// Filter to one intent stratum (build/fix/explore/refactor/test/ops).
@@ -118,7 +121,7 @@ pub struct RecommendArgs {
     /// Dominant language hint (e.g. python).
     #[arg(long = "language", value_name = "LANGUAGE", allow_hyphen_values = true)]
     pub language: Option<String>,
-    /// Project slug/path to scope to.
+    /// Project to look at, by the name the reports show or its folder.
     #[arg(long = "project", value_name = "PROJECT", allow_hyphen_values = true)]
     pub project: Option<String>,
     /// Token budget for --json output.
@@ -158,7 +161,11 @@ fn run_show(args: &ShowArgs) -> Result<Output> {
     };
 
     let conn = open_store()?;
-    let project_ids = bench_project_ids(&conn, args.project.as_deref());
+    let project = match project_name::given(&conn, args.project.as_deref()) {
+        Ok(project) => project,
+        Err(why) => return Ok(usage_error("benchmark show", "[OPTIONS]", &why)),
+    };
+    let project_ids = bench_project_ids(&conn, project.as_deref());
     let report = analyze_benchmark(
         &conn,
         Some(&scope),
@@ -179,7 +186,7 @@ fn run_show(args: &ShowArgs) -> Result<Output> {
 
         let mut query = Map::new();
         query.insert("period".to_owned(), Value::String(args.period.clone()));
-        query.insert("project".to_owned(), opt_str(args.project.as_deref()));
+        query.insert("project".to_owned(), opt_str(project.as_deref()));
         query.insert("intent".to_owned(), opt_str(args.intent.as_deref()));
 
         let mut extra = Map::new();
@@ -220,7 +227,11 @@ fn run_recommend(args: &RecommendArgs) -> Result<Output> {
     let budget = resolve_context_budget(args.context_budget.as_ref());
 
     let conn = open_store()?;
-    let project_ids = bench_project_ids(&conn, args.project.as_deref());
+    let project = match project_name::given(&conn, args.project.as_deref()) {
+        Ok(project) => project,
+        Err(why) => return Ok(usage_error("benchmark recommend", "[OPTIONS]", &why)),
+    };
+    let project_ids = bench_project_ids(&conn, project.as_deref());
     // NO scope — see the module docs. The CLI verb reads the whole store.
     let rec = recommend_from_history(
         &conn,
@@ -239,7 +250,7 @@ fn run_recommend(args: &RecommendArgs) -> Result<Output> {
         query.insert("intent".to_owned(), Value::String(args.intent.clone()));
         query.insert("size".to_owned(), opt_str(args.size.as_deref()));
         query.insert("language".to_owned(), opt_str(args.language.as_deref()));
-        query.insert("project".to_owned(), opt_str(args.project.as_deref()));
+        query.insert("project".to_owned(), opt_str(project.as_deref()));
         // `truncated=False` is hardcoded and there is no `extra` — the single
         // result row is never packed, whatever `--context-budget` says.
         let envelope = build_envelope(
@@ -291,18 +302,12 @@ pub fn bench_scope(period: &str) -> Result<Scope, UsageError> {
 pub fn bench_project_ids(conn: &Connection, project: Option<&str>) -> Option<Vec<i64>> {
     // `if not project` — Python truthiness, so `--project ''` is "everything".
     let project = project.filter(|value| !value.is_empty())?;
-    // `Path(project).name` — the last component, so a full log path resolves to
-    // its directory name (which IS the slug). `Path("a/b/").name` is `"b"`.
-    let slug = std::path::Path::new(project).file_name().map_or_else(
-        || project.to_owned(),
-        |name| name.to_string_lossy().into_owned(),
-    );
     let Ok(mut stmt) = conn.prepare("SELECT id FROM projects WHERE slug = ?") else {
         // `except Exception: return []` — a bad store scopes to NOTHING, which
         // is not the same as `None` ("everything").
         return Some(Vec::new());
     };
-    let rows = stmt.query_map([&slug], |row| row.get::<_, i64>(0));
+    let rows = stmt.query_map([project], |row| row.get::<_, i64>(0));
     match rows {
         Ok(rows) => Some(rows.filter_map(Result::ok).collect()),
         Err(_) => Some(Vec::new()),

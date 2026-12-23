@@ -21,16 +21,6 @@
 //! the CLI inherits it as **DIV-370** and the matrix carries only the `text`
 //! rows, which never print the field. The JSON shape is unit-tested instead.
 //!
-//! # The pricing engine is the manifest's, not the store's price book
-//!
-//! `routes/compare.rs` injects `crate::pricing::engine` under LAW 2 because
-//! `server.py`'s lifespan calls `use_price_book_store` + `prime_price_book_cache`.
-//! `cli.py` calls neither — measured, `grep -rn use_price_book_store` hits
-//! exactly `server.py` — so the CLI verb prices through
-//! [`crate::status::engine_for_cli`], the bare manifest, which is what CPython
-//! does here. Using the primed engine would have been "more correct" and would
-//! have answered differently from the reference on `claude-opus-5` by a factor
-//! of 5/3 (DIV-085's own measurement).
 
 use anyhow::Result;
 use clap::Args;
@@ -40,8 +30,7 @@ use stax_reports::render::{self, py_thousands};
 use stax_reports::scope::Instant;
 
 use crate::click::Output;
-use crate::reports::{IngestFlags, guard_refresh, open_store};
-use crate::status::{engine_for_cli, package_dir};
+use crate::reports::{IngestFlags, called, guard_refresh, open_store};
 
 /// The `Console(width=160)` literal in `_render_compare_table`.
 const COMPARE_CONSOLE_WIDTH: usize = 160;
@@ -49,7 +38,7 @@ const COMPARE_CONSOLE_WIDTH: usize = 160;
 /// `stax compare`.
 #[derive(Debug, Args)]
 pub struct CompareArgs {
-    /// Window over which to compare (default: month).
+    /// The time to compare over.
     #[arg(short = 'p', long = "period", value_name = "PERIOD", default_value = "month",
           value_parser = ["today", "week", "month", "all"])]
     pub period: String,
@@ -58,7 +47,7 @@ pub struct CompareArgs {
     pub provider: Option<String>,
     // `allow_hyphen_values`: every project slug starts with `-`. Same rule
     // `reports.rs` and `skills.rs` carry, and the same DIV-290 that found it.
-    /// Restrict to this project slug (repeatable).
+    /// Include only this project, by the name shown or its folder (repeatable).
     #[arg(long = "project", value_name = "PROJECT", allow_hyphen_values = true)]
     pub project: Vec<String>,
     /// Output format.
@@ -79,18 +68,13 @@ pub struct CompareArgs {
 pub fn run_compare(args: &CompareArgs) -> Result<Output> {
     let conn = open_store()?;
     guard_refresh(&conn, &args.ingest)?;
-    let engine = engine_for_cli(package_dir().as_deref())?;
 
-    // `list(project) or None` — an empty tuple is `None`, which `compare_models`
-    // reads as "no filter" and which additionally selects the mart fast path.
-    // An empty *list* would take the message path and filter everything out.
-    let project_filter = (!args.project.is_empty()).then_some(args.project.as_slice());
+    let project_filter = called(&args.project);
 
     let payload = build_compare_payload(
         &conn,
-        &engine,
         &args.period,
-        project_filter,
+        project_filter.as_deref(),
         args.provider.as_deref(),
         Instant::now_utc(),
         now_unix_seconds,
@@ -169,7 +153,7 @@ pub fn render_compare_table(payload: &Value) -> String {
         ("Sessions", Right),
         ("Calls", Right),
         ("1-shot%", Right),
-        ("Retry", Right),
+        ("Calls/session", Right),
         ("Cache%", Right),
         ("$/call", Right),
         ("$/session", Right),
@@ -186,7 +170,7 @@ pub fn render_compare_table(payload: &Value) -> String {
             py_thousands(int_of(row, "sessions")),
             py_thousands(int_of(row, "calls")),
             format!("{:.1}%", float_of(row, "one_shot_pct") * 100.0),
-            format!("{:.2}", float_of(row, "retry_rate")),
+            format!("{:.1}", float_of(row, "calls_per_session")),
             format!("{:.1}%", float_of(row, "cache_hit_rate") * 100.0),
             format!("${:.4}", float_of(row, "cost_per_call")),
             format!("${:.2}", float_of(row, "cost_per_session")),
@@ -238,7 +222,7 @@ mod tests {
         let parsed = Wrap::try_parse_from([
             "x",
             "--project",
-            "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
+            "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
         ])
         .expect("a leading-hyphen slug is a value");
         assert_eq!(parsed.args.project.len(), 1);
@@ -264,7 +248,7 @@ mod tests {
                 "sessions": 1234,
                 "calls": 5678,
                 "one_shot_pct": 0.125,
-                "retry_rate": 3.5,
+                "calls_per_session": 3.5,
                 "cache_hit_rate": 0.9,
                 "cost_per_call": 0.001_25,
                 "cost_per_session": 12.5,
@@ -280,7 +264,7 @@ mod tests {
             "Sessions",
             "Calls",
             "1-shot%",
-            "Retry",
+            "Calls/session",
             "Cache%",
             "$/call",
             "$/session",
@@ -292,7 +276,7 @@ mod tests {
         assert!(text.contains("1,234"), "sessions are `:,`");
         assert!(text.contains("5,678"), "calls are `:,`");
         assert!(text.contains("12.5%"), "one_shot_pct is `*100:.1f`");
-        assert!(text.contains("3.50"), "retry_rate is `:.2f`");
+        assert!(text.contains("3.5"), "calls per session");
         assert!(text.contains("90.0%"), "cache_hit_rate is `*100:.1f`");
         assert!(text.contains("$0.0013"), "cost_per_call is `:.4f`");
         assert!(text.contains("$12.50"), "cost_per_session is `:.2f`");
@@ -309,7 +293,7 @@ mod tests {
                 "model": format!("some-fairly-long-model-name-{index}"),
                 "provider": "anthropic",
                 "sessions": 10, "calls": 20,
-                "one_shot_pct": 0.5, "retry_rate": 1.0, "cache_hit_rate": 0.25,
+                "one_shot_pct": 0.5, "calls_per_session": 1.0, "cache_hit_rate": 0.25,
                 "cost_per_call": 0.5, "cost_per_session": 1.0, "total_cost": 2.0,
                 "total_tokens": 3,
             }));

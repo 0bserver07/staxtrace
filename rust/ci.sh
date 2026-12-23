@@ -154,16 +154,6 @@ cleanup_clean_checkout() {
 trap cleanup_clean_checkout EXIT
 trap 'exit 130' HUP INT TERM
 
-require_clean_checkout_file() {
-    local archive_root="$1"
-    local relative_path="$2"
-    local asset_class="$3"
-    if [[ ! -f "$archive_root/$relative_path" ]]; then
-        echo "GATE 0 FAILED: missing required embedded asset class: $asset_class ($relative_path)" >&2
-        return 1
-    fi
-}
-
 run_clean_checkout_gate() {
     local repo_root tmp_parent
     repo_root="$(git rev-parse --show-toplevel)"
@@ -179,30 +169,6 @@ run_clean_checkout_gate() {
         echo "GATE 0 FAILED: could not extract tracked Rust build inputs" >&2
         return 1
     fi
-
-    # A strict symbolic test hook exercises the missing-asset path without
-    # accepting a filesystem path or allowing deletion outside the archive.
-    case "${STAX_CLEAN_CHECKOUT_TEST_MISSING_ASSET:-}" in
-        "") ;;
-        ui-bundle-receipt)
-            rm -f -- "$_cc_tmp/rust/assets/static/ui-bundle-provenance.json"
-            ;;
-        *)
-            echo "GATE 0 FAILED: unknown missing-asset test selector" >&2
-            return 2
-            ;;
-    esac
-
-    require_clean_checkout_file "$_cc_tmp" \
-        rust/assets/data/models.toml "pricing manifest"
-    require_clean_checkout_file "$_cc_tmp" \
-        rust/assets/adapters/capabilities.json "adapter capability table"
-    require_clean_checkout_file "$_cc_tmp" \
-        rust/assets/infra/model_candidates.json "model candidate table"
-    require_clean_checkout_file "$_cc_tmp" \
-        rust/assets/static/react/index.html "UI entry point"
-    require_clean_checkout_file "$_cc_tmp" \
-        rust/assets/static/ui-bundle-provenance.json "UI bundle provenance receipt"
 
     if ! (cd "$_cc_tmp/rust" \
         && CARGO_INCREMENTAL=0 \

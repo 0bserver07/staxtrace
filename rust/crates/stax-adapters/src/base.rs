@@ -164,17 +164,16 @@ impl SessionRef {
     }
 }
 
-/// Anthropic's service tier, as carried on a [`Record`] (`base.py:108`).
+/// Whether a reply ran in Claude's fast mode, as carried on a [`Record`].
 ///
-/// `"fast"` is the priority tier, which bills Opus at ~6× standard. Only the
-/// Anthropic pricer reads it; every other adapter leaves it at
-/// [`Speed::Standard`].
+/// Fast mode costs a multiple of the standard price. Every other adapter leaves it
+/// at [`Speed::Standard`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Speed {
-    /// The default for every provider and every pre-tier record.
+    /// The default for every provider.
     #[default]
     Standard,
-    /// `message.usage.service_tier == "priority"`.
+    /// `message.usage.speed == "fast"`.
     Fast,
 }
 
@@ -187,6 +186,19 @@ impl Speed {
             Self::Fast => "fast",
         }
     }
+}
+
+/// What a request took, by how it is priced.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tokens {
+    /// Input that wasn't in the cache.
+    pub input: i64,
+    /// Output, with what the model reasoned.
+    pub output: i64,
+    /// Input that was written to the cache.
+    pub cache_creation: i64,
+    /// Input that was read from the cache.
+    pub cache_read: i64,
 }
 
 /// One normalised message-level record — the same shape for all 20 providers
@@ -281,6 +293,19 @@ pub trait SourceAdapter {
     /// missing root; the Rust signature makes it impossible to do otherwise.
     fn enumerate(&self) -> Vec<SessionRef>;
 
+    /// The sessions kept in `files`, which are the ones to read when those change.
+    /// The paths come without symbolic links.
+    ///
+    /// The default looks through all there are. Where the path alone tells, an
+    /// adapter should say so: this is asked each time a log grows, and there can
+    /// be thousands of others.
+    fn sessions_in(&self, files: &[PathBuf]) -> Vec<SessionRef> {
+        let resolve = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let mut sessions = self.enumerate();
+        sessions.retain(|session| files.contains(&resolve(&session.file_path)));
+        sessions
+    }
+
     /// Stream records from `session`, strictly past `since_offset`.
     ///
     /// `since_offset == 0` means "fresh read, yield everything"; any other value
@@ -293,6 +318,12 @@ pub trait SourceAdapter {
         let mut out = Vec::new();
         self.read_into(session, since_offset, &mut |record| out.push(record));
         out
+    }
+
+    /// Whether the last reading of `session` left something for a later one, though
+    /// the log may never change again. It is looked at again then.
+    fn is_unfinished(&self, _session: &SessionRef) -> bool {
+        false
     }
 
     /// Roots the ETL watcher should follow (`WatchableAdapter.watch_paths`).

@@ -43,12 +43,12 @@
 #       `file_path`. Ingested 2026-03-13 from a project nothing in this
 #       campaign writes to, so it is stable. This is the fixture that actually
 #       exercises the extractor, the excerpt builder and the fs replay.
-#   -media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow  projects.id 314,
+#   -media-user-datadisk-dev-dev-year26-jul26-StackUnderflow  projects.id 314,
 #       two sessions, 1,279 messages. One provider, so `get_project`'s
 #       first-row-wins narrowing is not observable here (see DIV finding 8).
 
 # ── the state row this file needs first (integrator strips it) ───────────────
-P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 
 # ── RS-5-092  GET /api/playback/{session_id} ─────────────────────────────────
 # The two rows the claim named. `PB-session` is the 404 leg; `PB-session-real`
@@ -101,31 +101,31 @@ PB-session-bad-bool | GET | /api/playback/4f6cb3a7-a786-4fe2-8c40-66c5ec02d933?i
 PB-session-two-errors | GET | /api/playback/4f6cb3a7-a786-4fe2-8c40-66c5ec02d933?include_payload=maybe&limit=0 | -
 
 # ── RS-5-093  GET /api/playback/project/{project_slug} ───────────────────────
-PB-project          | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+PB-project          | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 PB-project-unknown  | GET | /api/playback/project/-no-such-project-anywhere | -
 # `include_payload` defaults OFF here — this row turns it on over a small window
 # so the excerpt builder is measured on the cross-session path too.
-PB-project-payload  | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow?include_payload=1&limit=5 | -
-PB-project-filter   | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow?tool_filter=Bash&limit=50 | -
+PB-project-payload  | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow?include_payload=1&limit=5 | -
+PB-project-filter   | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow?tool_filter=Bash&limit=50 | -
 # `since` — an ISO literal above every stamp, so the stream is empty.
-PB-project-since-iso | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow?since=2027-01-01 | -
+PB-project-since-iso | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow?since=2027-01-01 | -
 # The RELATIVE grammar (`^\s*(\d+)\s*([dhm])\s*$`). 9,999 days lands the bound
 # in 1999, so the millisecond gap between the two servers' `datetime.now(UTC)`
 # calls cannot move a row. A `?since=7d` row would be a coin flip on any
 # message written in that gap and is deliberately NOT here — finding 2.
-PB-project-since-rel | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow?since=9999d | -
+PB-project-since-rel | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow?since=9999d | -
 # The regex allows internal whitespace and is case-insensitive.
-PB-project-since-rel2 | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow?since=%20999999%20H%20 | -
+PB-project-since-rel2 | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow?since=%20999999%20H%20 | -
 # Unrecognised → passed through as a LITERAL, and `'7 days' >= '2026-…'`
 # lexically, so the SQL matches nothing. Harmless by design, and measurable.
-PB-project-since-junk | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow?since=7%20days | -
+PB-project-since-junk | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow?since=7%20days | -
 # Blank `since` is `None`, NOT an empty lower bound — no clause is added at all.
-PB-project-since-blank | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow?since= | -
+PB-project-since-blank | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow?since= | -
 # The project endpoint's bounds are a DIFFERENT pair (`ge=1, le=20_000`) and the
 # `le` message carries `20000`, not `10000`.
-PB-project-limit-ge | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow?limit=0 | -
-PB-project-limit-le | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow?limit=20001 | -
-PB-project-limit1   | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow?limit=1 | -
+PB-project-limit-ge | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow?limit=0 | -
+PB-project-limit-le | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow?limit=20001 | -
+PB-project-limit1   | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow?limit=1 | -
 
 # ── RS-5-091  GET /api/playback/{session_id}/fs ──────────────────────────────
 # `at: str = Query(...)` — absent is FastAPI's `missing`, with a null `input`.

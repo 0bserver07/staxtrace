@@ -56,7 +56,10 @@
 //! produce ("today", "July 2026", "last 7 days", "all time") is bracket-free and
 //! a fabricated escape rule would be a second thing to keep true.
 
+use std::path::Path;
+
 use serde_json::Value;
+use stax_core::queries::paths;
 
 use crate::aggregate::Report;
 
@@ -67,9 +70,9 @@ pub const DEFAULT_CONSOLE_WIDTH: usize = 80;
 /// `render_text(report, stream=None)` — the header line, the table, the total.
 ///
 /// `width` is `Console.width`: `$COLUMNS` when set, else
-/// [`DEFAULT_CONSOLE_WIDTH`].
+/// [`DEFAULT_CONSOLE_WIDTH`]. Projects are named as seen from `home`.
 #[must_use]
-pub fn render_text(report: &Report, width: usize) -> String {
+pub fn render_text(report: &Report, width: usize, home: Option<&Path>) -> String {
     let mut out = String::new();
     out.push_str(&rich::print_text(
         &format!("staxtrace — {}", report.scope_label),
@@ -86,14 +89,14 @@ pub fn render_text(report: &Report, width: usize) -> String {
     }
 
     let mut table = rich::Table::new(&[
-        ("Project", rich::Justify::Left),
+        ("Project", rich::Justify::LeftKeepEnd),
         ("Cost", rich::Justify::Right),
         ("Messages", rich::Justify::Right),
         ("Sessions", rich::Justify::Right),
     ]);
     for row in &report.by_project {
         table.add_row(&[
-            row.name.clone(),
+            paths::short_name(&row.name, home).to_owned(),
             format!("${:.2}", row.cost),
             py_thousands(row.messages),
             py_thousands(row.sessions),
@@ -228,6 +231,9 @@ pub mod rich {
     pub enum Justify {
         /// `justify="left"` — Rich's default.
         Left,
+        /// Left, and what does not fit is cut at the beginning: the end of a
+        /// project's name tells it from the others.
+        LeftKeepEnd,
         /// `justify="right"`.
         Right,
     }
@@ -419,13 +425,16 @@ pub mod rich {
         // The `Padding` is one cell either side, so the content gets `width - 2`
         // — and a column narrowed below 3 has no content region left at all.
         let content_width = width.saturating_sub(PADDING);
-        let truncated = truncate_ellipsis(text, content_width);
+        let truncated = match justify {
+            Justify::LeftKeepEnd => keep_end(text, content_width),
+            Justify::Left | Justify::Right => truncate_ellipsis(text, content_width),
+        };
         let used = cell_len(&truncated);
         let slack = content_width.saturating_sub(used);
         let mut out = String::with_capacity(width);
         out.push(' ');
         match justify {
-            Justify::Left => {
+            Justify::Left | Justify::LeftKeepEnd => {
                 out.push_str(&truncated);
                 out.extend(std::iter::repeat_n(' ', slack));
             }
@@ -456,6 +465,20 @@ pub mod rich {
         let mut out: String = text.chars().take(max_width - 1).collect();
         out.push(ELLIPSIS);
         out
+    }
+
+    /// `text` in at most `max_width` characters: its end, after an ellipsis.
+    #[must_use]
+    pub fn keep_end(text: &str, max_width: usize) -> String {
+        let length = cell_len(text);
+        if length <= max_width {
+            return text.to_owned();
+        }
+        if max_width == 0 {
+            return String::new();
+        }
+        let end = text.chars().skip(length - (max_width - 1));
+        std::iter::once(ELLIPSIS).chain(end).collect()
     }
 
     /// `cell_len` — the printed width of a string.
@@ -783,7 +806,7 @@ mod tests {
     fn an_empty_report_prints_three_lines_and_no_table() {
         // Recorded from `stax today` on the parity `fresh` state.
         assert_eq!(
-            render_text(&report("today", Vec::new()), 80),
+            render_text(&report("today", Vec::new()), 80, None),
             "staxtrace — today\nNo activity in this period.\nTotal: $0.00  0 messages  0 sessions\n"
         );
     }
@@ -791,7 +814,7 @@ mod tests {
     #[test]
     fn a_narrow_table_is_riches_heavy_head_box() {
         // Recorded from `rich.table.Table` at COLUMNS=80.
-        let out = render_text(&report("all time", vec![row("a", 1.0, 5, 2)]), 80);
+        let out = render_text(&report("all time", vec![row("a", 1.0, 5, 2)]), 80, None);
         assert_eq!(
             out,
             concat!(
@@ -812,7 +835,7 @@ mod tests {
         // (8 + padding), which only holds if `_measure_column` measures the
         // header cell. It does; a port that measured only the rows would be
         // seven characters narrow and shift the whole box.
-        let out = render_text(&report("x", vec![row("a", 1.0, 5, 2)]), 80);
+        let out = render_text(&report("x", vec![row("a", 1.0, 5, 2)]), 80, None);
         let header = out.lines().nth(2).expect("header row");
         assert!(header.ends_with("┃ Sessions ┃"), "{header}");
     }
@@ -835,12 +858,32 @@ mod tests {
     #[test]
     fn a_shrunken_cell_is_truncated_with_one_ellipsis() {
         let out = render_text(
-            &report("all time", vec![row(&"y".repeat(60), 1.0, 5, 2)]),
+            &report(
+                "all time",
+                vec![row(&format!("{}the-end", "y".repeat(60)), 1.0, 5, 2)],
+            ),
             80,
+            None,
         );
         let data = out.lines().nth(4).expect("data row");
         assert_eq!(cell_len(data), 80, "the box fills the console exactly");
-        assert!(data.contains(&format!("{}…", "y".repeat(41))), "{data}");
+        let shown = format!("│ …{}the-end │", "y".repeat(38));
+        assert!(data.starts_with(&shown), "{data}");
+    }
+
+    #[test]
+    fn projects_are_named_as_seen_from_the_home_folder() {
+        let rows = vec![
+            row("-Users-anna-code-shop", 3.0, 5, 2),
+            row("-srv-www", 2.0, 5, 2),
+        ];
+        let out = render_text(
+            &report("today", rows),
+            80,
+            Some(std::path::Path::new("/Users/anna")),
+        );
+        assert!(out.contains("│ code-shop "), "{out}");
+        assert!(out.contains("│ -srv-www "), "{out}");
     }
 
     #[test]
@@ -910,6 +953,7 @@ mod tests {
         let out = render_text(
             &report("all time", vec![row(&"x".repeat(40), 1.0, 5, 2)]),
             80,
+            None,
         );
         let top = out.lines().nth(1).expect("top rule");
         // 42 + 7 + 10 + 10 columns, 3 dividers, 2 edges.

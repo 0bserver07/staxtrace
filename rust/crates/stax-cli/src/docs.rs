@@ -40,7 +40,7 @@ use crate::clickx::bad_parameter_no_hint;
 /// `AUDIENCES` — `embedded_docs.py:24`.
 pub const AUDIENCES: [&str; 3] = ["all", "agent", "user"];
 
-/// `stax docs` — read StackUnderflow's own docs, offline.
+/// `stax docs` — read staxtrace's own docs, offline.
 #[derive(Debug, Args)]
 pub struct DocsArgs {
     /// The subcommand.
@@ -374,21 +374,22 @@ const fn field_description(field: Field) -> &'static str {
 
 /// `_OVERVIEW` — `embedded_docs.py`, transcribed verbatim.
 const OVERVIEW: &str = r#"
-# StackUnderflow
+# staxtrace
 
-StackUnderflow is a local-first knowledge base for your AI coding sessions. It
+staxtrace is a local-first knowledge base for your AI coding sessions. It
 ingests the on-disk transcripts your coding tools already write, normalizes them
 into one store, and turns them into cost analytics, session history, and — the
 part that matters to an agent — a queryable memory of what you've decided,
 what's broken before, and what worked.
 
 Everything runs on your machine. The store is a single SQLite database at
-`~/.stackunderflow/store.db`; nothing is sent anywhere.
+`~/.staxtrace/store.db`. The `privacy` topic lists the commands that use the
+network.
 
 ## The pieces
 
-- **Adapters** read each source tool's transcripts (see the `adapters` topic and
-  the live `support-matrix`).
+- **Adapters** read each source tool's transcripts (see the live
+  `support-matrix`).
 - **The dashboard** (`stax start`) is a local web UI for cost,
   sessions, projects, forks, and more.
 - **The memory CLI** (`stax memory ...`, see the `memory` topic) is the
@@ -413,12 +414,12 @@ Once installed, launch the dashboard:
     stax start
 
 It serves a local web UI (default `http://127.0.0.1:8081`) and opens your
-browser. Add `--headless` to skip the browser, `--port` / `--host` to change the
-bind address, and `--fresh` to clear the disk cache first. Run
+browser. Add `--headless` to skip the browser, and `--port` / `--host` to change
+the address. Run
 `stax start --help` for the full list.
 
-On first launch StackUnderflow discovers the transcripts your enabled adapters
-can see and builds the store at `~/.stackunderflow/store.db`.
+On first launch staxtrace discovers the transcripts your coding agents left on
+this machine and builds the store at `~/.staxtrace/store.db`.
 
 ## Everyday commands
 
@@ -427,14 +428,13 @@ can see and builds the store at `~/.stackunderflow/store.db`.
   the `memory` topic).
 - `stax doctor` — read-only store health check (see the `doctor`
   topic).
-- `stax backup create` / `list` / `restore` — snapshot the store.
+- `stax backup create` / `list` / `restore` — copy your agents' sessions.
 - `stax cfg ls` / `set` / `rm` — inspect and change configuration.
 - `stax resume [PATH]` — session/resume ids for every coding agent
   under a path (default cwd), with each agent's real resume command rendered
   (e.g. `claude --resume <id>`, `codex resume <id>`). `--json` for agents.
 
-Every command supports `--help`. The short alias `stax` runs the same CLI:
-`stax start`, `stax doctor`, `stax docs list`.
+Every command supports `--help`, and `stax advanced` lists them all.
 
 ## Adapters
 
@@ -449,7 +449,7 @@ const MEMORY: &str = r#"
 
 `stax memory` is the agent-facing namespace. Before re-deriving
 something, ask whether the answer is already recorded. Every query is local and
-read-only — nothing leaves the machine.
+read-only.
 
 ## Commands
 
@@ -487,13 +487,14 @@ happened, not a guarantee about what will.
 const DOCTOR: &str = r#"
 # doctor — read-only store health check
 
-`stax doctor` (short: `stax doctor`) checks the integrity of your
-store without changing anything. It opens `~/.stackunderflow/store.db`
-**read-only**: it never migrates, never writes, and never repairs.
+`stax doctor` checks the integrity of your store without changing anything.
+It opens `~/.staxtrace/store.db` **read-only**: it never migrates, never writes, and never repairs.
 
 ## What it checks
 
-- **Integrity** — SQLite's own `integrity_check` for page/index corruption.
+- **Integrity** — SQLite's own `integrity_check` for page/index corruption. In a
+  store of over 1 GB it leaves the messages out, because reading them takes
+  minutes; `stax doctor --full` includes them.
 - **Foreign keys** — dangling references across the declared relationships
   (projects → sessions → messages → events).
 - **Watermarks** — that no mart claims to have processed an event id newer than
@@ -515,21 +516,24 @@ no store yet gets a clear message instead of a traceback.
 const PRIVACY: &str = r#"
 # Privacy — local-first by construction
 
-StackUnderflow is built to keep your data on your machine.
+staxtrace is built to keep your data on your machine.
 
-- **The store is local.** Everything lives in one SQLite file at
-  `~/.stackunderflow/store.db`, built from transcripts already on disk.
-- **The memory CLI is read-only and offline.** `stax memory ...` and
-  `stax doctor` open the store locally and send nothing over the
-  network.
+- **The store is local.** Everything lives under `~/.staxtrace/`, built from
+  transcripts already on disk.
+- **The memory CLI is read-only.** `stax memory ...` and `stax doctor` open the
+  store locally. Only `memory ask` and `memory embed` talk to anything: the
+  Ollama on this machine, for the semantic half of the search.
 - **doctor never writes.** It opens the store read-only; it can report a problem
   but it will not migrate, repair, or otherwise change your data.
-- **Backups stay local.** `stax backup` snapshots the store under
-  `~/.stackunderflow/backups/`.
+- **Backups stay local.** `stax backup` snapshots your agents' session files
+  under `~/.staxtrace/backups/`, unless you name another machine with `--to`.
 
-Some features can be pointed at a network endpoint that you configure (for
-example, an optional embedding backend for semantic search). Those are opt-in and
-governed by environment variables you set; the default posture is fully local.
+These use the network, and only when you ask:
+
+- `STAXTRACE_OLLAMA_URL` points the Ollama requests somewhere else.
+- `stax ingest github` asks GitHub about your pull requests.
+- `stax sync`, `msg`, `observe` and `--at` connect to machines you registered,
+  over ssh.
 "#;
 
 #[cfg(test)]
@@ -629,11 +633,7 @@ mod tests {
                 .stdout
                 .starts_with("# Privacy — local-first by construction\n")
         );
-        assert!(
-            output
-                .stdout
-                .ends_with("the default posture is fully local.\n")
-        );
+        assert!(output.stdout.ends_with("over ssh.\n"));
     }
 
     #[test]

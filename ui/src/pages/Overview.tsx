@@ -68,8 +68,10 @@ function formatDate(ts: number): string {
 
 // #60: token/cost formatting comes from the shared services/format module —
 // this page used to carry its own uppercase-`K` formatTokens clone.
-import { formatCost, formatModelName, formatTokens } from '../services/format'
+import { counted, formatCost, formatModelName, formatTokens } from '../services/format'
 import FilterBar from '../components/common/FilterBar'
+import ReadingBanner from '../components/common/ReadingBanner'
+import { useEtlStatus } from '../hooks/useEtlStatus'
 import { useFilters } from '../services/filters'
 import { useCurrency } from '../services/currency'
 
@@ -132,6 +134,10 @@ export default function Overview() {
   // charts on every keystroke.
   const debouncedSearch = useDebounce(search, 200)
 
+  // While older sessions are read, what the page asked for goes out of date.
+  const reading = useEtlStatus().data?.watcher.doing === 'reading'
+  const refetchInterval = reading ? 5_000 : false
+
   const {
     data: projectsPages,
     isLoading: projectsLoading,
@@ -142,6 +148,7 @@ export default function Overview() {
     isFetchingNextPage,
   } = useInfiniteQuery({
     queryKey: ['projects', true],
+    refetchInterval,
     queryFn: ({ pageParam }) =>
       getProjects(true, undefined, { limit: PROJECTS_PAGE_SIZE, offset: pageParam }),
     initialPageParam: 0,
@@ -183,6 +190,7 @@ export default function Overview() {
   } = useQuery({
     queryKey: ['globalStats'],
     queryFn: getGlobalStats,
+    refetchInterval,
   })
 
   // #25: per-day user-command counts so the Commands KPI windows to the
@@ -192,6 +200,7 @@ export default function Overview() {
   const { data: commandDaily } = useQuery({
     queryKey: ['commandsDaily', 'global'],
     queryFn: () => getCommandsDaily(),
+    refetchInterval,
   })
 
   const isLoading = projectsLoading || statsLoading
@@ -411,10 +420,25 @@ export default function Overview() {
       </div>
     )
   }
-  if (projects.length === 0) return <EmptyState title="No projects found" description="Make sure you have Claude Code sessions in ~/.claude/projects/" />
+  if (projects.length === 0) {
+    return (
+      <div className="max-w-7xl mx-auto p-6 space-y-6">
+        <ReadingBanner />
+        {reading ? (
+          <EmptyState title="No sessions yet" description="Projects appear here as their sessions are read." />
+        ) : (
+          <EmptyState
+            title="No sessions found"
+            description="staxtrace reads the logs that Claude Code, Codex, Cursor, Gemini CLI and other coding agents keep on this computer. Work with one of them and it appears here."
+          />
+        )}
+      </div>
+    )
+  }
 
   return (
     <div className="max-w-7xl mx-auto p-6 space-y-6">
+      <ReadingBanner />
       {/* Provider/model FilterBar — scopes the entire Overview page to the
           selected providers/models, URL-synced via FiltersProvider so a
           shared link or refresh restores the filter set. Hidden when the
@@ -426,7 +450,7 @@ export default function Overview() {
         <div>
           <h1 className="text-xl font-bold text-gray-900 dark:text-gray-100">Projects Overview</h1>
           <p className="text-sm text-gray-500 mt-0.5">
-            {filteredStats.projectCount} projects {dateRange !== 'all' ? `active in last ${dateRange.replace('d', ' days')}` : 'analyzed'}
+            {counted(filteredStats.projectCount, 'project')} {dateRange !== 'all' ? `active in last ${dateRange.replace('d', ' days')}` : 'analyzed'}
             {dateRange === 'all' && firstUseDate && (
               <> &middot; since {new Date(firstUseDate).toLocaleDateString(undefined, { month: 'short', year: 'numeric' })}</>
             )}
@@ -465,7 +489,7 @@ export default function Overview() {
       </div>
 
       {/* Global Stats Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
         <div className="bg-gray-100/70 dark:bg-gray-800/50 rounded-lg p-4 border border-gray-200 dark:border-gray-800">
           <div className="text-xs text-gray-500 uppercase tracking-wider">Projects</div>
           <div className="text-2xl font-bold text-gray-900 dark:text-gray-100 mt-1">{filteredStats.projectCount}</div>
@@ -501,12 +525,6 @@ export default function Overview() {
               models" when a model filter is active. */}
           <div className="text-[9px] text-gray-400 dark:text-gray-600 mt-0.5">
             {filteredStats.commandsWindowed ? rangeLabel(dateRange, firstUseDate) : 'lifetime'}{modelFilterLabel ? ' · all models' : ''}
-          </div>
-        </div>
-        <div className="bg-gray-100/70 dark:bg-gray-800/50 rounded-lg p-4 border border-gray-200 dark:border-gray-800">
-          <div className="text-xs text-gray-500 uppercase tracking-wider">Cached</div>
-          <div className="text-2xl font-bold text-gray-900 dark:text-gray-100 mt-1">
-            {projectsPages?.pages[0]?.cache_status?.cached_count ?? 0}/{totalCount}
           </div>
         </div>
       </div>
@@ -656,7 +674,7 @@ export default function Overview() {
                         ))}
                         {!p.provider && <ProviderChip provider={undefined} />}
                       </div>
-                      <div className="text-xs text-gray-500">{p.file_count} sessions</div>
+                      <div className="text-xs text-gray-500">{counted(p.file_count, 'session')}</div>
                     </td>
                     <td className="px-4 py-3 text-gray-600 dark:text-gray-400 text-xs">
                       {formatDate(p.last_modified)}
@@ -677,7 +695,12 @@ export default function Overview() {
                       {p.stats?.avg_steps_per_command ? p.stats.avg_steps_per_command.toFixed(1) : '-'}
                     </td>
                     <td className="px-4 py-3 text-right text-gray-700 dark:text-gray-300">
-                      {p.stats?.total_cost != null ? formatCost(p.stats.total_cost, currency) : '-'}
+                      <div>{p.stats?.total_cost != null ? formatCost(p.stats.total_cost, currency) : '-'}</div>
+                      {!!p.worktree_count && (
+                        <div className="text-[10px] text-gray-400 dark:text-gray-600">
+                          + {formatCost(p.worktree_cost ?? 0, currency)} in {p.worktree_count} worktree{p.worktree_count === 1 ? '' : 's'}
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-right text-gray-600 dark:text-gray-400">
                       {p.total_size_mb.toFixed(1)} MB

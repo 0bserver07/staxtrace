@@ -4,12 +4,11 @@
 //! |---|---|---|
 //! | [`table_exists`] | `_table_exists` | every helper below |
 //! | [`iso_to_day`] | `_iso_to_day` | the day-keyed marts |
-//! | [`mart_has_session_rows`] | same | `_detect_cache_overhead` |
 //! | [`mart_has_tool_rows`] | same | the wave-5 short-circuits |
 //! | [`mart_has_message_tool_rows`] | same | every per-message fast path |
 //! | [`daily_global`] | same | `reports/anomaly._daily_cost_points` |
 //! | [`session_mart_rows_for_compare`] | same | `reports/anomaly._session_cost_points` |
-//! | [`session_mart_cache_overhead`] | same | `_detect_cache_overhead_from_mart` |
+//! | [`sessions_with_unused_cache`] | | the cache finding |
 //! | [`tool_call_count_in_window`] | same | the `tool_mart` pre-flight checks |
 //! | [`tool_mart_distinct_tool_names_in_window`] | same | `_detect_unused_mcp_servers` |
 //! | [`message_tool_junk_reads`] | same | `_junk_reads_from_mart` |
@@ -98,6 +97,19 @@ fn norm_slugs(project_slugs: Option<&[String]>) -> Vec<String> {
         .collect()
 }
 
+/// Keep to the projects of these slugs; no slugs, no limit.
+fn push_projects(sql: &mut String, params: &mut Vec<SqlValue>, slugs: Option<&[String]>) {
+    let slugs = norm_slugs(slugs);
+    if !slugs.is_empty() {
+        let _ = write!(
+            sql,
+            " AND project_id IN (SELECT id FROM projects WHERE slug IN ({}))",
+            placeholders(slugs.len())
+        );
+        params.extend(slugs.into_iter().map(SqlValue::Text));
+    }
+}
+
 /// `",".join("?" * n)`.
 fn placeholders(n: usize) -> String {
     let mut out = String::with_capacity(n.saturating_mul(2));
@@ -146,18 +158,6 @@ pub fn mart_has_tool_rows(conn: &Connection) -> rusqlite::Result<bool> {
     has_any_row(conn, "tool_mart")
 }
 
-/// `mart_has_model_day_rows` — `model_day_mart` has at least one row.
-///
-/// `services/compare.rs` carried this one privately until the wave-5 dedup
-/// pass; it is a `mart_queries.py` function and belongs here with its three
-/// siblings.
-///
-/// # Errors
-/// Any SQLite error.
-pub fn mart_has_model_day_rows(conn: &Connection) -> rusqlite::Result<bool> {
-    has_any_row(conn, "model_day_mart")
-}
-
 /// `mart_has_message_tool_rows` — `message_tool_mart` has at least one row.
 ///
 /// The gate `/api/optimize`'s `mart_empty` warning is built from, and the one
@@ -192,8 +192,6 @@ pub struct DailyGlobalRow {
 
 /// `daily_global(conn, day_from=…, day_to=…)`, narrowed to `(day, cost_usd)`.
 ///
-/// The provider/model filters exist in Python and no optimize caller passes
-/// them, so they are not in this signature; adding them later is additive.
 /// `ORDER BY day` is kept even though the only caller folds into a map and
 /// re-sorts — it is what the reference runs.
 ///
@@ -203,6 +201,7 @@ pub fn daily_global(
     conn: &Connection,
     day_from: Option<&str>,
     day_to: Option<&str>,
+    projects: Option<&[String]>,
 ) -> rusqlite::Result<Vec<DailyGlobalRow>> {
     if !table_exists(conn, "daily_mart")? {
         return Ok(Vec::new());
@@ -218,6 +217,7 @@ pub fn daily_global(
         sql.push_str(" AND day <= ?");
         params.push(SqlValue::Text(day_to.to_owned()));
     }
+    push_projects(&mut sql, &mut params, projects);
     sql.push_str(" ORDER BY day");
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
@@ -262,6 +262,7 @@ pub fn session_mart_rows_for_compare(
     conn: &Connection,
     since_iso: Option<&str>,
     until_iso: Option<&str>,
+    projects: Option<&[String]>,
 ) -> rusqlite::Result<Vec<SessionCompareRow>> {
     if !table_exists(conn, "session_mart")? {
         return Ok(Vec::new());
@@ -278,6 +279,7 @@ pub fn session_mart_rows_for_compare(
         sql.push_str(" AND first_ts <= ?");
         params.push(SqlValue::Text(until.to_owned()));
     }
+    push_projects(&mut sql, &mut params, projects);
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
         .query_map(rusqlite::params_from_iter(params.iter()), |row| {
@@ -294,40 +296,36 @@ pub fn session_mart_rows_for_compare(
     Ok(rows)
 }
 
-/// One cache-overhead candidate, already through the ratio test.
+/// A session that wrote more to the cache than it read back.
 #[derive(Debug, Clone)]
-pub struct CacheOverheadRow {
-    /// `session_id` — the detector re-keys this as `session_fk`.
-    pub session_id: Option<String>,
-    /// `cache_create` from the mart.
-    pub cache_create_tokens: i64,
-    /// `input_tokens` from the mart.
-    pub input_tokens: i64,
-    /// `round(cache / (input + cache), 3)`.
-    pub ratio: f64,
+pub struct UnusedCacheRow {
+    /// `session_id`.
+    pub session_id: String,
+    /// Tokens written to the cache.
+    pub cache_create: i64,
+    /// Tokens read from it.
+    pub cache_read: i64,
 }
 
-/// `session_mart_cache_overhead` — the ratio test runs in Python, not in SQL.
-///
-/// Reproduced host-side for the same reason: `cache / (inp + cache)` in SQLite
-/// would be integer division on integer columns, and the `round(…, 3)` that
-/// reaches the payload is CPython's.
+/// The sessions that wrote at least `min_written` tokens to the cache and read
+/// fewer back, the largest difference first.
 ///
 /// # Errors
 /// Any SQLite error other than a missing `session_mart`, which is `[]`.
-pub fn session_mart_cache_overhead(
+pub fn sessions_with_unused_cache(
     conn: &Connection,
     since_iso: Option<&str>,
     until_iso: Option<&str>,
-    ratio_threshold: f64,
-) -> rusqlite::Result<Vec<CacheOverheadRow>> {
+    projects: Option<&[String]>,
+    min_written: i64,
+) -> rusqlite::Result<Vec<UnusedCacheRow>> {
     if !table_exists(conn, "session_mart")? {
         return Ok(Vec::new());
     }
-    let mut sql = "SELECT session_id, input_tokens AS inp, cache_create AS cache_create \
-                   FROM session_mart WHERE 1=1"
+    let mut sql = "SELECT session_id, cache_create, cache_read FROM session_mart \
+                   WHERE cache_create >= ? AND cache_read < cache_create"
         .to_owned();
-    let mut params: Vec<SqlValue> = Vec::new();
+    let mut params: Vec<SqlValue> = vec![min_written.into()];
     if let Some(since) = since_iso.filter(|v| !v.is_empty()) {
         sql.push_str(" AND first_ts >= ?");
         params.push(SqlValue::Text(since.to_owned()));
@@ -336,43 +334,17 @@ pub fn session_mart_cache_overhead(
         sql.push_str(" AND first_ts <= ?");
         params.push(SqlValue::Text(until.to_owned()));
     }
-    let mut stmt = conn.prepare(&sql)?;
-    let raw = stmt
+    push_projects(&mut sql, &mut params, projects);
+    sql.push_str(" ORDER BY cache_create - cache_read DESC, session_id");
+    conn.prepare(&sql)?
         .query_map(rusqlite::params_from_iter(params.iter()), |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<i64>>(1)?.unwrap_or(0),
-                row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-            ))
+            Ok(UnusedCacheRow {
+                session_id: row.get(0)?,
+                cache_create: row.get(1)?,
+                cache_read: row.get(2)?,
+            })
         })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let mut bad = Vec::new();
-    for (session_id, inp, cache) in raw {
-        // `if inp == 0 or cache == 0: continue` — a session with no cache
-        // writes is not thrash, and one with no fresh input is not measurable.
-        if inp == 0 || cache == 0 {
-            continue;
-        }
-        let total_input = inp + cache;
-        if total_input == 0 {
-            continue;
-        }
-        #[allow(
-            clippy::cast_precision_loss,
-            reason = "token counts are far below 2^53; Python does the same float divide"
-        )]
-        let ratio = cache as f64 / total_input as f64;
-        if ratio > ratio_threshold {
-            bad.push(CacheOverheadRow {
-                session_id,
-                cache_create_tokens: cache,
-                input_tokens: inp,
-                ratio: crate::optimize::round_half_even(ratio, 3),
-            });
-        }
-    }
-    Ok(bad)
+        .collect()
 }
 
 // ── tool_mart ────────────────────────────────────────────────────────────────
@@ -713,8 +685,8 @@ pub fn message_tool_oversized(
 
 /// `message_tool_invoked_agents` — the distinct `subagent_type` set.
 ///
-/// The mart stores each `Task` call's `subagent_type` in the `file_path`
-/// column. Yes, really: one column, two meanings, keyed off `tool_name`.
+/// The mart stores the `subagent_type` of each `Agent` call (once `Task`) in the
+/// `file_path` column. Yes, really: one column, two meanings, keyed off `tool_name`.
 ///
 /// # Errors
 /// Any SQLite error other than a missing `message_tool_mart`, which is empty.
@@ -727,7 +699,7 @@ pub fn message_tool_invoked_agents(
         return Ok(HashSet::new());
     }
     let mut sql = "SELECT DISTINCT file_path FROM message_tool_mart \
-                   WHERE tool_name = 'Task' AND file_path IS NOT NULL"
+                   WHERE tool_name IN ('Task', 'Agent') AND file_path IS NOT NULL"
         .to_owned();
     let mut params: Vec<SqlValue> = Vec::new();
     push_day_window(&mut sql, &mut params, since_iso, until_iso, "day");
@@ -762,8 +734,8 @@ mod tests {
              CREATE TABLE session_mart (
                  session_id TEXT, project_id INTEGER, provider TEXT,
                  primary_model TEXT, first_ts TEXT, message_count INTEGER,
-                 input_tokens INTEGER, cache_create INTEGER, cost_usd REAL);
-             CREATE TABLE daily_mart (day TEXT, cost_usd REAL);
+                 cache_read INTEGER, cache_create INTEGER, cost_usd REAL);
+             CREATE TABLE daily_mart (day TEXT, project_id INTEGER, cost_usd REAL);
              INSERT INTO projects VALUES (1, 'alpha'), (2, 'beta');",
         )
         .expect("schema");
@@ -777,7 +749,11 @@ mod tests {
         assert!(!mart_has_tool_rows(&conn).expect("guarded"));
         assert!(!mart_has_session_rows(&conn).expect("guarded"));
         assert!(!mart_has_message_tool_rows(&conn).expect("guarded"));
-        assert!(daily_global(&conn, None, None).expect("guarded").is_empty());
+        assert!(
+            daily_global(&conn, None, None, None)
+                .expect("guarded")
+                .is_empty()
+        );
         assert_eq!(
             tool_call_count_in_window(
                 &conn,
@@ -944,29 +920,37 @@ mod tests {
                  (1, 's1', 1, 'Task', 'Explore', NULL, '2026-07-01'),
                  (1, 's1', 2, 'Task', 'Explore', NULL, '2026-07-02'),
                  (1, 's1', 3, 'Task', '', NULL, '2026-07-02'),
+                 (1, 's1', 5, 'Agent', 'Plan', NULL, '2026-07-02'),
                  (1, 's1', 4, 'Read', '/x.rs', NULL, '2026-07-02');",
         )
         .expect("rows");
         let set = message_tool_invoked_agents(&conn, None, None).expect("query");
-        assert_eq!(set.len(), 1, "empty string is dropped, Read is not a Task");
-        assert!(set.contains("Explore"));
+        assert_eq!(set.len(), 2, "empty string is dropped, Read is not a Task");
+        assert!(set.contains("Explore") && set.contains("Plan"));
     }
 
+    /// Nearly all of what Claude Code sends goes through the cache, so a session
+    /// that writes a lot to it is normal. One that doesn't read it back is not.
     #[test]
-    fn cache_overhead_skips_the_zero_legs_and_rounds_to_three_places() {
+    fn unused_cache_is_what_was_written_and_not_read_back() {
         let conn = store();
         conn.execute_batch(
             "INSERT INTO session_mart VALUES
-                 ('a', 1, 'claude', 'm', '2026-07-01T00:00:00+00:00', 3, 100, 900, 1.0),
-                 ('b', 1, 'claude', 'm', '2026-07-01T00:00:00+00:00', 3, 0,   900, 1.0),
-                 ('c', 1, 'claude', 'm', '2026-07-01T00:00:00+00:00', 3, 100, 0,   1.0),
-                 ('d', 1, 'claude', 'm', '2026-07-01T00:00:00+00:00', 3, 900, 100, 1.0);",
+                 ('normal', 1, 'claude', 'm', '2026-07-01T00:00:00+00:00', 3, 9000000, 500000, 1.0),
+                 ('one-shot', 1, 'claude', 'm', '2026-07-01T00:00:00+00:00', 3, 0, 40000, 1.0),
+                 ('elsewhere', 2, 'claude', 'm', '2026-07-01T00:00:00+00:00', 3, 20000, 90000, 1.0),
+                 ('tiny', 1, 'claude', 'm', '2026-07-01T00:00:00+00:00', 3, 0, 900, 1.0);",
         )
         .expect("rows");
-        let bad = session_mart_cache_overhead(&conn, None, None, 0.5).expect("query");
-        assert_eq!(bad.len(), 1, "b and c are skipped, d is under the ratio");
-        assert_eq!(bad[0].session_id.as_deref(), Some("a"));
-        assert!((bad[0].ratio - 0.9).abs() < 1e-12);
+        let of = |projects: Option<&[String]>| -> Vec<String> {
+            sessions_with_unused_cache(&conn, None, None, projects, 10_000)
+                .expect("query")
+                .into_iter()
+                .map(|row| row.session_id)
+                .collect()
+        };
+        assert_eq!(of(None), ["elsewhere", "one-shot"]);
+        assert_eq!(of(Some(&["alpha".to_owned()])), ["one-shot"]);
     }
 
     #[test]
@@ -978,8 +962,13 @@ mod tests {
                  ('late',  1, 'claude', 'm', '2026-07-01T00:00:00+00:00', 4, 1, 1, 3.5);",
         )
         .expect("rows");
-        let rows = session_mart_rows_for_compare(&conn, Some("2026-07-01T00:00:00+00:00"), None)
-            .expect("query");
+        let rows = session_mart_rows_for_compare(
+            &conn,
+            Some("2026-07-01T00:00:00+00:00"),
+            None,
+            Some(&["alpha".to_owned()]),
+        )
+        .expect("query");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].session_id.as_deref(), Some("late"));
         assert_eq!(rows[0].message_count, Some(4));

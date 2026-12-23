@@ -44,6 +44,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rusqlite::Connection;
+use stax_core::subagent::LISTED;
 
 /// `_GIT_TIMEOUT_SECONDS` — the reference's per-invocation cap.
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -288,6 +289,20 @@ impl GitOutput {
     }
 }
 
+/// Config overrides for every `git` this crate spawns. The verbs are read-only,
+/// but a repository's own `.git/config` can still make them run programs: the
+/// fsmonitor hook on `status`/`log`, hooks, and GPG through
+/// `log.showSignature`. Disabled up front, before any repo config is consulted
+/// (L6/L7 of the 2026-11-13 review).
+pub(crate) const SAFE_GIT_CONFIG: [&str; 6] = [
+    "-c",
+    "core.fsmonitor=",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "log.showSignature=false",
+];
+
 /// `subprocess.run([...], capture_output=True, timeout=…)`, with the timeout.
 ///
 /// `None` is every branch the reference's `except Exception` catches: the binary
@@ -299,6 +314,7 @@ impl GitOutput {
 /// `communicate()` does not.
 fn run_git(args: &[&str], timeout: Duration) -> Option<GitOutput> {
     let mut child = Command::new("git")
+        .args(SAFE_GIT_CONFIG)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -365,16 +381,17 @@ fn is_executable(_path: &Path) -> bool {
 /// `get_session_cwd` — the first non-empty `cwd` recorded in this session's
 /// messages, or `""`.
 fn session_cwd(conn: &Connection, session_id: &str) -> rusqlite::Result<String> {
+    // By the session's own id and with `seq` read, SQLite goes straight to the
+    // first such message. Joined to `sessions`, it read every message there is.
     conn.query_row(
-        "SELECT json_extract(m.raw_json, '$.cwd') AS cwd \
-         FROM messages m \
-         JOIN sessions s ON s.id = m.session_fk \
-         WHERE s.session_id = ? \
-           AND json_extract(m.raw_json, '$.cwd') IS NOT NULL \
-           AND json_extract(m.raw_json, '$.cwd') != '' \
-         ORDER BY m.seq LIMIT 1",
+        "SELECT seq, json_extract(raw_json, '$.cwd') AS cwd \
+         FROM messages \
+         WHERE session_fk = (SELECT id FROM sessions WHERE session_id = ? LIMIT 1) \
+           AND json_extract(raw_json, '$.cwd') IS NOT NULL \
+           AND json_extract(raw_json, '$.cwd') != '' \
+         ORDER BY seq LIMIT 1",
         [session_id],
-        |row| row.get::<_, Option<String>>(0),
+        |row| row.get::<_, Option<String>>(1),
     )
     .map(Option::unwrap_or_default)
     .or_else(|err| match err {
@@ -417,13 +434,13 @@ fn git_repo_slug(cwd: &str, fallback: &str) -> String {
 /// A SQLite error from the session scan or an insert. The reference does not
 /// catch those either — they land in `run_ingest`'s hook fence.
 pub fn link_commits_to_sessions(conn: &Connection) -> Result<()> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT s.session_id, s.first_ts AS started_at, p.slug AS project_slug \
          FROM sessions s \
          JOIN projects p ON p.id = s.project_id \
-         WHERE s.first_ts IS NOT NULL \
-           AND s.session_id NOT IN (SELECT DISTINCT session_id FROM commit_session_link)",
-    )?;
+         WHERE s.first_ts IS NOT NULL AND {LISTED} \
+           AND s.session_id NOT IN (SELECT DISTINCT session_id FROM commit_session_link)"
+    ))?;
     let sessions: Vec<(String, String, String)> = stmt
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

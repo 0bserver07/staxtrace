@@ -40,7 +40,8 @@ export default defineConfig({
         {
           label: 'Internals',
           items: [
-            { label: 'Claude log format', link: '/internals/logs/' },
+            { label: 'The store', link: '/internals/store/' },
+            { label: "Claude Code's logs", link: '/internals/logs/' },
             { label: 'Performance', link: '/internals/performance/' },
           ],
         },

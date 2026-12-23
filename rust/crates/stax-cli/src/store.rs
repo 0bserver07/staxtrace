@@ -23,6 +23,7 @@ use clap::{Args, Subcommand};
 use rusqlite::Connection;
 use stax_core::settings;
 use stax_core::store::{ObjectCount, Store};
+use stax_core::subagent::LISTED;
 
 /// Column widths for the printed table. The Python reference uses the same
 /// three, so a diff of the two outputs is empty rather than merely equivalent.
@@ -33,8 +34,8 @@ const ROWS_WIDTH: usize = 12;
 /// Arguments for `stax store`.
 #[derive(Debug, Args)]
 pub struct StoreArgs {
-    /// Store to read. Defaults to `$STACKUNDERFLOW_HOME/store.db`, else
-    /// `~/.stackunderflow/store.db`.
+    /// Store to read. Defaults to `store.db` in the data folder
+    /// (`$STAXTRACE_HOME`, else `~/.staxtrace`).
     #[arg(long, value_name = "PATH", global = true)]
     pub store: Option<PathBuf>,
 
@@ -125,7 +126,9 @@ pub fn run_tail(conn: &Connection, args: &TailArgs) -> Result<String> {
 /// When the query fails (an empty store answers `Ok(None)`).
 pub fn latest_session(conn: &Connection) -> Result<Option<String>> {
     conn.query_row(
-        "SELECT session_id FROM sessions ORDER BY last_ts DESC, id DESC LIMIT 1",
+        &format!(
+            "SELECT session_id FROM sessions s WHERE {LISTED} ORDER BY last_ts DESC, id DESC LIMIT 1"
+        ),
         [],
         |row| row.get(0),
     )
@@ -326,11 +329,13 @@ mod tests {
         // needs the columns, so a plain table stands in.
         let conn = Connection::open_in_memory().expect("in-memory db");
         conn.execute_batch(
-            "CREATE TABLE sessions(id INTEGER PRIMARY KEY, session_id TEXT, last_ts TEXT);
+            "CREATE TABLE sessions(id INTEGER PRIMARY KEY, session_id TEXT, last_ts TEXT,
+                                   agent_role TEXT, message_count INTEGER);
              CREATE TABLE messages(session_fk INTEGER, seq INTEGER, timestamp TEXT,
                                    role TEXT, content_text TEXT);
-             INSERT INTO sessions VALUES (1, 'old-session', '2026-08-01T00:00:00+00:00');
-             INSERT INTO sessions VALUES (2, 'live-session', '2026-08-10T12:00:00+00:00');
+             INSERT INTO sessions VALUES (1, 'old-session', '2026-08-01T00:00:00+00:00', NULL, 2);
+             INSERT INTO sessions VALUES (2, 'live-session', '2026-08-10T12:00:00+00:00', NULL, 2);
+             INSERT INTO sessions VALUES (3, 'agent-1', '2026-08-10T12:30:00+00:00', 'sidechain', 2);
              INSERT INTO messages VALUES (2, 1, '2026-08-10T12:00:01+00:00', 'user', 'first');
              INSERT INTO messages VALUES (2, 2, '2026-08-10T12:00:02+00:00', 'assistant', 'second');
              INSERT INTO messages VALUES (1, 9, '2026-08-01T00:00:09+00:00', 'user', 'other session');",
@@ -378,7 +383,8 @@ mod tests {
     fn an_empty_store_tails_to_a_named_error() {
         let conn = Connection::open_in_memory().expect("db");
         conn.execute_batch(
-            "CREATE TABLE sessions(id INTEGER PRIMARY KEY, session_id TEXT, last_ts TEXT);",
+            "CREATE TABLE sessions(id INTEGER PRIMARY KEY, session_id TEXT, last_ts TEXT,
+                                   agent_role TEXT, message_count INTEGER);",
         )
         .expect("schema");
         assert_eq!(latest_session(&conn).expect("query"), None);

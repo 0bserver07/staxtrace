@@ -7,7 +7,6 @@ import {
   IconCode,
   IconEye,
   IconHash,
-  IconMessage,
   IconSearch,
   IconTool,
   IconUser,
@@ -15,7 +14,7 @@ import {
   IconChevronLeft,
   IconChevronRight as IconChevronRightNav,
 } from '@tabler/icons-react'
-import { getJsonlFiles, getJsonlContent, setProjectByDir } from '../../services/api'
+import { getCostData, getJsonlFiles, getJsonlContent, setProjectByDir } from '../../services/api'
 import { useFilters } from '../../services/filters'
 import type { JsonlFile, JsonlContentResponse, SessionEfficiency } from '../../types/api'
 import LoadingSpinner from '../common/LoadingSpinner'
@@ -27,11 +26,11 @@ import SessionEfficiencyTable from '../cost/SessionEfficiencyTable'
 import { formatModelName } from '../../services/format'
 import SessionCompareView from '../cost/SessionCompareView'
 import { NAV_EVENT, getParam, clearParam, type NavDetail } from '../../services/navigation'
+import { countTurns, getContent, getRole, isNoise } from '../../services/transcript'
 import { useIncrementalRender } from '../../hooks/useIncrementalRender'
 
 interface SessionsTabProps {
   projectName: string
-  sessionEfficiency?: SessionEfficiency[]
 }
 
 const PAGE_SIZE = 30
@@ -89,6 +88,10 @@ function fmtDate(ts: string | number | null): string {
   }
 }
 
+function count(n: number, one: string, many = `${one}s`): string {
+  return `${n.toLocaleString()} ${n === 1 ? one : many}`
+}
+
 function relativeTime(ts: number): string {
   const diff = (Date.now() / 1000) - ts
   if (diff < 3600) return `${Math.round(diff / 60)}m ago`
@@ -102,65 +105,9 @@ function relativeTime(ts: number): string {
 const ROLE_STYLES: Record<string, { icon: typeof IconUser; color: string; bg: string; label: string }> = {
   human:     { icon: IconUser,  color: 'text-blue-400',   bg: 'bg-blue-500/10',   label: 'You' },
   user:      { icon: IconUser,  color: 'text-blue-400',   bg: 'bg-blue-500/10',   label: 'You' },
-  assistant: { icon: IconRobot, color: 'text-emerald-400', bg: 'bg-emerald-500/10', label: 'Claude' },
+  assistant: { icon: IconRobot, color: 'text-emerald-400', bg: 'bg-emerald-500/10', label: 'Assistant' },
   tool_use:  { icon: IconTool,  color: 'text-purple-400', bg: 'bg-purple-500/10',  label: 'Tool Call' },
   tool_result: { icon: IconCode, color: 'text-amber-400', bg: 'bg-amber-500/10',  label: 'Tool Result' },
-}
-
-// Types we skip entirely in conversation view
-const NOISE_TYPES = new Set(['progress', 'file-history-snapshot', 'pr-link', 'queue-operation', 'last-prompt', 'system'])
-
-function isNoise(line: Record<string, unknown>): boolean {
-  return NOISE_TYPES.has(String(line.type ?? ''))
-}
-
-function isToolReturn(line: Record<string, unknown>): boolean {
-  // "user" messages that contain tool_result blocks are tool returns, not real prompts
-  if (line.type !== 'user' && line.type !== 'human') return false
-  const msg = line.message as Record<string, unknown> | undefined
-  const content = msg?.content
-  if (!Array.isArray(content)) return false
-  return content.some((b: unknown) =>
-    typeof b === 'object' && b !== null && (b as Record<string, unknown>).type === 'tool_result'
-  )
-}
-
-function getRole(line: Record<string, unknown>): string {
-  if (isToolReturn(line)) return 'tool_result'
-  if (line.type === 'user' || line.type === 'human') return 'human'
-  if (line.type === 'assistant') return 'assistant'
-  return String(line.type ?? 'unknown')
-}
-
-function getContent(line: Record<string, unknown>): string {
-  // Claude JSONL structure: { type, message: { role, content, ... }, ... }
-  const msg = line.message as Record<string, unknown> | undefined
-  const body = msg?.content ?? line.content ?? line.summary
-
-  if (typeof body === 'string') return body
-  if (Array.isArray(body)) {
-    const parts: string[] = []
-    for (const block of body) {
-      if (typeof block === 'string') { parts.push(block); continue }
-      if (!block || typeof block !== 'object') continue
-      const b = block as Record<string, unknown>
-      if (b.type === 'text') parts.push(String(b.text ?? ''))
-      else if (b.type === 'tool_use') parts.push(`**Tool: ${b.name}**\n\`\`\`json\n${JSON.stringify(b.input, null, 2)}\n\`\`\``)
-      else if (b.type === 'tool_result') {
-        const inner = b.content
-        if (typeof inner === 'string') parts.push(inner)
-        else if (Array.isArray(inner)) {
-          for (const sub of inner) {
-            if (typeof sub === 'string') parts.push(sub)
-            else if (sub && typeof sub === 'object' && (sub as Record<string, unknown>).type === 'text')
-              parts.push(String((sub as Record<string, unknown>).text ?? ''))
-          }
-        }
-      }
-    }
-    return parts.join('\n')
-  }
-  return ''
 }
 
 function getTimestamp(line: Record<string, unknown>): string | null {
@@ -286,11 +233,6 @@ const SessionCard = memo(function SessionCard({
             ) : (
               <div className="text-sm text-gray-600 dark:text-gray-400 font-mono">{file.name.split('.')[0]}</div>
             )}
-            {file.is_subagent && (
-              <span className="shrink-0 text-[10px] font-medium text-purple-400 bg-purple-500/15 border border-purple-500/30 px-1.5 py-0.5 rounded">
-                Sub-agent
-              </span>
-            )}
             {/* Multi-provider polish: spec.md §6 Step 5 — provider chip on each session row. */}
             <ProviderChip provider={file.provider} />
           </div>
@@ -303,22 +245,22 @@ const SessionCard = memo(function SessionCard({
             <IconClock size={11} />
             {fmtDuration(durationMins > 0.5 ? durationMins : null)}
           </span>
-          {file.messages != null && (
-            <span className="flex items-center gap-1">
-              <IconMessage size={11} />
-              {file.messages} msgs
-            </span>
-          )}
-          {file.user_messages != null && (
+          {file.prompts != null && (
             <span className="flex items-center gap-1">
               <IconUser size={11} className="text-blue-400/70" />
-              {file.user_messages} prompts
+              {count(file.prompts, 'prompt')}
+            </span>
+          )}
+          {file.replies != null && (
+            <span className="flex items-center gap-1">
+              <IconRobot size={11} className="text-emerald-400/70" />
+              {count(file.replies, 'reply', 'replies')}
             </span>
           )}
           {file.tool_calls != null && file.tool_calls > 0 && (
             <span className="flex items-center gap-1">
               <IconTool size={11} className="text-purple-400/70" />
-              {file.tool_calls} tools
+              {count(file.tool_calls, 'tool call')}
             </span>
           )}
           {totalTokens > 0 && (
@@ -567,6 +509,7 @@ function SessionViewer({
   }, [data.lines])
 
   const meta = data.metadata
+  const turns = useMemo(() => countTurns(data.lines), [data.lines])
 
   return (
     <div className="space-y-4">
@@ -582,9 +525,8 @@ function SessionViewer({
 
         {/* Stats badges */}
         <div className="flex items-center gap-3 text-xs text-gray-500">
-          <span className="flex items-center gap-1"><IconMessage size={12} /> {data.total_lines} messages</span>
-          <span className="flex items-center gap-1"><IconUser size={12} className="text-blue-400" /> {data.user_count}</span>
-          <span className="flex items-center gap-1"><IconRobot size={12} className="text-emerald-400" /> {data.assistant_count}</span>
+          <span className="flex items-center gap-1"><IconUser size={12} className="text-blue-400" /> {count(turns.prompts, 'prompt')}</span>
+          <span className="flex items-center gap-1"><IconRobot size={12} className="text-emerald-400" /> {count(turns.replies, 'reply', 'replies')}</span>
           {meta.duration_minutes && (
             <span className="flex items-center gap-1"><IconClock size={12} /> {fmtDuration(meta.duration_minutes)}</span>
           )}
@@ -645,7 +587,7 @@ function SessionViewer({
         >
           <option value="all">Conversation</option>
           <option value="human">Your prompts</option>
-          <option value="assistant">Claude responses</option>
+          <option value="assistant">Assistant replies</option>
           <option value="tool_result">Tool results</option>
           <option value="hide_subagent">Hide sub-agents</option>
         </select>
@@ -716,8 +658,9 @@ function toSessionId(fileName: string): string {
 // Stable empty reference so the list memo below isn't invalidated every render
 // while the query is still loading.
 const EMPTY_FILES: JsonlFile[] = []
+const NO_MODELS: string[] = []
 
-export default function SessionsTab({ projectName, sessionEfficiency }: SessionsTabProps) {
+export default function SessionsTab({ projectName }: SessionsTabProps) {
   const [selectedFile, setSelectedFile] = useState<string | null>(null)
   const [sortBy, setSortBy] = useState<'modified' | 'created' | 'size'>('modified')
   const [compareMode, setCompareMode] = useState(false)
@@ -726,6 +669,13 @@ export default function SessionsTab({ projectName, sessionEfficiency }: Sessions
   const rowRefs = useRef<Map<string, HTMLDivElement | null>>(new Map())
 
   const { filters } = useFilters()
+
+  // The Cost tab's answer, under its key: it has the sessions' efficiency too.
+  const costQuery = useQuery({
+    queryKey: ['costData', projectName, NO_MODELS, 'all'],
+    queryFn: () => getCostData<{ session_efficiency: SessionEfficiency[] }>(NO_MODELS, 'all'),
+    staleTime: 30_000,
+  })
 
   const filesQuery = useQuery({
     queryKey: ['jsonlFiles', projectName, filters.providers],
@@ -759,27 +709,26 @@ export default function SessionsTab({ projectName, sessionEfficiency }: Sessions
     }, 2000)
   }, [])
 
-  // Respond to `?session=ID` on mount and whenever the URL changes.
+  // Respond to `?session=ID` and `?transcript=ID` on mount and whenever the URL
+  // changes. The transcript can be a sub-agent's, which the list doesn't have.
   useEffect(() => {
-    const sid = getParam('session')
-    if (sid) {
-      highlightSession(sid)
-      // Clear the param so a refresh or further navigation doesn't keep
-      // re-highlighting. Deep-link goal already satisfied.
-      clearParam('session')
-    }
-  }, [highlightSession])
-
-  useEffect(() => {
-    const onPopState = () => {
+    const follow = () => {
       const sid = getParam('session')
       if (sid) {
         highlightSession(sid)
+        // Clear the param so a refresh or further navigation doesn't keep
+        // re-highlighting. Deep-link goal already satisfied.
         clearParam('session')
       }
+      const transcript = getParam('transcript')
+      if (transcript) {
+        setSelectedFile(`${transcript}.jsonl`)
+        clearParam('transcript')
+      }
     }
-    window.addEventListener('popstate', onPopState)
-    return () => window.removeEventListener('popstate', onPopState)
+    follow()
+    window.addEventListener('popstate', follow)
+    return () => window.removeEventListener('popstate', follow)
   }, [highlightSession])
 
   // React to external `openSession(...)` calls from navigation.ts.
@@ -789,6 +738,10 @@ export default function SessionsTab({ projectName, sessionEfficiency }: Sessions
       if (!detail) return
       if (detail.tab === 'sessions' && typeof detail.session === 'string') {
         highlightSession(detail.session)
+      }
+      if (detail.tab === 'sessions' && typeof detail.transcript === 'string') {
+        setSelectedFile(`${detail.transcript}.jsonl`)
+        clearParam('transcript')
       }
     }
     window.addEventListener(NAV_EVENT, onNav)
@@ -822,6 +775,10 @@ export default function SessionsTab({ projectName, sessionEfficiency }: Sessions
   // no-op button that looks like it reordered nothing, so it's only offered
   // when the payload actually carries sizes (and the per-row "0 B" stat below
   // is likewise suppressed rather than reported as fact).
+  const titles = useMemo(
+    () => new Map(allFiles.flatMap((f): [string, string][] => (f.title ? [[toSessionId(f.name), f.title]] : []))),
+    [allFiles],
+  )
   const hasFileSizes = useMemo(() => allFiles.some((f) => (f.size ?? 0) > 0), [allFiles])
   const visibleFiles = useMemo(() => {
     // Model filter is client-side — the backend route doesn't accept ?model=
@@ -903,7 +860,7 @@ export default function SessionsTab({ projectName, sessionEfficiency }: Sessions
   return (
     <div className="space-y-4" data-testid="sessions-tab">
       {/* Session efficiency table — analytics-expansion spec §2.5 */}
-      <SessionEfficiencyTable data={sessionEfficiency ?? []} />
+      <SessionEfficiencyTable data={costQuery.data?.session_efficiency} loading={costQuery.isLoading} titles={titles} />
 
       {/* Compare panel — rendered above the session list when 2 sessions are checked */}
       {compareMode && bothSelected && aId && bId && (
@@ -918,7 +875,7 @@ export default function SessionsTab({ projectName, sessionEfficiency }: Sessions
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <div className="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400">
           <IconHash size={14} />
-          <span><span className="text-gray-900 dark:text-gray-100 font-medium">{visibleFiles.length}</span> sessions</span>
+          <span><span className="text-gray-900 dark:text-gray-100 font-medium">{visibleFiles.length}</span> session{visibleFiles.length === 1 ? '' : 's'}</span>
           {compareMode && (
             <span className="text-xs text-indigo-400">
               · {comparePair.length}/2 selected

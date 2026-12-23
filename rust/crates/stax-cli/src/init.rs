@@ -57,20 +57,15 @@ pub struct InitArgs {
     /// Clear the disk cache first.
     #[arg(long = "clear-cache")]
     pub clear_cache: bool,
-    /// Copy every shipped Claude Code skill (discovered from the packaged
-    /// skills/ tree) into the skills destination (default ~/.claude/skills/)
-    /// before starting the dashboard. Idempotent: byte-identical files are
-    /// skipped silently.
+    /// First install the skills that come with staxtrace, as `stax skills
+    /// install` does.
     #[arg(long = "install-skills")]
     pub install_skills: bool,
-    /// Destination directory for --install-skills. Defaults to
-    /// ~/.claude/skills/. Useful for testing and advanced setups where Claude
-    /// Code reads skills from a non-standard location.
+    /// Where --install-skills puts them. Default: ~/.claude/skills/.
     #[arg(long = "skills-dest", value_name = "DIRECTORY")]
     pub skills_dest: Option<PathBuf>,
-    /// With --install-skills, overwrite destination SKILL.md files that differ
-    /// from the shipped copy. Default behaviour preserves local edits — a
-    /// modified destination is skipped with a warning.
+    /// With --install-skills, also replace a SKILL.md that was changed after it
+    /// was installed.
     #[arg(long = "skills-force")]
     pub skills_force: bool,
 }
@@ -115,7 +110,7 @@ pub fn run_init(args: &InitArgs) -> Result<Output> {
 
     if args.install_skills {
         let dest = args.skills_dest.clone().unwrap_or_else(default_skills_dest);
-        let report = install_static_skills(&shipped_skills_source_dir(), &dest, args.skills_force)?;
+        let report = install_embedded_skills(&dest, args.skills_force)?;
         let (stdout, stderr) = render_report(&report, &dest);
         out.push_str(&stdout);
         err.push_str(&stderr);
@@ -168,6 +163,50 @@ pub fn shipped_skills_source_dir() -> PathBuf {
     std::fs::canonicalize(&path).unwrap_or(path)
 }
 
+/// The shipped skills, compiled into the binary (L17 of the 2026-11-13
+/// review). Installing from [`shipped_skills_source_dir`] read the BUILD
+/// machine's checkout path: on a release or Homebrew binary that path is the CI
+/// runner's and does not exist, so nothing installed; where it did exist and
+/// another account could write to it, whatever sat there was installed as a
+/// skill. Kept in step with `rust/assets/skills/` by a test; the last one is
+/// the skill of the plugins, which have their own folder.
+const SHIPPED_SKILLS: &[(&str, &str)] = &[
+    (
+        "check-prior-work",
+        include_str!("../../../assets/skills/check-prior-work/SKILL.md"),
+    ),
+    (
+        "find-related-sessions",
+        include_str!("../../../assets/skills/find-related-sessions/SKILL.md"),
+    ),
+    (
+        "recall-past-decisions",
+        include_str!("../../../assets/skills/recall-past-decisions/SKILL.md"),
+    ),
+    (
+        "resume-agent-sessions",
+        include_str!("../../../assets/skills/resume-agent-sessions/SKILL.md"),
+    ),
+    (
+        "staxtrace-memory",
+        include_str!("../../../../skills/staxtrace-memory/SKILL.md"),
+    ),
+];
+
+/// `init --install-skills`: [`install_static_skills`]'s semantics over the
+/// skills compiled into the binary.
+///
+/// # Errors
+/// Any filesystem failure writing into `dest_dir`.
+pub fn install_embedded_skills(dest_dir: &Path, force: bool) -> Result<SkillsReport> {
+    std::fs::create_dir_all(dest_dir)?;
+    let entries: Vec<(String, Vec<u8>)> = SHIPPED_SKILLS
+        .iter()
+        .map(|(name, body)| ((*name).to_owned(), body.as_bytes().to_vec()))
+        .collect();
+    install_entries(&entries, dest_dir, force, SkillsReport::default())
+}
+
 /// `_install_static_skills(dest_dir, force=…)`.
 ///
 /// `dest_dir` is created (recursively — `mkdir(parents=True, exist_ok=True)`)
@@ -187,31 +226,47 @@ pub fn install_static_skills(src_dir: &Path, dest_dir: &Path, force: bool) -> Re
         return Ok(report);
     }
 
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for name in shipped_names(src_dir)? {
         let src_file = src_dir.join(&name).join("SKILL.md");
-        let dst_file = dest_dir.join(&name).join("SKILL.md");
-
         if !src_file.is_file() {
             report.missing_source.push(name);
             continue;
         }
+        let body = std::fs::read(&src_file)?;
+        entries.push((name, body));
+    }
+    install_entries(&entries, dest_dir, force, report)
+}
+
+/// Write each `(name, SKILL.md bytes)` under `dest_dir/<name>/SKILL.md`: new
+/// files are created, identical ones left alone, changed ones overwritten
+/// only with `force`.
+fn install_entries(
+    entries: &[(String, Vec<u8>)],
+    dest_dir: &Path,
+    force: bool,
+    mut report: SkillsReport,
+) -> Result<SkillsReport> {
+    for (name, body) in entries {
+        let dst_file = dest_dir.join(name).join("SKILL.md");
         if let Some(parent) = dst_file.parent() {
             std::fs::create_dir_all(parent)?;
         }
         if !dst_file.exists() {
-            std::fs::copy(&src_file, &dst_file)?;
-            report.created.push(name);
+            std::fs::write(&dst_file, body)?;
+            report.created.push(name.clone());
             continue;
         }
-        if std::fs::read(&src_file)? == std::fs::read(&dst_file)? {
-            report.unchanged.push(name);
+        if std::fs::read(&dst_file)? == *body {
+            report.unchanged.push(name.clone());
             continue;
         }
         if force {
-            std::fs::copy(&src_file, &dst_file)?;
-            report.overwritten.push(name);
+            std::fs::write(&dst_file, body)?;
+            report.overwritten.push(name.clone());
         } else {
-            report.skipped_modified.push(name);
+            report.skipped_modified.push(name.clone());
         }
     }
     Ok(report)
@@ -267,6 +322,36 @@ packaging bug — please file an issue.\n"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// L17 of the 2026-11-13 review: the compiled-in skills are exactly the
+    /// tree in `rust/assets/skills/`, byte for byte, and they install with no
+    /// source tree on disk at all.
+    #[test]
+    fn the_embedded_skills_match_the_tree_and_install_without_it() {
+        let src = shipped_skills_source_dir();
+        let on_disk = shipped_names(&src).expect("the assets tree");
+        let embedded: Vec<String> = SHIPPED_SKILLS
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        let (memory, others) = embedded.split_last().expect("skills");
+        assert_eq!(memory, "staxtrace-memory");
+        assert_eq!(
+            on_disk, others,
+            "add or remove the skill in SHIPPED_SKILLS too"
+        );
+        for (name, body) in &SHIPPED_SKILLS[..others.len()] {
+            let file = std::fs::read_to_string(src.join(name).join("SKILL.md")).expect("read");
+            assert_eq!(&file, body, "{name}");
+        }
+
+        let scratch = Scratch::new("embedded");
+        let dest = scratch.0.join("skills");
+        let first = install_embedded_skills(&dest, false).expect("install");
+        assert_eq!(first.created, embedded);
+        let again = install_embedded_skills(&dest, false).expect("again");
+        assert_eq!(again.unchanged, embedded);
+    }
 
     struct Scratch(PathBuf);
 

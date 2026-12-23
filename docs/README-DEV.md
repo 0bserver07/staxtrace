@@ -429,7 +429,7 @@ Once on PyPI, `uvx stax init` works immediately.
 
 - [cli-reference.md](cli-reference.md) — full CLI options and examples.
 - [api-reference.md](api-reference.md) — HTTP request/response shapes.
-- [claude-logs-structure-and-processing.md](claude-logs-structure-and-processing.md) — JSONL format details.
+- [claude-logs.md](claude-logs.md) — what Claude Code's logs say, and what is made of them.
 - [memory-and-latency-optimization.md](memory-and-latency-optimization.md) — store and latency notes.
 - [tests.md](tests.md) — test suite walk-through.
 - [backup.md](backup.md) — backup and restore.

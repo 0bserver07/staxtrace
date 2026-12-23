@@ -330,7 +330,7 @@ fn record_from_message(
     let tokens = tokens_from_payload(parsed);
 
     let mut raw_payload = parsed.clone();
-    // Informational only — the cost layer recomputes against the pricer — but
+    // Informational only — the cost layer prices the tokens itself — but
     // kept so a parity check can see what OpenCode itself charged. A JSON
     // `null` cost is `None` in Python and is not stamped.
     if let Some(cost) = parsed.get("cost").filter(|value| !value.is_null()) {

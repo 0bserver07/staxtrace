@@ -58,7 +58,7 @@ impl Normalizer for ContinueNormalizer {
         let cost_source = if estimated {
             CostSource::Estimated
         } else {
-            ctx.rate_card_or_unknown(&model)
+            ctx.price_source(&model)
         };
         let raw_extras = super::text::extras_from_payload(row.get("raw_json"), &RAW_EXTRAS_FIELDS);
 

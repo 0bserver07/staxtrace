@@ -50,10 +50,8 @@
 //!   buckets. Callers depend on it; the route's cost sort is applied to a copy.
 //! * **A malformed `started_at` classifies as `no_repo`; a *naive* one is a
 //!   500.** `except ValueError` catches the first and not the second. DIV-098.
-//! * **The mart is the fast path and it is not the same number.**
-//!   `session_mart.cost_usd` is what the ETL normalizer stored; the empty-mart
-//!   fallback re-prices `messages` through the injected [`PricingEngine`]. Both
-//!   are ported; which one runs is a property of the store.
+//! * **The mart is the fast path.** The fallback is for a store whose events have
+//!   not been summed up yet, as during the first import.
 
 use std::collections::{HashMap, HashSet};
 use std::process::{Command, Stdio};
@@ -62,8 +60,7 @@ use std::time::Duration;
 use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value};
-use stax_etl::pricing::RawTokens;
-use stax_etl::pricing::costs::PricingEngine;
+use stax_core::subagent::LISTED;
 use stax_etl::stats::aggregator::jf;
 use stax_etl::stats::pydatetime::{PyDateTime, parse_ts};
 
@@ -80,7 +77,7 @@ const FOLLOW_WINDOW_HOURS: i64 = 24;
 const DEFAULT_MAX_SESSIONS_PER_PROJECT: usize = 200;
 
 /// `_MAX_SESSIONS_ENV`.
-pub const MAX_SESSIONS_ENV: &str = "STACKUNDERFLOW_YIELD_MAX_SESSIONS_PER_PROJECT";
+pub const MAX_SESSIONS_ENV: &str = "STAXTRACE_YIELD_MAX_SESSIONS_PER_PROJECT";
 
 /// `_GIT_LOG_MAX_COMMITS = 5000` — `--max-count`, so one enormous repo cannot
 /// dominate the per-request workspace cache.
@@ -289,6 +286,7 @@ impl Git for SystemGit {
 /// endpoint exists for.
 fn run_git(cwd: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let mut child = Command::new("git")
+        .args(crate::worktrees::SAFE_GIT_CONFIG)
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -388,9 +386,7 @@ pub fn max_sessions_per_project(env: &dyn Fn(&str) -> Option<String>) -> Option<
 /// public contract, which the route's cost sort is applied to a copy of.
 ///
 /// `cap` is [`max_sessions_per_project`]'s answer, `now` is the instant
-/// `parse_period` builds its bounds around, `git` is the subprocess seam and
-/// `engine` prices the empty-mart fallback path (LAW 2: never `default_engine`
-/// in a server path — DIV-056 mispriced by 2% through exactly that seam).
+/// `parse_period` builds its bounds around, and `git` is the subprocess seam.
 ///
 /// # Errors
 /// SQLite failure, an unknown `period`, or the naive-vs-aware `TypeError` of
@@ -406,10 +402,9 @@ pub fn compute_yield(
     cap: Option<usize>,
     now: Instant,
     git: &dyn Git,
-    engine: &PricingEngine,
 ) -> Result<Vec<YieldEntry>, YieldError> {
     let scope = parse_period(normalize_period(period), now).map_err(YieldError::Period)?;
-    let rows = query_sessions(conn, &scope, project_filter, engine)?;
+    let rows = query_sessions(conn, &scope, project_filter)?;
     let rows = cap_sessions_per_project(rows, cap);
 
     // `by_cwd.setdefault(cwd, []).append(row)` — bucket by cwd so the git work
@@ -547,12 +542,11 @@ fn query_sessions(
     conn: &Connection,
     scope: &Scope,
     project_filter: Option<&[String]>,
-    engine: &PricingEngine,
 ) -> Result<Vec<SessionRow>, YieldError> {
     if mart_has_session_rows(conn)? {
         return query_sessions_from_mart(conn, scope, project_filter);
     }
-    query_sessions_from_messages(conn, scope, project_filter, engine)
+    query_sessions_from_messages(conn, scope, project_filter)
 }
 
 /// `mart_queries.mart_has_session_rows`.
@@ -673,28 +667,24 @@ struct MessageSession {
     project_slug: String,
     started_at: String,
     session_fk: i64,
-    provider: String,
 }
 
 /// `_query_sessions_from_messages` — the empty-mart fallback.
 ///
-/// Prices each session through [`estimate_session_cost`], which is the only
-/// place in this module that touches the [`PricingEngine`].
+/// Each session costs what its events do.
 fn query_sessions_from_messages(
     conn: &Connection,
     scope: &Scope,
     project_filter: Option<&[String]>,
-    engine: &PricingEngine,
 ) -> Result<Vec<SessionRow>, YieldError> {
-    let mut sql = String::from(
+    let mut sql = format!(
         "SELECT s.session_id AS session_id, \
                 p.slug AS project_slug, \
-                p.provider AS provider, \
                 s.first_ts AS started_at, \
                 s.id AS session_fk \
          FROM sessions s \
          JOIN projects p ON p.id = s.project_id \
-         WHERE s.first_ts IS NOT NULL ",
+         WHERE s.first_ts IS NOT NULL AND {LISTED} "
     );
     let mut params: Vec<String> = Vec::new();
     // `if scope.since is not None:` — note this leg tests for None, while the
@@ -729,12 +719,6 @@ fn query_sessions_from_messages(
                     .get::<_, Option<String>>("started_at")?
                     .unwrap_or_default(),
                 session_fk: row.get::<_, Option<i64>>("session_fk")?.unwrap_or_default(),
-                // `sess["provider"] or "anthropic"` — NULL *and* "" both fall
-                // back, which is Python truthiness and not `is None`.
-                provider: row
-                    .get::<_, Option<String>>("provider")?
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| "anthropic".to_owned()),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -742,9 +726,11 @@ fn query_sessions_from_messages(
     let session_fks: Vec<i64> = sessions.iter().map(|row| row.session_fk).collect();
     let cwd_by_fk = bulk_first_cwd_for_sessions(conn, &session_fks)?;
 
+    let mut spent =
+        conn.prepare("SELECT COALESCE(SUM(cost_usd), 0.0) FROM usage_events WHERE session_id = ?")?;
     let mut out = Vec::with_capacity(sessions.len());
     for session in sessions {
-        let cost_usd = estimate_session_cost(conn, session.session_fk, &session.provider, engine)?;
+        let cost_usd = spent.query_row([&session.session_id], |row| row.get(0))?;
         out.push(SessionRow {
             session_id: session.session_id,
             project_slug: session.project_slug,
@@ -826,63 +812,6 @@ fn py_str_or_empty(value: &SqlValue) -> String {
         // the empty string is the honest stand-in rather than a fake `b'…'`.
         SqlValue::Blob(_) => String::new(),
     }
-}
-
-/// `_estimate_session_cost` — sum cost across `(model, speed)` groups.
-///
-/// The `GROUP BY model, speed` dimension is load-bearing: without `speed` an
-/// Anthropic priority-tier row prices at 1× instead of 6× and the session's
-/// spend is silently understated. `total += …` is a plain accumulation (LAW 3);
-/// it is not `sum()` and must not be compensated.
-fn estimate_session_cost(
-    conn: &Connection,
-    session_fk: i64,
-    provider: &str,
-    engine: &PricingEngine,
-) -> rusqlite::Result<f64> {
-    let mut stmt = conn.prepare(
-        "SELECT COALESCE(model, '') AS model, \
-                COALESCE(speed, 'standard') AS speed, \
-                SUM(input_tokens) AS inp, \
-                SUM(output_tokens) AS out, \
-                SUM(cache_create_tokens) AS cc, \
-                SUM(cache_read_tokens) AS cr \
-         FROM messages WHERE session_fk = ? \
-         GROUP BY model, speed",
-    )?;
-    let rows = stmt
-        .query_map([session_fk], |row| {
-            Ok((
-                row.get::<_, String>("model")?,
-                row.get::<_, Option<String>>("speed")?,
-                row.get::<_, Option<i64>>("inp")?.unwrap_or(0),
-                row.get::<_, Option<i64>>("out")?.unwrap_or(0),
-                row.get::<_, Option<i64>>("cc")?.unwrap_or(0),
-                row.get::<_, Option<i64>>("cr")?.unwrap_or(0),
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let mut total = 0.0_f64;
-    for (model, speed, inp, out, cc, cr) in rows {
-        // `if not model: continue` — the COALESCE'd empty string is skipped.
-        if model.is_empty() {
-            continue;
-        }
-        // `speed = r["speed"] or "standard"` — a second truthiness guard on top
-        // of the COALESCE, because an empty-string `speed` survives the SQL.
-        let speed = speed
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "standard".to_owned());
-        let tokens = RawTokens::canonical(inp, out, cc, cr);
-        // `except Exception: logger.debug(...)` — a pricing failure must not
-        // stall the report. The Rust engine returns a breakdown rather than
-        // raising, so the guard has nothing to catch and no branch is lost.
-        total += engine
-            .compute_cost(&tokens, &model, provider, &speed, None)
-            .total_cost;
-    }
-    Ok(total)
 }
 
 /// `_cap_sessions_per_project` — keep each project's most recent `cap` rows.

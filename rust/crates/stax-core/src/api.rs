@@ -30,6 +30,7 @@ use rusqlite::Connection;
 
 use crate::queries::pyjson;
 use crate::store::Store;
+use crate::subagent::LISTED;
 
 /// Why `api.process()` is not in this module.
 ///
@@ -184,10 +185,10 @@ pub fn store_get_project(conn: &Connection, slug: &str) -> Result<Option<Project
 /// # Errors
 /// When the query fails.
 pub fn store_list_sessions(conn: &Connection, project_id: i64) -> Result<Vec<SessionRow>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, project_id, session_id, first_ts, last_ts, message_count \
-         FROM sessions WHERE project_id = ? ORDER BY last_ts DESC",
-    )?;
+         FROM sessions s WHERE project_id = ? AND {LISTED} ORDER BY last_ts DESC"
+    ))?;
     let rows = stmt
         .query_map([project_id], |row| {
             Ok(SessionRow {
@@ -310,15 +311,16 @@ mod tests {
              CREATE TABLE sessions (
                id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL,
                session_id TEXT NOT NULL, first_ts TEXT, last_ts TEXT,
-               message_count INTEGER NOT NULL DEFAULT 0);
+               message_count INTEGER NOT NULL DEFAULT 0, agent_role TEXT);
              INSERT INTO projects VALUES
                (1, 'claude', '-home-dev-alpha', '/logs/alpha', 'alpha', 1.5, 30.0),
                (2, 'codex',  '-home-dev-alpha', NULL,          'alpha', 2.5, 40.0),
                (3, 'claude', '-home-dev-beta',  '/logs/beta',  'beta',  3.5, 20.0);
              INSERT INTO sessions VALUES
-               (1, 1, 'aaaa', '2026-01-02T09:00:00+00:00', '2026-01-02T10:00:00+00:00', 6),
-               (2, 1, 'bbbb', NULL, NULL, 0),
-               (3, 2, 'cccc', '2026-02-01T09:00:00+00:00', '2026-02-01T10:00:00+00:00', 2);",
+               (1, 1, 'aaaa', '2026-01-02T09:00:00+00:00', '2026-01-02T10:00:00+00:00', 6, NULL),
+               (2, 1, 'bbbb', NULL, NULL, 1, NULL),
+               (3, 2, 'cccc', '2026-02-01T09:00:00+00:00', '2026-02-01T10:00:00+00:00', 2, NULL),
+               (4, 1, 'agent-1', '2026-01-02T09:10:00Z', '2026-01-02T09:20:00Z', 9, 'sidechain');",
         )
         .expect("seeding");
     }
@@ -383,7 +385,7 @@ mod tests {
         );
         assert_eq!(
             sessions[1],
-            "{\"session_id\":\"bbbb\",\"first_ts\":null,\"last_ts\":null,\"message_count\":0}"
+            "{\"session_id\":\"bbbb\",\"first_ts\":null,\"last_ts\":null,\"message_count\":1}"
         );
     }
 

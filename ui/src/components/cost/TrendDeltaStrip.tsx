@@ -11,6 +11,8 @@ import type { Trends, TrendMetrics } from '../../types/api'
 
 interface TrendDeltaStripProps {
   trends: Trends | null | undefined
+  /** Said while there are no trends. */
+  emptyMessage?: string
   /**
    * End of the trend window (i.e. the most recent timestamp covered by `current_week`).
    * Used to label the tile tooltips with their date ranges.
@@ -135,14 +137,19 @@ function computeWindows(end: Date): Windows {
  * (b) dispatch a `stackunderflow:filter-window` custom event with
  * `detail: {window: 'current-week', metric}` so the parent dashboard can apply a filter.
  */
-export default function TrendDeltaStrip({ trends, endDate, onTileClick }: TrendDeltaStripProps) {
+export default function TrendDeltaStrip({
+  trends,
+  emptyMessage = 'No trend data yet: it takes two weeks of activity.',
+  endDate,
+  onTileClick,
+}: TrendDeltaStripProps) {
   if (!trends || !trends.current_week || !trends.prior_week || !trends.delta_pct) {
     return (
       <div
         data-testid="trend-delta-strip-empty"
         className="bg-gray-100/70 dark:bg-gray-800/50 rounded-lg p-4 border border-gray-200 dark:border-gray-800"
       >
-        <div className="text-xs text-gray-500">No trend data yet — need at least two weeks of activity.</div>
+        <div className="text-xs text-gray-500">{emptyMessage}</div>
       </div>
     )
   }
@@ -172,11 +179,13 @@ export default function TrendDeltaStrip({ trends, endDate, onTileClick }: TrendD
           const current = current_week[tile.key] ?? 0
           const prior = prior_week[tile.key] ?? 0
           const delta = delta_pct[tile.key] ?? 0
+          // Nothing to compare with is not "no change".
+          const comparable = prior > 0 || current === 0
           const titleText =
             `${tile.label}\n` +
             `Current (${currentLabel}): ${tile.format(current)}\n` +
             `Prior   (${priorLabel}): ${tile.format(prior)}\n` +
-            `Click to filter dashboard to current week`
+            `Click for the costs of the current week`
           return (
             <button
               key={tile.key}
@@ -184,7 +193,7 @@ export default function TrendDeltaStrip({ trends, endDate, onTileClick }: TrendD
               data-testid={`trend-tile-${tile.key}`}
               onClick={() => handleActivate(tile.key)}
               title={titleText}
-              aria-label={`${tile.label}, current ${tile.format(current)}, prior ${tile.format(prior)}. Click to filter to current week.`}
+              aria-label={`${tile.label}, current ${tile.format(current)}, prior ${tile.format(prior)}. Click for the costs of the current week.`}
               className="relative group text-left px-4 py-3 cursor-pointer hover:bg-gray-100/60 dark:hover:bg-gray-800/40 focus:bg-gray-100/60 dark:focus:bg-gray-800/40 focus:outline-none focus-visible:ring-1 focus-visible:ring-gray-400 dark:focus-visible:ring-gray-600 transition-colors"
             >
               <div className="flex items-center gap-1.5 text-[10px] text-gray-500 uppercase tracking-wider">
@@ -195,12 +204,16 @@ export default function TrendDeltaStrip({ trends, endDate, onTileClick }: TrendD
                 <span className="text-xl font-semibold text-gray-900 dark:text-gray-100 tabular-nums">
                   {tile.format(current)}
                 </span>
-                <span className={`inline-flex items-center gap-0.5 text-xs font-medium tabular-nums ${deltaColor(delta, tile.riseIsBad)}`}>
-                  {deltaIcon(delta, tile.riseIsBad)}
-                  {Math.abs(delta) < 0.05 ? '0%' : `${delta > 0 ? '+' : ''}${delta.toFixed(1)}%`}
-                </span>
+                {comparable && (
+                  <span className={`inline-flex items-center gap-0.5 text-xs font-medium tabular-nums ${deltaColor(delta, tile.riseIsBad)}`}>
+                    {deltaIcon(delta, tile.riseIsBad)}
+                    {Math.abs(delta) < 0.05 ? '0%' : `${delta > 0 ? '+' : ''}${delta.toFixed(1)}%`}
+                  </span>
+                )}
               </div>
-              <div className="text-[10px] text-gray-500 mt-0.5">vs. prior 7 days</div>
+              <div className="text-[10px] text-gray-500 mt-0.5">
+                {comparable ? 'vs. prior 7 days' : 'none in the 7 days before'}
+              </div>
 
               {/* Styled floating tooltip — shown on hover/focus, hidden otherwise.
                   Positioned above the tile and pointer-events-none so it never blocks the click. */}
@@ -222,7 +235,7 @@ export default function TrendDeltaStrip({ trends, endDate, onTileClick }: TrendD
                   </div>
                   <div className="text-[10px] text-gray-500 mb-1.5">{priorLabel}</div>
                   <div className="border-t border-gray-200 dark:border-gray-800 pt-1 text-[10px] text-gray-500">
-                    Click to filter to current week
+                    Click for the costs of the current week
                   </div>
                 </div>
               </div>

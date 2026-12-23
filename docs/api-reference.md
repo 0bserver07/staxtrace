@@ -1,2708 +1,2675 @@
-# staxtrace API Reference
+# HTTP API reference
 
-The REST API is served by `stax start` (or its alias `stax init`) on
-`http://localhost:8081` by default — change the port with `--port` or `stax cfg set port <N>`.
-FastAPI's auto-generated Swagger UI is at `/docs`. This file is the human-written companion: it explains
-intent, payload shapes, and status codes. Most endpoints return JSON; the export, meta-agent, and live
-routes stream instead.
+The dashboard reads everything through this API, and so can your scripts. `stax start`
+serves it, on `http://127.0.0.1:8081` unless you changed the port.
 
-**Error shapes.** Two forms appear, depending on where the failure is raised:
-
-- Routes that raise `HTTPException` (most `400` / `404` / `409` / `503` cases) return FastAPI's
-  `{"detail": "<message>"}`.
-- Service-level failures and most `500` cases return `{"error": "<message>"}`.
-- A missing or mistyped query/path parameter is caught by FastAPI validation and returns `422` with a
-  `{"detail": [ ... ]}` list.
-
-**Currency.** Most endpoints that return dollar figures — `/api/dashboard-data`, `/api/stats`,
-`/api/projects`, `/api/cost-data`, `/api/cost-data/by-provider`, `/api/commands`, `/api/jsonl-files`,
-`/api/sessions/compare`, `/api/yield`, `/api/plan` — carry a top-level
-`currency: {code, symbol, rate_from_usd}` block, and their cost amounts are pre-converted from USD into the
-active currency (set via `stax cfg set currency GBP` or `STACKUNDERFLOW_CURRENCY=GBP`).
-`/api/global-stats` and `/api/compare` are the exceptions: both return raw USD with no `currency` block.
-FX rates are fetched from Frankfurter and cached for 24h; if a fetch fails the API falls back to USD with
-`rate_from_usd=1.0`.
-
----
-
-## Endpoint Overview
-
-| Method | Path | Group |
-|--------|------|-------|
-| GET | `/api/project` | Projects |
-| POST | `/api/project` | Projects |
-| POST | `/api/project-by-dir` | Projects |
-| GET | `/api/projects` | Projects |
-| GET | `/api/recent-projects` | Projects |
-| GET | `/api/providers` | Projects |
-| GET | `/api/global-stats` | Projects |
-| GET | `/api/stats` | Dashboard data |
-| GET | `/api/dashboard-data` | Dashboard data |
-| GET | `/api/messages` | Dashboard data |
-| GET | `/api/messages/summary` | Dashboard data |
-| POST | `/api/refresh` | Dashboard data |
-| GET | `/api/cost-data` | Cost analytics |
-| GET | `/api/cost-data/by-provider` | Cost analytics |
-| GET | `/api/commands` | Cost analytics |
-| GET | `/api/tool-distribution` | Cost analytics |
-| GET | `/api/interaction/{id}` | Cost analytics |
-| GET | `/api/jsonl-files` | Sessions |
-| GET | `/api/jsonl-content` | Sessions |
-| GET | `/api/sessions/compare` | Sessions |
-| GET | `/api/search` | Search |
-| POST | `/api/search/reindex` | Search |
-| GET | `/api/search/stats` | Search |
-| GET | `/api/qa` | Q&A |
-| GET | `/api/qa/{id}` | Q&A |
-| POST | `/api/qa/reindex` | Q&A |
-| GET | `/api/qa/stats` | Q&A |
-| GET | `/api/tags` | Tags |
-| GET | `/api/tags/browse/{tag}` | Tags |
-| GET | `/api/tags/session/{id}` | Tags |
-| POST | `/api/tags/session/{id}` | Tags |
-| DELETE | `/api/tags/session/{id}/{tag}` | Tags |
-| POST | `/api/tags/reindex` | Tags |
-| GET | `/api/bookmarks` | Bookmarks |
-| POST | `/api/bookmarks` | Bookmarks |
-| PUT | `/api/bookmarks/{id}` | Bookmarks |
-| DELETE | `/api/bookmarks/{id}` | Bookmarks |
-| POST | `/api/bookmarks/toggle` | Bookmarks |
-| GET | `/api/bookmarks/session/{id}` | Bookmarks |
-| GET | `/api/cfg` | Settings |
-| GET | `/api/cfg/currencies` | Settings |
-| POST | `/api/cfg/currency` | Settings |
-| GET | `/api/cfg/model-aliases` | Settings |
-| POST | `/api/cfg/model-aliases` | Settings |
-| DELETE | `/api/cfg/model-aliases` | Settings |
-| GET | `/api/export` | Export |
-| GET | `/api/compare` | Compare |
-| GET | `/api/yield` | Yield |
-| GET | `/api/plan` | Plan |
-| GET | `/api/forks` | Forks |
-| GET | `/api/whatif` | What-if |
-| GET | `/api/budgets` | Budgets |
-| PUT | `/api/budgets` | Budgets |
-| DELETE | `/api/budgets` | Budgets |
-| GET | `/api/optimize` | Optimize |
-| GET | `/api/context-budget` | Context Budget |
-| GET | `/api/etl/status` | ETL pipeline |
-| POST | `/api/etl/backfill` | ETL pipeline |
-| GET | `/api/agent-teams` | Agent teams |
-| GET | `/api/agent-teams/{session_id}` | Agent teams |
-| GET | `/api/agent-teams/{session_id}/agent/{agent_session_id}` | Agent teams |
-| GET | `/api/playback/{session_id}` | Playback |
-| GET | `/api/playback/project/{slug}` | Playback |
-| GET | `/api/playback/{session_id}/fs` | Playback |
-| GET | `/api/static-analysis/session/{session_id}` | Static analysis |
-| GET | `/api/static-analysis/session/{session_id}/quality` | Static analysis |
-| POST | `/api/static-analysis/session/{session_id}/grade` | Static analysis |
-| GET | `/api/meta-agent/tools` | Meta-agent |
-| POST | `/api/meta-agent/chat` | Meta-agent |
-| GET | `/api/live/stats` | Live |
-| GET | `/api/live/stream` | Live |
-| POST | `/api/webhooks/github` | Webhooks |
-| POST | `/api/webhooks/gitlab` | Webhooks |
-| POST | `/api/webhooks/ci` | Webhooks |
-| GET | `/api/health` | Misc |
-| GET | `/api/pricing` | Misc |
-| POST | `/api/pricing/refresh` | Misc |
-| GET | `/api/pricing/doctor` | Misc |
-| GET, POST, PUT, DELETE | `/ollama-api/{path}` | Misc |
-
----
-
-## Projects / Lifecycle
-
-### GET /api/project
-
-Returns the currently selected project. When no project has been set, `status` is `"no_project"`.
-
-**Response (no project selected)**
-
-```json
-{"status": "no_project", "message": "No project selected"}
+```sh
+curl -s http://127.0.0.1:8081/api/global-stats
 ```
 
-**Response (project active)**
+The answers in this page come from a real server with invented sessions. They are
+shortened: a list shows its first entry, and long texts are cut.
 
-```json
-{
-  "status": "active",
-  "project_path": "Users/yadkonrad/dev/myproject",
-  "log_path": "/Users/yadkonrad/.claude/projects/-Users-yadkonrad-dev-myproject",
-  "log_dir_name": "-Users-yadkonrad-dev-myproject"
-}
+## Before you start
+
+**Access.** Only this machine can reach the server. If you
+[opened it to the network](cli-reference.md#stax-start), send the token that lies in
+`~/.staxtrace/access-token`; without it every request gets a `401`:
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" http://box.local:8081/api/projects
 ```
 
-**Status codes:** `200` always.
+A web page of another site can't change anything: a `POST`, `PUT` or `DELETE` that a
+browser sends from there gets a `403`, and so does a request for a host name that isn't
+in `STAX_ALLOWED_HOSTS`.
 
----
+**Projects.** A project is named after its folder, with a `-` for everything but letters
+and digits: `/Users/anna/code/shop` is `-Users-anna-code-shop`. `GET /api/projects` lists
+the names. Many endpoints answer for one project, and there are two ways to say which:
 
-### POST /api/project
+- choose it once with [`POST /api/project-by-dir`](#post-apiproject-by-dir). The server
+  keeps one choice for everybody, so an open dashboard follows it;
+- add `log_path` to a single request, with the project's name or its `log_path` from the
+  list. The endpoints that take it say so.
 
-Set the active project by filesystem path. The server locates the Claude log directory automatically.
+**Parameters.** To give a filter several values, repeat it: `?provider=claude&provider=codex`.
+Agents are named as in `GET /api/providers`. A `period` ends now: `today`, `week` or `7days`,
+`month` (since the first of this month), `30days` and `all`. Not every endpoint takes all of
+them; a wrong one gets a `400` that lists the right ones.
 
-**Request body**
+**Times** are UTC. Endpoints that take `timezone_offset` (minutes east of UTC, `120` for
+Berlin in summer) group by your days instead.
 
-```json
-{"project_path": "/Users/yadkonrad/dev/myproject"}
-```
+**Costs** are in US dollars, at the list price that the model had on that day; see
+[how costs are worked out](cli-reference.md#how-costs-are-worked-out). Answers with a cost
+carry the block `"currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}`,
+which always says the same.
 
-**Response**
+**Tokens** are counted as `input`, `output`, `cache_creation` (written to the prompt cache)
+and `cache_read`.
 
-```json
-{
-  "status": "success",
-  "project_path": "/Users/yadkonrad/dev/myproject",
-  "log_path": "/Users/yadkonrad/.claude/projects/-Users-yadkonrad-dev-myproject",
-  "message": "Project set successfully. You can now view the dashboard."
-}
-```
-
-**Status codes:** `200` success; `400` missing or non-existent `project_path`;
-`404` project path exists but no Claude logs were found there.
-
----
-
-### POST /api/project-by-dir
-
-Set the active project using the Claude log directory slug (the `~/.claude/projects/<slug>` folder name).
-This is the endpoint the React UI calls when the user picks a project from the sidebar.
-
-**Request body**
+**Errors.** A `400` or `404` has the reason in `detail`, a `422` a list with the parameter at
+fault, and a `500` mostly in `error`:
 
 ```json
-{"dir_name": "-Users-yadkonrad-dev-dev-year26-jan26-staxtrace"}
+{"detail": "Invalid period 'never'. Valid: today, week, month, all, 7days, 30days"}
 ```
-
-**Response**
 
 ```json
-{
-  "status": "success",
-  "project_path": "Users/yadkonrad/dev/dev/year26/jan26/staxtrace",
-  "log_path": "/Users/yadkonrad/.claude/projects/-Users-yadkonrad-dev-dev-year26-jan26-staxtrace",
-  "log_dir_name": "-Users-yadkonrad-dev-dev-year26-jan26-staxtrace",
-  "message": "Now analyzing logs from: -Users-yadkonrad-dev-dev-year26-jan26-staxtrace"
-}
+{"detail": [{"type": "int_parsing", "loc": ["query", "page"], "msg": "Input should be a valid integer, unable to parse string as an integer", "input": "x"}]}
 ```
 
-**Status codes:** `200` success; `400` missing `dir_name` or path traversal attempt;
-`404` directory not found or contains no `.jsonl` files.
+The API belongs to the dashboard and changes with it. For output that stays the same
+between versions, use the `--json` of the [memory commands](cli-reference.md#memory).
 
----
+## All endpoints
+
+| | | |
+| --- | --- | --- |
+| GET | [`/api/projects`](#get-apiprojects) | All projects, newest first |
+| GET | [`/api/recent-projects`](#get-apirecent-projects) | The same list, only names and times |
+| GET | [`/api/providers`](#get-apiproviders) | The agents with sessions in the store |
+| GET | [`/api/global-stats`](#get-apiglobal-stats) | Totals of all projects, by day and by model |
+| GET | [`/api/project`](#get-apiproject) | The project that is chosen now |
+| POST | [`/api/project-by-dir`](#post-apiproject-by-dir) | Choose a project by its name |
+| POST | [`/api/project`](#post-apiproject) | Choose a project by its folder |
+| GET | [`/api/dashboard-data`](#get-apidashboard-data) | What the Overview tab shows |
+| GET | [`/api/stats`](#get-apistats) | The same in more detail, worked out from the messages |
+| GET | [`/api/messages`](#get-apimessages) | The messages, oldest first |
+| GET | [`/api/messages/summary`](#get-apimessagessummary) | How many messages there are, by kind and model |
+| POST | [`/api/refresh`](#post-apirefresh) | Look for new sessions now |
+| GET | [`/api/cost-data`](#get-apicost-data) | Everything the Cost tab shows for one project |
+| GET | [`/api/cost-data/by-provider`](#get-apicost-databy-provider) | Cost per agent |
+| GET | [`/api/cost-data/by-model`](#get-apicost-databy-model) | Cost per model and day |
+| GET | [`/api/commands`](#get-apicommands) | The prompts, with what each one cost |
+| GET | [`/api/commands/daily`](#get-apicommandsdaily) | Prompts per day |
+| GET | [`/api/tool-distribution`](#get-apitool-distribution) | How many prompts used how many tools |
+| GET | [`/api/interaction/{interaction_id}`](#get-apiinteractioninteraction_id) | One prompt with everything that followed |
+| GET | [`/api/jsonl-files`](#get-apijsonl-files) | The sessions of a project |
+| GET | [`/api/jsonl-content`](#get-apijsonl-content) | One session as the agent logged it |
+| GET | [`/api/sessions/compare`](#get-apisessionscompare) | Two sessions side by side |
+| GET | [`/api/context-replay/{session_id}`](#get-apicontext-replaysession_id) | How a session's context grew |
+| GET | [`/api/playback/{session_id}`](#get-apiplaybacksession_id) | What a session did, tool call by tool call |
+| GET | [`/api/playback/project/{project_slug}`](#get-apiplaybackprojectproject_slug) | The same for all sessions of a project |
+| GET | [`/api/playback/{session_id}/fs`](#get-apiplaybacksession_idfs) | The files as they were at one moment |
+| GET | [`/api/agent-teams`](#get-apiagent-teams) | Sessions that started sub-agents |
+| GET | [`/api/agent-teams/{session_id}`](#get-apiagent-teamssession_id) | One session and its sub-agents |
+| GET | [`/api/agent-teams/{session_id}/agent/{agent_session_id}`](#get-apiagent-teamssession_idagentagent_session_id) | The transcript of one sub-agent |
+| GET | [`/api/search`](#get-apisearch) | Search the messages of all projects |
+| GET | [`/api/search/stats`](#get-apisearchstats) | What the search index holds |
+| POST | [`/api/search/reindex`](#post-apisearchreindex) | Build the search index again |
+| GET | [`/api/qa`](#get-apiqa) | Search the pairs |
+| GET | [`/api/qa/{qa_id}`](#get-apiqaqa_id) | One pair |
+| GET | [`/api/qa/stats`](#get-apiqastats) | How many pairs there are |
+| POST | [`/api/qa/reindex`](#post-apiqareindex) | Collect the pairs again |
+| GET | [`/api/tags`](#get-apitags) | All tags |
+| GET | [`/api/tags/browse/{tag}`](#get-apitagsbrowsetag) | The sessions with a tag |
+| GET | [`/api/tags/session/{session_id}`](#get-apitagssessionsession_id) | The tags of a session |
+| POST | [`/api/tags/session/{session_id}`](#post-apitagssessionsession_id) | Add a tag of your own |
+| DELETE | [`/api/tags/session/{session_id}/{tag}`](#delete-apitagssessionsession_idtag) | Remove a tag of your own |
+| POST | [`/api/tags/reindex`](#post-apitagsreindex) | Find the tags again |
+| GET | [`/api/bookmarks`](#get-apibookmarks) | All bookmarks |
+| POST | [`/api/bookmarks`](#post-apibookmarks) | Add a bookmark |
+| PUT | [`/api/bookmarks/{bookmark_id}`](#put-apibookmarksbookmark_id) | Change a bookmark |
+| DELETE | [`/api/bookmarks/{bookmark_id}`](#delete-apibookmarksbookmark_id) | Delete a bookmark |
+| POST | [`/api/bookmarks/toggle`](#post-apibookmarkstoggle) | Add a bookmark, or remove it if it is there |
+| GET | [`/api/bookmarks/session/{session_id}`](#get-apibookmarkssessionsession_id) | The bookmarks of a session |
+| GET | [`/api/compare`](#get-apicompare) | Models side by side |
+| GET | [`/api/yield`](#get-apiyield) | What became of the sessions: kept, reverted or abandoned |
+| GET | [`/api/optimize`](#get-apioptimize) | Where tokens were wasted |
+| GET | [`/api/optimize/prescriptions`](#get-apioptimizeprescriptions) | Cheaper models for the same work, and a shorter CLAUDE.md |
+| POST | [`/api/optimize/claudemd-preview`](#post-apioptimizeclaudemd-preview) | What a CLAUDE.md would look like without its dead weight |
+| GET | [`/api/forks`](#get-apiforks) | Sub-agents and abandoned branches |
+| GET | [`/api/whatif`](#get-apiwhatif) | What the same tokens would have cost elsewhere |
+| GET | [`/api/benchmark`](#get-apibenchmark) | Which model did best on your own work |
+| GET | [`/api/benchmark/recommend`](#get-apibenchmarkrecommend) | Which model to take for a task |
+| GET | [`/api/patterns`](#get-apipatterns) | Errors, commands and files that keep coming back |
+| POST | [`/api/patterns/dismiss`](#post-apipatternsdismiss) | Stop hints about a pattern |
+| GET | [`/api/worktrees`](#get-apiworktrees) | Git worktrees the agents worked in |
+| POST | [`/api/worktrees/attribute`](#post-apiworktreesattribute) | Count old worktrees for their project |
+| GET | [`/api/context-budget`](#get-apicontext-budget) | How many tokens a Claude Code session starts with |
+| GET | [`/api/plan`](#get-apiplan) | Your subscription against what you used |
+| GET | [`/api/budgets`](#get-apibudgets) | Your spending limits and how close you are |
+| PUT | [`/api/budgets`](#put-apibudgets) | Set the limits |
+| DELETE | [`/api/budgets`](#delete-apibudgets) | Remove both limits |
+| GET | [`/api/export`](#get-apiexport) | Download the usage as CSV or JSON |
+| GET | [`/api/static-analysis/session/{session_id}`](#get-apistatic-analysissessionsession_id) | How a session changed the code's complexity, lint and types |
+| GET | [`/api/static-analysis/session/{session_id}/quality`](#get-apistatic-analysissessionsession_idquality) | A local model's grade for a session |
+| POST | [`/api/static-analysis/session/{session_id}/grade`](#post-apistatic-analysissessionsession_idgrade) | Grade a session again |
+| GET | [`/api/live/stats`](#get-apilivestats) | What is being spent right now |
+| GET | [`/api/live/stream`](#get-apilivestream) | The same as a stream of events |
+| GET | [`/api/health`](#get-apihealth) | Is the server up |
+| GET | [`/api/etl/status`](#get-apietlstatus) | Is the store up to date |
+| POST | [`/api/etl/backfill`](#post-apietlbackfill) | Work out the stored totals again |
+| GET | [`/api/cfg`](#get-apicfg) | All settings |
+| GET | [`/api/cfg/currencies`](#get-apicfgcurrencies) | The currencies: US dollars |
+| POST | [`/api/cfg/currency`](#post-apicfgcurrency) | Choose the currency |
+| GET | [`/api/cfg/model-aliases`](#get-apicfgmodel-aliases) | Names that a proxy gives to models |
+| POST | [`/api/cfg/model-aliases`](#post-apicfgmodel-aliases) | Add a name |
+| DELETE | [`/api/cfg/model-aliases`](#delete-apicfgmodel-aliases) | Remove a name |
+| GET | [`/api/pricing`](#get-apipricing) | The price of every model, per token |
+| GET | [`/api/pricing/doctor`](#get-apipricingdoctor) | Which of your models have no price |
+| GET | [`/api/sync/status`](#get-apisyncstatus) | Whether this machine shares its totals, and with whom |
+| GET | [`/api/sync/overview`](#get-apisyncoverview) | Totals of all your machines |
+| GET | [`/api/meta-agent/tools`](#get-apimeta-agenttools) | What the chat can look up |
+| POST | [`/api/meta-agent/chat`](#post-apimeta-agentchat) | Ask about your sessions |
+| GET | [`/ollama-api/{path}`](#get-ollama-apipath) | Your Ollama, for the chat's list of models |
+| POST | [`/api/webhooks/github`](#post-apiwebhooksgithub) | Pull requests and workflow runs of GitHub |
+| POST | [`/api/webhooks/gitlab`](#post-apiwebhooksgitlab) | Merge requests and pipelines of GitLab |
+| POST | [`/api/webhooks/ci`](#post-apiwebhooksci) | Runs of any other CI |
+
+## Projects
 
 ### GET /api/projects
 
-List all known projects from the session store with metadata. Supports sorting and pagination.
+All projects, newest first.
 
-**Query parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `include_stats` | bool | `false` | Include per-project statistics (slower) |
-| `sort_by` | string | `last_modified` | One of `last_modified`, `first_seen`, `size`, `name` |
-| `limit` | int | none | Max results to return |
-| `offset` | int | `0` | Skip this many results (for pagination) |
-| `provider` | repeated string | (none) | Repeated query param (`?provider=cursor&provider=cline`) scoping the list to those providers. Case-insensitive; empty means all. |
-
-**Response**
+| Parameter | Default | |
+| --- | --- | --- |
+| `include_stats` | `false` | adds the totals in `stats` |
+| `provider` | all | only projects this agent worked in; can be repeated |
+| `sort_by` | `last_modified` | or `first_seen`, `size`, `name` |
+| `limit`, `offset` | `500`, `0` | at most 1000 at a time |
+| `include_worktrees` | `false` | lists git worktrees one by one instead of counting them for their project |
 
 ```json
 {
   "projects": [
     {
-      "dir_name": "-Users-yadkonrad-dev-myproject",
-      "log_path": "/Users/yadkonrad/.claude/projects/-Users-yadkonrad-dev-myproject",
-      "file_count": 0,
+      "dir_name": "-Users-anna-work-reports",
+      "log_path": "",
+      "file_count": 11,
       "total_size_mb": 0.0,
-      "last_modified": 1776649168.04,
-      "first_seen": 1772585609.12,
-      "display_name": "-Users-yadkonrad-dev-myproject",
-      "in_cache": false,
-      "url_slug": "-Users-yadkonrad-dev-myproject",
-      "provider": "claude",
-      "providers": ["claude"],
-      "stats": null
+      "last_modified": 1798050726.39,
+      "first_seen": 1798050726.29,
+      "display_name": "-Users-anna-work-reports",
+      "url_slug": "-Users-anna-work-reports",
+      "stats": {
+        "total_input_tokens": 100619,
+        "total_output_tokens": 385520,
+        "total_cache_read": 32872944,
+        "total_cache_write": 1148936,
+        "total_commands": 80,
+        "avg_steps_per_command": 4.75,
+        "first_message_date": "2026-10-09T18:34:04.868Z",
+        "last_message_date": "2026-12-19T19:56:20.264Z",
+        "total_cost": 8.1851
+      },
+      "provider": "qwen",
+      "providers": ["claude"]
     }
   ],
-  "total_count": 143,
+  "total_count": 6,
+  "limit": 1,
+  "offset": 0,
   "has_more": true,
-  "cache_status": {"cached_count": 0, "total_projects": 143},
-  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0}
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
 }
 ```
 
-`provider` is the most-recent provider that ingested the slug; `providers` is the sorted list of every
-provider with a row for that slug (the schema has `UNIQUE(provider, slug)`, so one project used through both
-Claude and Cursor yields two rows that the route collapses into one card). `file_count` is the project's
-session count, summed across those provider rows. When `include_stats=true` and a non-USD currency is
-active, each `stats.total_cost` is pre-converted; other `stats` figures stay raw.
-
-**Status codes:** `200` always (errors return `500` with `{"error": "..."}`).
-
----
+`dir_name` is the project's name. `providers` are the agents that worked in it. `log_path`
+is empty when the logs lie somewhere else than in Claude Code's folder, and `stats` is
+`null` without `include_stats`. `first_seen` and `last_modified` are seconds since 1970.
 
 ### GET /api/recent-projects
 
-The 20 most recently modified projects, in a lighter shape than `/api/projects`. No query parameters.
-Unlike `/api/projects`, rows are not collapsed by slug, so a project used through two providers can appear
-twice. `file_count` is always `0` here (the store does not track a per-project file count for this view).
-
-**Response**
+The same list, only names and times.
 
 ```json
 {
   "projects": [
     {
-      "dir_name": "-Users-yadkonrad-dev-myproject",
+      "dir_name": "-Users-anna-work-reports",
       "log_path": "",
-      "last_modified": 1776649168.04,
+      "last_modified": 1798050726.39,
       "file_count": 0
     }
   ]
 }
 ```
 
-**Status codes:** `200` always. On a database error the body is `{"projects": [], "error": "..."}` with
-status `200`.
-
----
-
 ### GET /api/providers
 
-Every distinct provider in the store, with project and session counts. Powers the dashboard's provider
-filter chips. No query parameters.
-
-**Response**
+The agents with sessions in the store.
 
 ```json
-{
-  "providers": [
-    {"provider": "claude", "project_count": 180, "session_count": 1042},
-    {"provider": "cursor", "project_count": 6,   "session_count": 23}
-  ]
-}
+{"providers": [{"provider": "claude", "project_count": 6, "session_count": 52}]}
 ```
-
-Providers sort by `project_count` descending; a null provider column reports as `"unknown"`.
-
-**Status codes:** `200` success. On error the body is `{"providers": [], "error": "..."}` with status `500`.
-
----
 
 ### GET /api/global-stats
 
-Aggregated statistics across **all** projects in the store. This is the only dashboard endpoint that does not
-require a project to be selected. The Overview page calls this endpoint exclusively.
-
-See the [Data Shapes Appendix](#data-shapes-appendix) for the full field reference.
-
-**Response (abbreviated)**
+Totals of all projects, by day and by model.
 
 ```json
 {
-  "first_use_date": "2025-11-29",
-  "last_use_date": "2026-04-20",
-  "daily_token_usage": [{"date": "2025-11-29", "input": 0, "output": 0}],
-  "daily_costs": [{"date": "2025-11-29", "cost": 0.0, "by_model": {}}],
-  "models": {
-    "claude-opus-4-6": {"count": 57584, "cost": 29402.30}
-  },
-  "total_cache_read_tokens": 16328970052,
-  "total_cache_write_tokens": 1126449344,
+  "first_use_date": "2026-10-01",
+  "last_use_date": "2026-12-23",
+  "daily_token_usage": [{"date": "2026-10-01", "input": 1680, "output": 73989}],
+  "daily_costs": [{"date": "2026-10-01", "cost": 0.4651, "by_model": {"claude-haiku-5-5": 0.4651}}],
+  "models": {"claude-haiku-5-5": {"count": 502, "cost": 2.7845}},
+  "total_cache_read_tokens": 180070162,
+  "total_cache_write_tokens": 6661745,
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null},
   "config": {"max_date_range_days": 30}
 }
 ```
 
-**Status codes:** `200` success; `500` on database error.
+### GET /api/project
 
----
+The project that is chosen now.
 
-## Dashboard Data
+```json
+{
+  "status": "active",
+  "project_path": "Users/anna/code/shop",
+  "log_path": "/Users/anna/.claude/projects/-Users-anna-code-shop",
+  "log_dir_name": "-Users-anna-code-shop"
+}
+```
 
-> **Project scoping:** `/api/stats`, `/api/dashboard-data`, `/api/messages`, and `/api/messages/summary` all
-> act on the **current project** — the one most recently set via `POST /api/project-by-dir` or
-> `POST /api/project`. If no project has been selected they return `400 {"error": "No project selected"}`.
-> `/api/global-stats` (above) is the only aggregate endpoint that does not require a project.
-> `POST /api/refresh` refreshes the current project when one is selected; if no project is set it refreshes
-> **all** projects instead.
+If none is, the answer is `{"status": "no_project", "message": "No project selected"}`.
 
----
+### POST /api/project-by-dir
+
+Choose a project by its name.
+
+```json
+{
+  "status": "success",
+  "project_path": "Users/anna/code/shop",
+  "log_path": "/Users/anna/.claude/projects/-Users-anna-code-shop",
+  "log_dir_name": "-Users-anna-code-shop",
+  "message": "Now analyzing logs from: -Users-anna-code-shop"
+}
+```
+
+`404` if the store has no such project.
+
+### POST /api/project
+
+Choose a project by its folder.
+
+Finds only projects that Claude Code worked in. For all others use
+[`/api/project-by-dir`](#post-apiproject-by-dir).
+
+```json
+{"project_path": "/Users/anna/code/shop"}
+```
+
+`400` if the folder doesn't exist, `404` if Claude Code has no logs of it.
+
+## The chosen project
+
+These answer for the project that was chosen with
+[`POST /api/project-by-dir`](#post-apiproject-by-dir), and with a `400` if there is none.
+
+### GET /api/dashboard-data
+
+What the Overview tab shows.
+
+Read from stored totals, so it answers at once whatever the size of the project.
+
+| Parameter | Default | |
+| --- | --- | --- |
+| `provider`, `model` | all | can be repeated |
+| `timezone_offset` | `0` | |
+
+```json
+{
+  "statistics": {
+    "overview": {
+      "total_tokens": {
+        "input": 179653,
+        "output": 854909,
+        "cache_read": 70818399,
+        "cache_creation": 2495673
+      },
+      "total_cost": 37.2911,
+      "date_range": {"start": "2026-10-01T18:33:33.266Z", "end": "2026-12-23T15:17:12.458Z"},
+      "total_messages": 825,
+      "total_sessions": 20,
+      "message_types": {"user": 821, "assistant": 825, "tool_use": 679, "tool_result": 679}
+    },
+    "tools": {"usage_counts": {"Agent": 4, "Bash": 262}},
+    "sessions": {"count": 20},
+    "daily_stats": {
+      "2026-10-01": {
+        "messages": 74,
+        "sessions": 1,
+        "tokens": {"input": 1680, "output": 73989, "cache_creation": 202875, "cache_read": 7154267},
+        "cost": {
+          "total": 0.4651,
+          "by_model": {
+            "claude-haiku-5-5": {
+              "input_cost": 0.0005234,
+              "output_cost": 0.1153,
+              "cache_creation_cost": 0.1264,
+              "cache_read_cost": 0.2229,
+              "total_cost": 0.4651
+            }
+          }
+        }
+      }
+    },
+    "errors": {"total": 55, "rate": 0.03333, "by_category": {"Other": 55}},
+    "models": {
+      "claude-haiku-5-5": {
+        "count": 126,
+        "cost": 0.7684,
+        "input_tokens": 2762,
+        "output_tokens": 119831,
+        "cache_creation_tokens": 373222,
+        "cache_read_tokens": 11945050
+      }
+    },
+    "user_interactions": {
+      "user_commands_analyzed": 142,
+      "commands_followed_by_interruption": 0,
+      "total_tools_used": 679,
+      "total_assistant_steps": 825,
+      "interruption_rate": 0.0,
+      "avg_tools_per_command": 4.78,
+      "avg_steps_per_command": 5.81
+    },
+    "cache": {
+      "total_created": 2495673,
+      "total_read": 70818399,
+      "tokens_saved": 68322726,
+      "cost_saved_base_units": 215929327.91,
+      "break_even_achieved": true,
+      "hit_rate": 96.4
+    }
+  },
+  "providers": ["claude"],
+  "is_reindexing": false,
+  "config": {"messages_initial_load": 500, "max_date_range_days": 30},
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
+}
+```
+
+With a filter, `filtered` says which one. `errors.rate` is a share (`0.03` is 3%), and the
+rates in `user_interactions` and `cache.hit_rate` are percentages. `is_reindexing` is `true`
+while a refresh runs.
 
 ### GET /api/stats
 
-Full statistics object for the current project, computed via the pipeline
-(`classifier → enricher → aggregator`).
+The same in more detail, worked out from the messages.
 
-**Query parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `timezone_offset` | int | `0` | Minutes offset from UTC for daily bucketing |
-| `days` | int | `90` | Cap `daily_stats` to the most recent N calendar days. Pass `0` to disable the cap. |
-| `include` | repeated string | (none) | Repeated query param — return only the named top-level blocks (e.g. `?include=overview&include=models`). `currency` always passes through. |
-| `details` | bool | `false` | When `false`, strip the heaviest per-row lists (`user_interactions.command_details`, `user_interactions.tool_count_distribution`, `errors.assistant_details`, `errors.error_details`, and the top-level `session_costs` / `command_costs` / `session_efficiency` / `retry_signals` lists; `outliers` lists are capped at 10 entries). On large stores this drops the payload from ~4 MB to ~150 KB while keeping every key present (empty list/dict where stripped). Set `true` to opt back into the legacy full-body response. |
-
-**Response** — the top-level statistics dict (same as the `statistics` key in `/api/dashboard-data`).
-Key nested sections include `overview`, `tools`, `sessions`, `daily_usage`, `models`, `costs`.
+| Parameter | Default | |
+| --- | --- | --- |
+| `include` | all | only these blocks; can be repeated |
+| `days` | `90` | how many days `daily_stats` goes back; `0` for all |
+| `details` | `false` | adds the longest lists |
+| `provider` | all | can be repeated |
+| `timezone_offset` | `0` | |
 
 ```json
 {
   "overview": {
-    "project_name": "staxtrace",
-    "log_dir_name": "-Users-yadkonrad-dev-dev-year26-jan26-staxtrace",
-    "total_messages": 11341,
-    "date_range": {"start": "2026-01-30T20:58:11.193Z", "end": "2026-04-20T01:39:11.887Z"},
+    "project_name": "shop",
+    "log_dir_name": "-Users-anna-code-shop",
+    "project_path": "/Users/anna/.claude/projects/-Users-anna-code-shop",
+    "total_messages": 1650,
+    "date_range": {"start": "2026-10-01T18:32:45.694Z", "end": "2026-12-23T15:17:12.458Z"},
     "sessions": 20,
-    "message_types": {"user": 4381, "assistant": 6960},
+    "message_types": {"user": 821, "assistant": 825, "task": 4},
     "total_tokens": {
-      "input": 600390, "output": 3030862,
-      "cache_creation": 86450124, "cache_read": 1466551362
+      "input": 179653,
+      "output": 854909,
+      "cache_creation": 2495673,
+      "cache_read": 70818399
     },
-    "total_cost": 3767.61
+    "total_cost": 37.2911
   },
-  "tools": {
-    "usage_counts": {"Bash": 1296, "Read": 700, "Edit": 531},
-    "error_counts": {},
-    "error_rates": {"Bash": 0.0}
-  }
+  "sessions": {
+    "count": 20,
+    "average_duration_seconds": 3259.0791,
+    "average_messages": 82.5,
+    "sessions_with_errors": 15
+  },
+  "cache": {
+    "total_created": 2495673,
+    "total_read": 70818399,
+    "hit_rate": 96.4,
+    "efficiency": 100,
+    "tokens_saved": 68322726,
+    "cost_saved_base_units": 219307653.55,
+    "break_even_achieved": true,
+    "cache_roi": 2737.6
+  },
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
 }
 ```
 
-**Status codes:** `200` success; `400` no project selected; `404` project not in store (run `/api/refresh`).
-
----
-
-### GET /api/dashboard-data
-
-Single call for the initial dashboard load — statistics plus the first 50 messages in one round-trip. The
-heavy analytics sections live behind `/api/cost-data`, `/api/commands`, and `/api/tool-distribution`; this
-payload keeps only the summary so initial paint stays fast.
-
-**Query parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `timezone_offset` | int | `0` | Minutes offset from UTC for daily bucketing |
-| `provider` | repeated string | (none) | Scope to those providers. The current project belongs to one provider; an active filter that excludes it returns an empty payload with `filtered: true`. |
-| `model` | repeated string | (none) | Scope the top-level `models` map to these model ids |
-
-**Response**
-
-```json
-{
-  "statistics": {"overview": {"...": "..."}, "tools": {"...": "..."}},
-  "messages_page": {
-    "messages": [{"...": "..."}],
-    "total": 11341,
-    "page": 1,
-    "per_page": 50,
-    "total_pages": 227,
-    "start_index": 0,
-    "end_index": 50
-  },
-  "message_count": 11341,
-  "is_reindexing": false,
-  "config": {
-    "messages_initial_load": 50,
-    "max_date_range_days": 30
-  },
-  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0}
-}
-```
-
-When a `provider` filter excludes the active project, the response is an empty-but-shape-stable body with
-`"filtered": true` and a zeroed `messages_page`.
-
-**Status codes:** `200` success; `400` no project; `404` project not in store.
-
----
+The other blocks: `tools`, `daily_stats`, `hourly_pattern`, `errors`, `models`,
+`user_interactions`, and those of [`/api/cost-data`](#get-apicost-data).
 
 ### GET /api/messages
 
-A page of pipeline-formatted messages for the current project. Returns a paginated envelope, not a bare
-array. Default page size is 100; the maximum is 500. Earlier releases returned the full unbounded list,
-which ballooned to ~37 MB on a 26K-message project — pagination caps the worst case at ~750 KB.
+The messages, oldest first.
 
-**Query parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `page` | int | `1` | 1-indexed page number. Out-of-range values are clamped. |
-| `per_page` | int | `100` | Items per page. Clamped to `[1, 500]`. |
-| `limit` | int | none | Legacy alias — if set and `per_page` was left at its default, it caps `per_page` (also clamped to `[1, 500]`). New callers should use `page`/`per_page`. |
-| `timezone_offset` | int | `0` | UTC offset in minutes |
-| `provider` | repeated string | (none) | Scope to those providers. An active filter that excludes the project returns a shape-stable empty envelope. |
-| `model` | repeated string | (none) | Scope by model id (filtered after the store read) |
-
-**Response** — a paginated envelope.
+| Parameter | Default | |
+| --- | --- | --- |
+| `page`, `per_page` | `1`, `100` | at most 500 at a time |
+| `provider`, `model` | all | can be repeated |
 
 ```json
 {
   "messages": [
     {
-      "session_id": "020a13e5-ad60-41e5-9313-7cdf03cecf26",
+      "session_id": "00000000-0000-4000-8000-000000000001",
       "type": "user",
-      "timestamp": "2026-01-30T20:58:11.193Z",
-      "model": null,
-      "content": "What does this function do?",
+      "timestamp": "2026-10-01T18:32:45.694Z",
+      "model": "N/A",
+      "content": "The cart total ignores the discount",
       "tools": [],
       "tokens": {"input": 0, "output": 0, "cache_creation": 0, "cache_read": 0},
-      "cwd": "/Users/yadkonrad/dev/myproject",
-      "uuid": "…",
-      "parent_uuid": "…",
+      "cwd": "/Users/anna/code/shop",
+      "uuid": "00000000-0000-4000-8000-000000000002",
+      "parent_uuid": null,
       "is_sidechain": false,
       "has_tool_result": false,
       "error": false,
       "is_interruption": false,
-      "message_id": null
+      "message_id": ""
     }
   ],
-  "total": 11341,
+  "total": 1650,
   "page": 1,
-  "per_page": 100,
-  "total_pages": 114,
+  "per_page": 1,
+  "total_pages": 1650,
   "start_index": 0,
-  "end_index": 100
+  "end_index": 1
 }
 ```
 
-`type` is the enricher's record kind — `user`, `assistant`, `tool_result`, `summary`, or `compact_summary`
-(there is no `role` field). `tokens` is a nested dict. User-command messages also carry
-`interaction_tool_count`, `interaction_model`, and `interaction_assistant_steps`.
-
-**Status codes:** `200` success; `400` no project; `404` project not in store.
-
----
+`type` is `user`, `assistant`, or `task` for what a sub-agent was told. The result of a tool
+is a `user` message with `has_tool_result`. A message that no model wrote has the model `N/A`.
 
 ### GET /api/messages/summary
 
-Counts and a per-type / per-model breakdown for the current project. No query parameters.
-
-**Response**
+How many messages there are, by kind and model.
 
 ```json
 {
-  "total": 11341,
-  "total_sessions": 20,
-  "by_type": {"user": 4381, "assistant": 6960},
-  "by_model": {
-    "claude-opus-4-6": 3566,
-    "claude-opus-4-7": 1455,
-    "null": 4381
-  },
-  "total_tokens": 3631252
+  "total": 1650,
+  "by_type": {"user": 821, "assistant": 825},
+  "by_model": {"N/A": 825},
+  "total_tokens": 1034562,
+  "total_sessions": 20
 }
 ```
-
-`by_type` keys are record kinds (`user`, `assistant`, `tool_result`, …); messages with no model land under
-a `null` key. `total_sessions` is only present when the project has a `project_mart` row — that mart row
-also supplies the `total` count; otherwise `total` is the in-memory message count and `total_sessions` is
-absent. `total_tokens` sums input + output across every message.
-
-**Status codes:** `200` success; `400` no project; `404` project not in store.
-
----
 
 ### POST /api/refresh
 
-Runs an incremental ingest pass and updates the store. If a project is active, only that project is
-re-ingested. If no project is selected, all projects are refreshed.
+Look for new sessions now.
 
-**Request body** — a JSON object is required by the route signature (send `{}`); its contents are ignored.
-Omitting the body entirely fails FastAPI validation with `422`.
-
-**Response (project active)**
+Needed only when nothing follows the logs, as with `stax start --no-watcher`. The body is `{}`.
 
 ```json
 {
   "status": "success",
-  "message": "Files changed - data refreshed successfully",
-  "files_changed": true,
-  "message_count": 12,
-  "refresh_time_ms": 340
+  "message": "No changes detected - using cached data",
+  "files_changed": false,
+  "message_count": 0,
+  "refresh_time_ms": 488
 }
 ```
 
-**Response (no project — all projects)**
+## Costs
 
-```json
-{
-  "status": "success",
-  "message": "Ingested 42 new records",
-  "files_changed": true,
-  "refresh_time_ms": 1820,
-  "projects_refreshed": 42,
-  "total_projects": 42
-}
-```
-
-**Status codes:** `200` always (errors are surfaced inside the JSON body or as `500`).
-
----
-
-## Cost Analytics
-
-The Cost tab loads its heavy attribution sections from a separate endpoint so the
-initial dashboard payload stays small. All three endpoints accept an optional
-`log_path` query parameter; when omitted they fall back to the project most recently
-set via `POST /api/project-by-dir`.
+All of these take `log_path`.
 
 ### GET /api/cost-data
 
-Return only the analytics sections that were split off `/api/dashboard-data`.
+Everything the Cost tab shows for one project.
 
-**Query parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `log_path` | string | current project | Override the active project |
-| `timezone_offset` | int | `0` | UTC offset in minutes for daily bucketing |
-
-**Response** — an object keyed by the nine analytics sections. Missing sections
-default to `[]` or `{}` (never `null`).
+| Parameter | Default | |
+| --- | --- | --- |
+| `log_path` | the chosen project | |
+| `range` | `all` | or `7d`, `30d`, for the costs per tool |
+| `model` | all | can be repeated |
+| `timezone_offset` | `0` | |
 
 ```json
 {
-  "session_costs":      [{"session_id": "...", "cost": 4.21, "tokens": {}, "commands": 12, "errors": 0, "duration_s": 940}],
-  "command_costs":      [{"interaction_id": "...", "session_id": "...", "timestamp": "...", "prompt_preview": "...", "cost": 0.18, "tokens": {}, "tools_used": 3, "steps": 2, "models_used": ["..."], "had_error": false}],
-  "tool_costs":         {"Bash": {"calls": 120, "cost": 1.40}},
-  "token_composition":  {"input": 24000, "output": 96000, "cache_read": 1200, "cache_write": 800},
-  "outliers":           {"...": "..."},
-  "retry_signals":      [{"...": "..."}],
-  "session_efficiency": [{"...": "..."}],
-  "error_cost":         {"total": 0.42, "by_category": {}},
-  "trends":             {"week_over_week": {}},
-  "currency":           {"code": "USD", "symbol": "$", "rate_from_usd": 1.0}
+  "session_costs": [
+    {
+      "session_id": "00000000-0000-4000-8000-000000000003",
+      "started_at": "2026-12-23T08:56:37.944Z",
+      "ended_at": "2026-12-23T10:45:26.471Z",
+      "duration_s": 6528.527,
+      "cost": 4.5672,
+      "tokens": {"input": 1677, "output": 80301, "cache_creation": 230793, "cache_read": 9002367},
+      "messages": 162,
+      "commands": 12,
+      "errors": 7,
+      "first_prompt_preview": "Write down why we don't cache the checkout",
+      "models_used": ["claude-opus-5-6"]
+    }
+  ],
+  "command_costs": [
+    {
+      "interaction_id": "8b773edb956a360a",
+      "session_id": "00000000-0000-4000-8000-000000000004",
+      "timestamp": "2026-11-09T18:33:10.922Z",
+      "prompt_preview": "Two people can buy the last one of something",
+      "cost": 1.0957,
+      "tokens": {"input": 523, "output": 23288, "cache_creation": 105106, "cache_read": 511501},
+      "tools_used": 14,
+      "steps": 22,
+      "models_used": ["claude-opus-5-6"],
+      "had_error": true
+    }
+  ],
+  "tool_costs": {
+    "Agent": {
+      "calls": 4,
+      "calls_total": 4,
+      "input_tokens": 117,
+      "output_tokens": 2552,
+      "cache_read_tokens": 38850,
+      "cache_creation_tokens": 36889,
+      "cost": 0.2437
+    },
+    "Bash": {
+      "calls": 262,
+      "calls_total": 262,
+      "input_tokens": 121866,
+      "output_tokens": 263591,
+      "cache_read_tokens": 22903100,
+      "cache_creation_tokens": 628059,
+      "cost": 11.3365
+    }
+  },
+  "token_composition": {
+    "daily": {
+      "2026-10-01": {"input": 1680, "output": 73989, "cache_read": 7154267, "cache_creation": 202875}
+    },
+    "totals": {"input": 179653, "output": 854909, "cache_read": 70818399, "cache_creation": 2495673},
+    "per_session": {
+      "00000000-0000-4000-8000-000000000001": {
+        "input": 1680,
+        "output": 73989,
+        "cache_creation": 202875,
+        "cache_read": 7154267
+      }
+    }
+  },
+  "outliers": {
+    "high_tool_commands": [],
+    "high_step_commands": [
+      {
+        "interaction_id": "8b773edb956a360a",
+        "session_id": "00000000-0000-4000-8000-000000000004",
+        "timestamp": "2026-11-09T18:33:10.922Z",
+        "prompt_preview": "Two people can buy the last one of something",
+        "tool_count": 14,
+        "step_count": 22,
+        "cost": 1.0957
+      }
+    ]
+  },
+  "retry_signals": [
+    {
+      "interaction_id": "b0230cc70126954e",
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "timestamp": "2026-10-01T18:32:45.694Z",
+      "tool": "Bash",
+      "consecutive_failures": 1,
+      "total_invocations": 2,
+      "estimated_wasted_tokens": 658,
+      "estimated_wasted_cost": 0.000329
+    }
+  ],
+  "session_efficiency": [
+    {
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "search_ratio": 0.1311,
+      "edit_ratio": 0.2295,
+      "read_ratio": 0.2131,
+      "bash_ratio": 0.4262,
+      "idle_gap_total_s": 4976.491,
+      "idle_gap_max_s": 71.862,
+      "classification": "idle-heavy"
+    }
+  ],
+  "error_cost": {
+    "total_errors": 55,
+    "estimated_retry_tokens": 56462,
+    "estimated_retry_cost": 0.8641,
+    "errors_by_tool": {"Bash": 55},
+    "top_error_commands": [
+      {
+        "interaction_id": "5babcf5c68f44032",
+        "session_id": "00000000-0000-4000-8000-000000000001",
+        "timestamp": "2026-10-01T19:15:44.865Z",
+        "prompt_preview": "The product page takes three seconds, make it faster",
+        "tool_count": 11,
+        "step_count": 12,
+        "cost": 0.09187,
+        "error_count": 2
+      }
+    ]
+  },
+  "trends": {
+    "current_week": {
+      "cost_per_command": 0.269,
+      "errors_per_command": 0.4091,
+      "tools_per_command": 4.8409,
+      "tokens_per_command": 538404.8864,
+      "commands": 44,
+      "cost": 11.8354
+    },
+    "prior_week": {
+      "cost_per_command": 0.3105,
+      "errors_per_command": 0.8182,
+      "tools_per_command": 5.5455,
+      "tokens_per_command": 541007.0,
+      "commands": 11,
+      "cost": 3.4151
+    },
+    "delta_pct": {
+      "cost_per_command": -13.3601,
+      "errors_per_command": -50.0,
+      "tools_per_command": -12.7049,
+      "tokens_per_command": -0.481,
+      "commands": 33,
+      "cost": 246.5597
+    }
+  },
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null},
+  "tool_costs_windowed": false
 }
 ```
 
-**Status codes:** `200` success; `400` no project selected and no `log_path`;
-`404` project not in store (run `/api/refresh` first).
-
----
+- `command_costs` has the 50 dearest prompts. `GET /api/commands` pages through all of them.
+- `tool_costs` shares the cost of a reply among the tools it used.
+- `outliers` are prompts with unusually many tool calls or steps.
+- `retry_signals` are tools that failed and were used again in the same prompt.
+- `trends` compares the last seven days with the seven before.
 
 ### GET /api/cost-data/by-provider
 
-Total cost, message count, and session count grouped by provider. Powers the Cost tab's
-"Cost by provider" card.
+Cost per agent.
 
-**Query parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `period` | string | `month` | One of `today`, `week`, `month`, `all`. Unknown values return `400`. |
-| `provider` | repeated string | (none) | Narrow the rows to these providers (case-insensitive; empty means all) |
-
-**Response**
+`period` is `today`, `week`, `month` (the default) or `all`; `provider` can be repeated.
+Without a project it covers the whole store.
 
 ```json
 {
   "period": "month",
-  "rows": [
-    {"provider": "claude", "cost_usd": 412.88, "message_count": 22310, "session_count": 184},
-    {"provider": "cursor", "cost_usd": 3.07,   "message_count": 1035,  "session_count": 23}
-  ],
-  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0}
+  "rows": [{"provider": "claude", "cost_usd": 15.5883, "message_count": 346, "session_count": 8}],
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
 }
 ```
 
-`rows` sort by cost descending. `cost_usd` is pre-converted to the active currency despite the field name
-(it keeps the `_usd` suffix for backward compatibility with existing consumers). Unlike `/api/cost-data`
-this route does not require a selected project — it rolls up the whole store.
+### GET /api/cost-data/by-model
 
-**Status codes:** `200` success; `400` unknown `period`.
+Cost per model and day.
 
----
-
-### GET /api/commands
-
-Paginated, sorted slice of the project's command list. Used by the Cost tab's
-"Most expensive commands" panel; clicking a row deep-links to the corresponding
-interaction in the Messages tab.
-
-**Query parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `log_path` | string | current project | Override the active project |
-| `offset` | int | `0` | Pagination offset (clamped to ≥ 0) |
-| `limit` | int | `50` | Page size (clamped to `[1, 500]`) |
-| `sort` | string | `cost` | One of `cost`, `tokens`, `tools`, `steps`, `time`. Unknown values fall back to `cost`. |
-| `order` | string | `desc` | `desc` or `asc` |
-
-**Response**
-
-```json
-{
-  "commands": [
-    {
-      "interaction_id": "abc123...",
-      "session_id": "020a13e5-...",
-      "timestamp": "2026-04-19T12:34:56Z",
-      "prompt_preview": "How do I refactor this function?",
-      "cost": 0.42,
-      "tokens": {"input": 1200, "output": 800, "cache_read": 0, "cache_write": 0},
-      "tools_used": 3,
-      "steps": 2,
-      "models_used": ["claude-opus-4-6"],
-      "had_error": false
-    }
-  ],
-  "total": 482,
-  "offset": 0,
-  "limit": 50,
-  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0}
-}
-```
-
-When the project has no enriched dataset the body is `{"commands": [], "total": 0, "offset", "limit"}`
-(no `currency` key on that empty branch).
-
-**Status codes:** `200` success; `400` no project selected and no `log_path`;
-`404` project not in store.
-
----
-
-### GET /api/interaction/{interaction_id}
-
-Return one enriched interaction (the originating user command + every assistant
-response + every tool result between them). Lets the Messages tab deep-link to a
-specific prompt without paging through the full message list.
-
-**Path parameter:** `interaction_id` — the `interaction_id` from `/api/commands`.
-
-**Query parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `log_path` | string | current project | Override the active project |
-
-**Response** — a JSON object describing the interaction:
-
-```json
-{
-  "interaction_id": "abc123...",
-  "session_id": "020a13e5-...",
-  "start_time": "2026-04-19T12:34:56Z",
-  "end_time":   "2026-04-19T12:35:48Z",
-  "model": "claude-opus-4-6",
-  "tool_count": 3,
-  "assistant_steps": 2,
-  "is_continuation": false,
-  "tools_used": ["Bash", "Read"],
-  "has_task_tool": false,
-  "command":      {"kind": "user", "content": "...", "tokens": {}, "tools": [], "...": "..."},
-  "responses":    [{"kind": "assistant", "content": "...", "tokens": {}, "...": "..."}],
-  "tool_results": [{"kind": "tool_result", "content": "...", "...": "..."}]
-}
-```
-
-**Status codes:** `200` success; `400` no project selected and no `log_path`;
-`404` project (or interaction) not found.
-
----
-
-## Sessions
-
-### GET /api/jsonl-files
-
-Every session (JSONL file) for a project, with per-session metadata and cost estimates.
-
-**Query parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `project` | string | current project | Log directory slug to query |
-| `provider` | repeated string | (none) | Scope to those providers. If the project's provider is not in the set the response is `{"files": [], "currency": {...}}`. |
-
-**Response** — an object with a `files` array (sorted by `created` ascending) and a `currency` block.
-
-```json
-{
-  "files": [
-    {
-      "name": "020a13e5-ad60-41e5-9313-7cdf03cecf26.jsonl",
-      "path": "020a13e5-ad60-41e5-9313-7cdf03cecf26.jsonl",
-      "is_subagent": false,
-      "created": 1738274291.193,
-      "modified": 1738274291.193,
-      "size": 0,
-      "messages": 120,
-      "user_messages": 40,
-      "assistant_messages": 80,
-      "input_tokens": 24000,
-      "output_tokens": 96000,
-      "model": "claude-opus-4-6",
-      "title": "What does this function do?",
-      "tool_calls": 15,
-      "estimated_cost": 0.4812,
-      "provider": "claude"
-    }
-  ],
-  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0}
-}
-```
-
-`is_subagent` is `true` when the session id starts with `agent-`. `provider` carries the parent project's
-provider name (`claude`, `codex`, `cursor`, `cline`, …); the React UI uses it to colour the per-session
-chip. When the slug is not found in the store the route returns a bare empty array `[]` instead of the
-object form.
-
-**Status codes:** `200` success; `400` no project; `500` internal error.
-
----
-
-### GET /api/jsonl-content
-
-Return the raw parsed messages for a single session, identified by filename.
-
-**Query parameters**
-
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `file` | string | yes | Filename, e.g. `020a13e5-....jsonl` |
-| `project` | string | no | Log dir slug (defaults to current project) |
-
-**Response**
-
-```json
-{
-  "lines": [{"type": "user", "message": {"role": "user", "content": "..."}}],
-  "total_lines": 120,
-  "user_count": 40,
-  "assistant_count": 80,
-  "metadata": {
-    "session_id": "020a13e5-ad60-41e5-9313-7cdf03cecf26",
-    "file_size": 0,
-    "created": 1738274291.193,
-    "modified": 1745116760.887,
-    "first_timestamp": "2026-01-30T20:58:11.193Z",
-    "last_timestamp": "2026-04-20T01:39:20.887Z",
-    "duration_minutes": 117.6,
-    "cwd": "/Users/yadkonrad/dev/myproject"
-  }
-}
-```
-
-**Status codes:** `200` success; `400` no project or invalid `file` param;
-`404` project or session not found in store; `500` internal error.
-
----
-
-### GET /api/sessions/compare
-
-Side-by-side diff of two sessions, reusing the same `session_costs` rows the Cost
-tab consumes so cost attribution stays consistent.
-
-**Query parameters**
-
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `a` | string | yes | Baseline `session_id` |
-| `b` | string | yes | Comparison `session_id` |
-| `log_path` | string | no | Override the active project |
-
-**Response**
-
-```json
-{
-  "a":    {"session_id": "020a13e5-...", "cost": 4.21, "tokens": {}, "commands": 12, "errors": 0, "duration_s": 940},
-  "b":    {"session_id": "7f72e05c-...", "cost": 5.83, "tokens": {}, "commands": 14, "errors": 1, "duration_s": 1120},
-  "diff": {"cost": 1.62, "tokens": {}, "commands": 2, "errors": 1, "duration_s": 180},
-  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0}
-}
-```
-
-`diff` values are `b - a`. Token diffs are computed for the union of token keys
-present in either side.
-
-**Status codes:** `200` success; `400` no project selected and no `log_path`;
-`404` project or one/both `session_id`s not found; `500` internal error.
-
----
-
-## Search
-
-### GET /api/search
-
-Full-text search across all indexed Claude Code sessions using SQLite FTS5.
-Returns `503` if the search service failed to initialise on startup.
-
-**Query parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `q` | string | `""` | Search query |
-| `project` | string | none | Filter to a specific project slug |
-| `date_from` | string | none | ISO date `YYYY-MM-DD` (inclusive lower bound) |
-| `date_to` | string | none | ISO date `YYYY-MM-DD` (inclusive upper bound) |
-| `model` | string | none | Filter by model name |
-| `role` | string | none | Filter by role (`user` or `assistant`) |
-| `page` | int | `1` | Result page (1-indexed) |
-| `per_page` | int | `20` | Results per page (max 100) |
-
-**Response**
-
-```json
-{
-  "results": [
-    {
-      "id": 238980,
-      "session_id": "7f72e05c-93a2-4221-9a3b-ce5648e0b433",
-      "project": "-Users-yadkonrad-dev-myproject",
-      "role": "assistant",
-      "content": "Here is the refactored version...",
-      "timestamp": "2026-03-23T20:58:44.155Z",
-      "model": "claude-opus-4-6",
-      "tokens_input": 1,
-      "tokens_output": 176,
-      "snippet": "...Here is the <mark>refactored</mark> version..."
-    }
-  ],
-  "total": 233,
-  "page": 1,
-  "per_page": 20,
-  "total_pages": 12,
-  "query": "refactor"
-}
-```
-
-**Status codes:** `200` success; `503` search service unavailable; `500` query error.
-
----
-
-### POST /api/search/reindex
-
-Rebuild the full-text search index from all project data in the store. This is a blocking operation.
-
-**Request body** — empty object `{}`.
-
-**Response**
-
-```json
-{
-  "projects_indexed": 98,
-  "total_messages_indexed": 82759,
-  "elapsed_ms": 4230.5
-}
-```
-
-**Status codes:** `200` success; `503` search service unavailable; `500` reindex error.
-
----
-
-### GET /api/search/stats
-
-Return metadata about the search index — total message count, known models, and a per-project index log.
-
-**Response**
-
-```json
-{
-  "total_messages": 82759,
-  "total_projects": 98,
-  "models": ["claude-opus-4-6", "claude-sonnet-4-6", "claude-opus-4-7"],
-  "indexed_projects": [
-    {
-      "project": "-Users-yadkonrad-dev-myproject",
-      "indexed_at": "2026-04-02T02:48:28.332578+00:00",
-      "message_count": 13525
-    }
-  ]
-}
-```
-
-**Status codes:** `200` success; `503` search service unavailable; `500` error.
-
----
-
-## Q&A
-
-### GET /api/qa
-
-List extracted Q&A pairs with filtering and pagination. A Q&A pair is a (user question, assistant answer)
-tuple extracted from sessions. Returns `503` if the Q&A service failed to initialise.
-
-**Query parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `project` | string | none | Filter to a specific project slug |
-| `date_from` | string | none | ISO date `YYYY-MM-DD` |
-| `date_to` | string | none | ISO date `YYYY-MM-DD` |
-| `search` | string | none | Text filter applied to question and answer text |
-| `resolution_status` | string | none | One of `resolved`, `looped`, `open` |
-| `page` | int | `1` | Page number (1-indexed) |
-| `per_page` | int | `20` | Results per page (max 100) |
-
-**Response**
-
-```json
-{
-  "results": [
-    {
-      "id": "edaf6f427ec0a5de",
-      "session_id": "14b76974-d5c3-4430-b7e6-db7513bb1499",
-      "project": "-Users-yadkonrad-dev-myproject",
-      "question_text": "help me find this chrome tab plugin...",
-      "answer_text": "Let me search for the ObserverTab extension...",
-      "code_snippets": [],
-      "tools_used": [],
-      "timestamp": "2026-04-01T00:07:45.083Z",
-      "model": "claude-opus-4-6",
-      "num_attempts": 1,
-      "resolution_status": "open",
-      "loop_count": 0
-    }
-  ],
-  "total": 4986,
-  "page": 1,
-  "per_page": 20,
-  "total_pages": 250
-}
-```
-
-**Status codes:** `200` success; `503` Q&A service unavailable; `500` error.
-
----
-
-### GET /api/qa/{qa_id}
-
-Fetch a single Q&A pair by its hex ID.
-
-**Path parameter:** `qa_id` — the hex string ID from the `id` field in `/api/qa` results.
-
-**Response** — same shape as a single element from `/api/qa`'s `results` array.
-
-**Status codes:** `200` success; `404` pair not found; `503` service unavailable; `500` error.
-
----
-
-### POST /api/qa/reindex
-
-Rebuild the Q&A index by re-extracting pairs from all sessions in the store.
-
-**Request body** — empty object `{}`.
-
-**Response**
-
-```json
-{
-  "projects_indexed": 98,
-  "total_qa_indexed": 4986,
-  "elapsed_ms": 8120.3
-}
-```
-
-**Status codes:** `200` success; `503` service unavailable; `500` error.
-
----
-
-### GET /api/qa/stats
-
-Return aggregate statistics about the Q&A index, including a per-project breakdown.
-
-**Response (abbreviated)**
-
-```json
-{
-  "total_pairs": 4986,
-  "by_project": [
-    {"project": "-Users-yadkonrad-dev-myproject", "count": 1310}
-  ]
-}
-```
-
-**Status codes:** `200` success; `503` service unavailable; `500` error.
-
----
-
-## Tags
-
-### GET /api/tags
-
-Return the full tag cloud — all tags with their session counts, category, and display colour.
-Returns `503` if the tag service failed to initialise.
-
-**Response**
-
-```json
-{
-  "tags": [
-    {"name": "database", "count": 130, "category": "topic", "color": "#dd6b20"},
-    {"name": "python",   "count": 78,  "category": "language", "color": "#3572A5"},
-    {"name": "Bash",     "count": 101, "category": "tool", "color": "#718096"}
-  ],
-  "total_sessions": 144
-}
-```
-
-Tag `category` values observed: `topic`, `language`, `framework`, `tool`.
-
-**Status codes:** `200` success; `503` service unavailable; `500` error.
-
----
-
-### GET /api/tags/browse/{tag}
-
-List every session that carries a given tag.
-
-**Path parameter:** `tag` — the tag name (e.g. `python`, `debugging`).
-
-**Response**
-
-```json
-{
-  "tag": "python",
-  "sessions": [
-    {"session_id": "020a13e5-...", "project": "-Users-yadkonrad-dev-myproject"}
-  ],
-  "count": 78
-}
-```
-
-**Status codes:** `200` success; `503` service unavailable; `500` error.
-
----
-
-### GET /api/tags/session/{session_id}
-
-Return all tags attached to a specific session.
-
-**Path parameter:** `session_id` — UUID of the session.
-
-**Response** — the shape is whatever the tag service returns; typically a list of tag names.
-
-```json
-["python", "debugging", "fastapi"]
-```
-
-**Status codes:** `200` success; `503` service unavailable; `500` error.
-
----
-
-### POST /api/tags/session/{session_id}
-
-Manually add a tag to a session.
-
-**Path parameter:** `session_id` — UUID of the session.
-
-**Request body**
-
-```json
-{"tag": "my-custom-tag"}
-```
-
-**Response** — the result object returned by the tag service.
-
-```json
-{"status": "added", "tag": "my-custom-tag", "session_id": "020a13e5-..."}
-```
-
-**Status codes:** `200` success; `400` missing `tag`; `503` service unavailable; `500` error.
-
----
-
-### DELETE /api/tags/session/{session_id}/{tag}
-
-Remove a manually added tag from a session.
-
-**Path parameters:** `session_id` (UUID), `tag` (tag name).
-
-**Response** — the result object returned by the tag service.
-
-```json
-{"status": "removed", "tag": "my-custom-tag", "session_id": "020a13e5-..."}
-```
-
-**Status codes:** `200` success; `503` service unavailable; `500` error.
-
----
-
-### POST /api/tags/reindex
-
-Rebuild auto-tags for all sessions across all projects.
-
-**Request body** — empty object `{}`.
-
-**Response**
-
-```json
-{
-  "projects_indexed": 98,
-  "total_sessions_tagged": 144,
-  "elapsed_ms": 3100.8
-}
-```
-
-**Status codes:** `200` success; `503` service unavailable; `500` error.
-
----
-
-## Bookmarks
-
-### GET /api/bookmarks
-
-List all bookmarks, optionally filtered by tag and sorted.
-
-**Query parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `tag` | string | none | Filter to bookmarks carrying this tag |
-| `sort_by` | string | `created_at` | Sort field |
-
-**Response**
-
-```json
-{
-  "bookmarks": [
-    {
-      "id": "bm_abc123",
-      "session_id": "020a13e5-...",
-      "title": "Great refactor session",
-      "notes": "Shows the clean pipeline pattern",
-      "tags": ["python", "refactoring"],
-      "message_index": 42,
-      "created_at": "2026-03-01T12:00:00Z",
-      "session_first_ts": "2026-03-01T09:00:00Z",
-      "session_last_ts": "2026-03-01T11:55:00Z",
-      "session_message_count": 120
-    }
-  ]
-}
-```
-
-The `session_first_ts`, `session_last_ts`, and `session_message_count` fields are enriched from the session
-store and may be absent if the session is not in the store.
-
-**Status codes:** `200` success; `503` service unavailable; `500` error.
-
----
-
-### POST /api/bookmarks
-
-Create a new bookmark.
-
-**Request body**
-
-```json
-{
-  "session_id": "020a13e5-ad60-41e5-9313-7cdf03cecf26",
-  "title": "Great refactor session",
-  "message_index": 42,
-  "notes": "Shows the clean pipeline pattern",
-  "tags": ["python", "refactoring"]
-}
-```
-
-`session_id` is required. All other fields are optional (`title` defaults to `"Untitled bookmark"`).
-
-**Response** — the created bookmark object (same shape as one element in `GET /api/bookmarks`).
-
-**Status codes:** `201` created; `400` missing `session_id`; `503` service unavailable; `500` error.
-
----
-
-### PUT /api/bookmarks/{bookmark_id}
-
-Update a bookmark's `title`, `notes`, and/or `tags`.
-
-**Path parameter:** `bookmark_id` — the bookmark's ID string.
-
-**Request body** — all fields optional; only provided fields are updated.
-
-```json
-{
-  "title": "Updated title",
-  "notes": "New notes",
-  "tags": ["python"]
-}
-```
-
-**Response** — the updated bookmark object.
-
-**Status codes:** `200` success; `404` not found; `503` service unavailable; `500` error.
-
----
-
-### DELETE /api/bookmarks/{bookmark_id}
-
-Remove a bookmark by ID.
-
-**Response**
-
-```json
-{"status": "success", "message": "Bookmark removed"}
-```
-
-**Status codes:** `200` success; `404` not found; `503` service unavailable; `500` error.
-
----
-
-### POST /api/bookmarks/toggle
-
-Add a bookmark if the session is not already bookmarked, or remove it if it is. Useful for a
-single-click "star" button.
-
-**Request body**
-
-```json
-{
-  "session_id": "020a13e5-ad60-41e5-9313-7cdf03cecf26",
-  "title": "Interesting session",
-  "message_index": 0
-}
-```
-
-`session_id` is required. `title` and `message_index` are optional.
-
-**Response** — the result object returned by the bookmark service.
-
-```json
-{"action": "added", "bookmark": {"id": "bm_abc123", "session_id": "020a13e5-..."}}
-```
-
-or `{"action": "removed", "bookmark_id": "bm_abc123"}` when the bookmark existed.
-
-**Status codes:** `200` success; `400` missing `session_id`; `503` service unavailable; `500` error.
-
----
-
-### GET /api/bookmarks/session/{session_id}
-
-List all bookmarks attached to a specific session.
-
-**Path parameter:** `session_id` — UUID of the session.
-
-**Response**
-
-```json
-{"bookmarks": [{"id": "bm_abc123", "title": "Great session", "...": "..."}]}
-```
-
-**Status codes:** `200` success; `503` service unavailable; `500` error.
-
----
-
-## Settings
-
-These endpoints back the **Settings page** (`/settings` in the React UI) so the dashboard can
-read and write the same persistent settings that the `stax cfg` CLI manipulates.
-Writes go through the same `Settings.persist` machinery (validators run; the config file at
-`~/.stackunderflow/config.json` is the single source of truth) and invalidate the dashboard
-cache so the next `/api/dashboard-data` reflects the new values.
-
-**UI surfaces:**
-
-- `/settings` — Currency dropdown (24 common ISO codes plus an "Other" text-input branch),
-  Model aliases table (add/remove `from → to` pairs).
-- The dashboard tab bar — an **Export** button (top-right of every project tab) opens a
-  popover with format (CSV/JSON) and period (Today/7d/30d/All) controls; submit issues a
-  `GET /api/export?...` request and triggers a browser download.
-
-### GET /api/cfg
-
-Return all user-facing settings plus the currently active currency block.
-
-**Response**
-
-```json
-{
-  "settings": {
-    "currency": "EUR",
-    "model_aliases": {"openrouter/claude-opus": "claude-opus-4-6"},
-    "port": 8081,
-    "...": "..."
-  },
-  "currency": {"code": "EUR", "symbol": "€", "rate_from_usd": 0.93}
-}
-```
-
-**Status codes:** `200` always.
-
----
-
-### GET /api/cfg/currencies
-
-Return the suggested + locally cached currency codes the UI can render.
-
-**Response**
-
-```json
-{
-  "common": ["USD", "EUR", "GBP", "JPY", "..."],
-  "supported": ["USD", "AUD", "BGN", "..."],
-  "current": {"code": "EUR", "symbol": "€", "rate_from_usd": 0.93}
-}
-```
-
-`common` is the shortlist always shown in the dropdown. `supported` is whatever Frankfurter has
-published locally (cached); the file may be empty until the first conversion fetch lands.
-
-**Status codes:** `200` always.
-
----
-
-### POST /api/cfg/currency
-
-Set the active currency. Body: `{"code": "EUR"}` (or `{"currency": "EUR"}` — both are accepted).
-Codes are normalised to uppercase. Invalidates the dashboard cache so the next data fetch
-reflects the new currency.
-
-**Response**
-
-```json
-{"currency": {"code": "EUR", "symbol": "€", "rate_from_usd": 0.93}}
-```
-
-**Status codes:** `200` success; `400` if the code is not a 3-letter ISO 4217 string.
-
----
-
-### GET /api/cfg/model-aliases
-
-Return the current proxy → canonical alias map.
-
-**Response**
-
-```json
-{"aliases": {"openrouter/claude-opus": "claude-opus-4-6"}}
-```
-
-**Status codes:** `200` always.
-
----
-
-### POST /api/cfg/model-aliases
-
-Add or update one alias. Body: `{"from": "<proxy>", "to": "<canonical>"}`. Both fields must be
-non-empty strings.
-
-**Response**
-
-```json
-{"aliases": {"openrouter/claude-opus": "claude-opus-4-6", "...": "..."}}
-```
-
-**Status codes:** `200` success; `400` if either field is empty / missing.
-
----
-
-### DELETE /api/cfg/model-aliases
-
-Remove one alias. The proxy id is passed as `?from=…` (query parameter, not path) because
-alias keys often contain slashes (`openrouter/...`) which would need double-encoding to round-trip
-a path component.
-
-**Response**
-
-```json
-{"aliases": {"...": "..."}}
-```
-
-**Status codes:** `200` success; `400` if `from` is empty / missing; `404` if the alias is not present.
-
----
-
-## Misc
-
-### GET /api/health
-
-Liveness and readiness check. Reports whether each optional service initialised successfully.
-
-**Response**
-
-```json
-{
-  "status": "ok",
-  "services": {
-    "search": true,
-    "tags": true,
-    "qa": true,
-    "bookmarks": true,
-    "pricing": true
-  }
-}
-```
-
-`false` for a service means it failed to start (the corresponding `/api/<service>/*` endpoints will
-return `503`).
-
-**Status codes:** `200` always.
-
----
-
-### GET /api/pricing
-
-Return the current per-model pricing table. Data is fetched from LiteLLM and cached locally.
-
-**Response**
-
-```json
-{
-  "pricing": {
-    "claude-opus-4-6": {
-      "input_cost_per_token": 1.5e-05,
-      "output_cost_per_token": 7.5e-05,
-      "cache_creation_cost_per_token": 1.875e-05,
-      "cache_read_cost_per_token": 1.5e-06
-    }
-  },
-  "source": "litellm",
-  "timestamp": "2026-04-20T01:39:47.194182+00:00",
-  "is_stale": false
-}
-```
-
-**Status codes:** `200` success; `503` service unavailable; `500` error.
-
----
-
-### POST /api/pricing/refresh
-
-Force a re-fetch of pricing data from LiteLLM, bypassing the local cache.
-
-**Request body** — empty object `{}`.
-
-**Response**
-
-```json
-{"status": "success", "message": "Pricing updated successfully"}
-```
-
-**Status codes:** `200` success; `500` fetch failed or service error; `503` service unavailable.
-
----
-
-### GET /api/pricing/doctor
-
-Read-only pricing-health report — the same payload `stax pricing doctor` renders, assembled by
-the shared `assemble_pricing_health` function so the CLI and HTTP surfaces never disagree. Only `SELECT`
-queries; no writes, no network.
-
-**Query parameters**
-
-| Param | Type | Required | Description |
-|-------|------|----------|-------------|
-| `stale_days` | int | no | Overlay-cache age (days) past which rates are reported stale. Default `7`. |
-| `limit` | int | no | Max entries per model list; full counts stay in `summary`. Default `50`. |
-
-**Response**
-
-```json
-{
-  "stale_days": 7,
-  "ok": true,
-  "summary": {
-    "total_events": 228311,
-    "total_cost_usd": 7421.03,
-    "unpriced_model_count": 2,
-    "billable_unpriced_model_count": 0,
-    "unknown_cost_source_model_count": 2,
-    "unknown_nonzero_cost_rows": 0,
-    "estimated_unpriced_exposure_usd": 12.41,
-    "rate_cache_stale": false
-  },
-  "unpriced_models": [ { "provider": "...", "model": "...", "events": 0, "billable": false, "estimated_delta_usd": 0.0 } ],
-  "unknown_cost_source": [ { "...": "per-model rollup of cost_source='unknown' rows" } ],
-  "rate_freshness": { "age_days": 2, "stale_days_threshold": 7, "stale": false }
-}
-```
-
-`ok` reflects hard defects only: a billable row referencing an unresolvable model, or an `unknown` row
-carrying a nonzero cost. Unpriced exotic models correctly stamped `unknown` (⇒ $0) and a stale overlay are
-warnings, not failures. Both model lists are sorted by estimated dollar exposure descending and truncated
-to `limit`. A fresh-install store returns an empty, `ok`-true payload.
-
-**Status codes:** `200` always (including the fresh-install case).
-
----
-
-### /ollama-api/{path}
-
-Pass-through proxy to a local Ollama instance at `http://localhost:11434/api/{path}`. Accepts `GET`, `POST`,
-`PUT`, and `DELETE`; the request body and most headers are forwarded verbatim, and chunked responses are
-streamed back. This is what the chat sidebar's model discovery and any in-app Ollama feature talk to so the
-browser never has to reach `localhost:11434` directly. (The meta-agent chat route calls Ollama server-side
-and separately honours `STACKUNDERFLOW_OLLAMA_URL`; this proxy is always local.)
-
-**Status codes:** mirrors whatever Ollama returns; `502` with `{"error": "Ollama not available"}` when the
-local instance is unreachable.
-
-The static-asset routes `GET /favicon.ico` and `GET /assets/{path}` are also served by this module; they
-return files, not JSON, and are not part of the data API.
-
----
-
-## Data Shapes Appendix
-
-### Global Stats shape (`GET /api/global-stats`)
-
-This endpoint is the primary data source for the Overview page. The authoritative implementation is in
-`python-legacy: store/queries.py:get_global_stats()`. The `config` key is appended by the route handler.
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `first_use_date` | string | ISO date `YYYY-MM-DD` of the earliest message in the store |
-| `last_use_date` | string | ISO date `YYYY-MM-DD` of the most recent message |
-| `daily_token_usage` | array | Per-day `{date, input, output}` token totals across all projects |
-| `daily_costs` | array | Per-day `{date, cost, by_model}` cost rollup; `by_model` maps model name to cost float |
-| `models` | object | Map of model name to `{count, cost}` across all time |
-| `total_cache_read_tokens` | int | Sum of `cache_read_tokens` across every message in the store |
-| `total_cache_write_tokens` | int | Sum of `cache_create_tokens` across every message in the store |
-| `config` | object | Server config values surfaced to the UI; currently `{max_date_range_days}` |
-
-**`daily_token_usage` element**
-
-```json
-{"date": "2026-03-23", "input": 24000, "output": 96000}
-```
-
-**`daily_costs` element**
-
-```json
-{
-  "date": "2026-03-23",
-  "cost": 1.44,
-  "by_model": {
-    "claude-opus-4-6": 1.20,
-    "claude-sonnet-4-6": 0.24
-  }
-}
-```
-
-**`models` entry**
-
-```json
-{
-  "claude-opus-4-6": {"count": 57584, "cost": 29402.30}
-}
-```
-
-`count` is the number of messages attributed to the model; `cost` is the cumulative USD cost computed
-using the pricing table.
-
-
-## Export
-
-### GET /api/export
-
-Stream a downloadable CSV or JSON file of cross-project usage data.
-Same surface as the `stax export` CLI — both share a single
-internal helper.
-
-**Query parameters**
-
-| Name       | Type                                        | Required | Description |
-|------------|---------------------------------------------|----------|-------------|
-| `format`   | `csv \| json`                               | yes      | Output format. |
-| `period`   | `today \| week \| month \| all`             | no       | Single window. Omit for a multi-period rollup (today + last 7 days + last 30 days) in one document. |
-| `provider` | string                                      | no       | Filter by provider (`claude`, `codex`, etc.). |
-| `project`  | string (repeatable)                         | no       | Include only this project slug. |
-| `exclude`  | string (repeatable)                         | no       | Exclude this project slug. |
-
-**Response headers**
-
-- `Content-Type`: `text/csv` or `application/json`
-- `Content-Disposition`: `attachment; filename="stackunderflow-export-<period>-<YYYY-MM-DD>.<ext>"`
-- `X-Suggested-Filename`: same filename, surfaced for fetch/blob clients
-  that do not parse `Content-Disposition`.
-
-**Body**
-
-For `format=csv` the body is a multi-section CSV: one daily-rows block
-plus one activity block per period. For `format=json` the body is a
-period dict (with `--period`) or a `{today, last_7d, last_30d}` rollup
-(without). See the CLI reference for the full schema.
-
----
-
-## Compare
-
-### GET /api/compare
-
-Per-model side-by-side comparison over a window. Same surface as the `stax compare` CLI — both
-call `stackunderflow.services.compare.build_compare_payload`.
-
-**Query parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `period` | string | `month` | Window: `today`, `week`, `month`, or `all`. Unknown values return `400`. |
-| `project` | repeated string | (none) | Restrict to these project slugs |
-| `provider` | string | (none) | Filter by provider id (`claude`, `codex`, `cursor`, …) |
-
-**Response**
+`period` as above. Without a project it covers the whole store.
 
 ```json
 {
   "period": "month",
   "models": [
     {
-      "model": "claude-opus-4-6",
-      "provider": "claude",
-      "sessions": 12,
-      "calls": 480,
-      "one_shot_pct": 0.167,
-      "retry_rate": 2.33,
-      "cache_hit_rate": 0.924,
-      "cost_per_call": 0.021,
-      "cost_per_session": 0.84,
-      "total_cost": 10.07,
-      "total_tokens": 4120000
+      "model": "claude-opus-5-6",
+      "total_cost": 14.852,
+      "daily": [{"date": "2026-12-04", "cost_usd": 1.056, "message_count": 22}]
     }
   ],
-  "generated": 1746125443.117
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
 }
 ```
 
-`models` sorts by `total_cost` descending; an empty store yields `"models": []`. `generated` is a Unix
-epoch float. Per-row fields:
+### GET /api/commands
 
-- `one_shot_pct` — fraction of sessions where the user prompted once, the assistant answered once, and that
-  was it (range 0.0–1.0).
-- `retry_rate` — `(assistant_messages / sessions) - 1`, the average number of extra assistant turns per
-  session.
-- `cache_hit_rate` — `cache_read / (cache_read + cache_create)` (range 0.0–1.0).
-- `cost_per_call`, `cost_per_session`, `total_cost` are raw USD. This route does not pre-convert to the
-  active currency and emits no `currency` block.
+The prompts, with what each one cost.
 
-**Status codes:** `200` success; `400` unknown `period`.
-
----
-
-## Yield
-
-### GET /api/yield
-
-Productive vs reverted vs abandoned breakdown for the sessions in a window. Same surface as
-`stax yield`.
-
-**Query parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `period` | string | `month` | One of `today`, `week`, `month`, `all`, `7days`, `30days`. Unknown values return `400`. (`week` is an alias for `7days`.) |
-| `project` | repeated string | (none) | Filter to one or more project slugs |
-
-**Response**
+| Parameter | Default | |
+| --- | --- | --- |
+| `log_path` | the chosen project | |
+| `sort` | `cost` | or `tokens`, `tools`, `steps`, `time` |
+| `order` | `desc` | or `asc` |
+| `limit`, `offset` | `50`, `0` | at most 500 at a time |
+| `provider`, `model` | all | can be repeated |
 
 ```json
 {
-  "period": "month",
-  "summary": {
-    "productive": 42,
-    "reverted": 3,
-    "abandoned": 18,
-    "no_repo": 5,
-    "total": 68,
-    "productive_cost": 124.55,
-    "reverted_cost": 9.12,
-    "abandoned_cost": 47.30,
-    "no_repo_cost": 0.42,
-    "total_cost": 181.39
-  },
-  "entries": [
+  "commands": [
     {
-      "session_id": "ada0010e-f34f-4db5-9025-caa4a0db2b6a",
-      "project_slug": "-Users-you-dev-myproj",
-      "cwd": "/Users/you/dev/myproj",
-      "started_at": "2026-04-25T14:02:11+00:00",
-      "cost_usd": 12.43,
-      "classification": "productive",
-      "follow_commit_sha": "abc123def4567...",
-      "follow_commit_msg": "feat: add yield route",
-      "follow_commit_age_hours": 1.8
+      "interaction_id": "8b773edb956a360a",
+      "session_id": "00000000-0000-4000-8000-000000000004",
+      "timestamp": "2026-11-09T18:33:10.922Z",
+      "prompt_preview": "Two people can buy the last one of something",
+      "cost": 1.0957,
+      "tokens": {"input": 523, "output": 23288, "cache_creation": 105106, "cache_read": 511501},
+      "tools_used": 14,
+      "steps": 22,
+      "models_used": ["claude-opus-5-6"],
+      "had_error": true
     }
   ],
-  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0},
-  "warning": "Yield is correlated by time, not by content. ..."
+  "total": 142,
+  "offset": 0,
+  "limit": 1,
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
 }
 ```
 
-`entries` sorts by `cost_usd` descending. `classification` is one of `productive`, `reverted`,
-`abandoned`, `no_repo`. The `*_cost` fields in `summary` and each entry's `cost_usd` are pre-converted to
-the active currency (USD by default). The `warning` field always carries the heuristic caveat — frontend
-consumers should render it inline so users read the breakdown as a smoke signal, not an audit.
+A prompt is what the user typed, or a slash command that the model answers. Text that a
+program or another agent writes in the user's name isn't one. A prompt costs what the replies
+to it cost, up to the next prompt of the session. `steps` are the replies, `had_error` says
+that a tool failed on the way.
 
-**Status codes:** `200` success; `400` unknown `period`.
+What a session did in which nobody typed anything, such as a teammate's, isn't in this list.
+`GET /api/jsonl-files` has it.
 
-**Heuristic warning.** Yield correlates sessions with commits by time, not by content. A commit landing
-within 24h of a session start is credited to that session even if it was about something else. Multiple
-sessions in the same repo on the same day share follow-up commit attribution. See the CLI reference for the
-per-class definitions.
+### GET /api/commands/daily
 
----
+Prompts per day.
 
-## Plan
-
-### GET /api/plan
-
-Active plan + current usage against budget + burn-projector v2 forecast.
-Same payload as `stax plan show --format json`; see the CLI
-reference's "Plan Budget Commands" section for the field-by-field
-semantics. Status banding (`ok` / `warn` / `over`) is computed
-identically to the CLI.
-
-**Query parameters** — none.
-
-**Response (no plan configured)**
+Without a project it covers the whole store, and `scope` is `global`.
 
 ```json
-{
-  "plan": null,
-  "usage": null,
-  "projection": null,
-  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0}
-}
+{"daily": [{"date": "2026-10-01", "commands": 13}], "total": 142, "scope": "project"}
 ```
-
-When no plan is set, `plan` / `usage` / `projection` are all `null` so
-the frontend can render an "add a plan" CTA without parsing fields.
-
-**Response (plan configured)**
-
-```json
-{
-  "plan": {
-    "name": "claude-pro",
-    "monthly_usd": 20.0,
-    "reset_day": 1
-  },
-  "usage": {
-    "used": 12.50,
-    "budget": 20.00,
-    "remaining": 7.50,
-    "pct": 62.5,
-    "projected": 32.29,
-    "status": "ok",
-    "period_start": "2026-05-01",
-    "period_end": "2026-05-31",
-    "days_so_far": 12,
-    "days_in_period": 31
-  },
-  "projection": {
-    "projected_month_end_usd": 32.29,
-    "projection_method": "weighted-7d",
-    "daily_burn_usd": 1.04,
-    "days_to_limit": 7,
-    "thresholds": [50, 75, 90],
-    "crossed_threshold": 50,
-    "alert": "Crossed 50% of plan budget"
-  },
-  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0}
-}
-```
-
-**Field notes**
-
-- `plan.monthly_usd` — canonical USD amount the user signed up for.
-  Always in USD regardless of the active currency, because it's the
-  user's contract amount.
-- `usage.used`, `usage.budget`, `usage.remaining`, `usage.projected`
-  are pre-converted to the active currency via `currency.rate_from_usd`
-  (same convention as `/api/cost-data` and `/api/yield`).
-- `usage.pct` is dimensionless and computed pre-conversion so the
-  status banding (`pct < 80 → ok`, `80 ≤ pct ≤ 100 → warn`,
-  `pct > 100 → over`) is identical across currencies.
-- `usage.projected` is the legacy linear extrapolation kept for
-  backward compat; the burn-projector v2 number lives under
-  `projection.projected_month_end_usd` (which can use a smarter
-  weighted-7d average — see below).
-- `projection.projection_method` is `"weighted-7d"` once the period
-  has accumulated at least 3 non-zero daily samples (the weighted
-  average decays at 0.85/day so recent activity dominates), else
-  `"linear"`. Auto-falls back to `"linear"` when the recent 7-day
-  window collapses to $0 against an otherwise non-empty period
-  (stale-store case) so the forecast doesn't silently zero out.
-- `projection.daily_burn_usd` and `projection.projected_month_end_usd`
-  are pre-converted to the active currency, same as the `usage.*`
-  fields. `thresholds` / `crossed_threshold` / `days_to_limit` /
-  `projection_method` are dimensionless.
-- `projection.crossed_threshold` is the highest configured threshold
-  the user has met or exceeded (or `null`). `projection.alert` is a
-  human-readable banner string (or `null`); the "projected to overrun"
-  message supersedes a threshold-crossed message when the forecast
-  exceeds the budget before the period ends.
-- `projection.thresholds` echoes the active alert ladder (default
-  `[50, 75, 90]`; configurable via `stax plan thresholds set`).
-- `currency` is always present on both branches.
-
-**Status codes:** `200` always.
-
----
-
-## Forks
-
-### GET /api/forks
-
-Fork / sidechain economics: the cost and token share that went to subagent (sidechain) messages, plus the
-fork points where a conversation branched and one path was abandoned — priced from the message DAG that
-`is_sidechain` + `parent_uuid` capture.
-
-**Query parameters**
-
-| Param | Type | Required | Description |
-|-------|------|----------|-------------|
-| `period` | string | no | `today` \| `week` \| `month` \| `30days` \| `all` (default `all`; `week` = `7days`) |
-| `log_path` | string | no | Project log path; defaults to the active project, or whole-store when none is selected |
-
-**Response** — `{period, scope, report, currency, warning}`. `report` carries the fork analysis with every
-dollar figure pre-converted to the active currency (`sidechain_cost_usd`, `total_cost_usd`,
-`abandoned_cost_usd`, and per-branch `cost_usd` on `abandoned_branches`). `warning` is a fixed caveat
-string: branch abandonment is inferred from the DAG, so edits, retries, and tool re-runs can look like
-abandoned branches — treat the list as a signal to review, not a verdict.
-
-**Status codes:** `200` success; `400` invalid `period`.
-
----
-
-## What-If Repricing
-
-### GET /api/whatif
-
-Reprice the project's (or store's) total token workload across candidate provider/model rate cards —
-"what would this workload have cost on X?".
-
-**Query parameters**
-
-| Param | Type | Required | Description |
-|-------|------|----------|-------------|
-| `log_path` | string | no | Project log path; defaults to the active project, or whole-store when none is selected |
-
-**Response**
-
-```json
-{
-  "tokens": {"input": 0, "output": 0, "cache_read": 0, "cache_create": 0, "total": 0},
-  "actual": {"cost_usd": 0.0, "models": ["..."]},
-  "candidates": [
-    {"provider": "...", "model": "...", "label": "...",
-     "cost_usd": 0.0, "delta_usd": 0.0, "delta_pct": 0.0}
-  ],
-  "cheapest": {"...": "the first (lowest-cost) candidate row, or null"},
-  "scope": "project",
-  "project_slug": "-Users-you-dev-app",
-  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0}
-}
-```
-
-`candidates` is sorted cheapest first. `delta_usd` is `cost_usd - actual.cost_usd` (negative = the
-candidate would have been cheaper); `delta_pct` is `null` when there is no actual spend to compare
-against. `scope` is `"project"` or `"all"`; `project_slug` is `null` for whole-store. Dollar figures are
-pre-converted to the active currency. Read-only — `SELECT` queries only.
-
-**Status codes:** `200` always.
-
----
-
-## Budgets
-
-Spend budgets (a monthly and/or daily USD ceiling) persisted in `~/.stackunderflow/config.json` — no DB
-migration. Spend is summed across the **whole store** (a budget caps everything, not one project),
-bucketed on the caller's local day via `timezone_offset` (minutes east of UTC) so the boundaries line up
-with the Cost and Live tabs. All three endpoints return the same shape.
-
-### GET /api/budgets
-
-**Query parameters:** `timezone_offset` (int, optional, default `0`).
-
-**Response**
-
-```json
-{
-  "budget": {"monthly_usd": 500.0, "daily_usd": null},
-  "status": {
-    "monthly": {"budget": 500.0, "used": 311.9, "remaining": 188.1, "pct": 62.4, "status": "under"},
-    "daily": null,
-    "projected_month_end": 540.12,
-    "projection_overruns": true,
-    "models": ["claude-opus-4-6", "..."]
-  },
-  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0}
-}
-```
-
-A leg (`monthly` / `daily`) is `null` when its ceiling is unset; when **no** budget is set at all,
-`status` is `null` and both `budget` legs are `null` (the UI renders an "add a budget" CTA). The
-projection fields are `null` without a monthly ceiling. Dollar fields inside `status` are pre-converted
-to the active currency.
-
-### PUT /api/budgets
-
-**Request body** — `{"monthly_usd": 500}`, `{"daily_usd": 25}`, or both. Each leg is independent: a
-positive number sets that ceiling, an explicit `null` clears it, and an omitted field leaves it
-untouched.
-
-**Response** — the refreshed `GET` shape.
-
-**Status codes:** `200` success; `422` non-positive amount (or body validation failure).
-
-### DELETE /api/budgets
-
-Clears both ceilings. **Response** — the now-empty `GET` shape. **Status codes:** `200` always.
-
----
-
-## Optimize
-
-### GET /api/optimize
-
-Run waste-detection (legacy looped Q&A heuristic) and structural-pattern
-findings (CLAUDE.md bloat, unused MCP, ghost agents, junk reads, cache
-thrash, oversized bash output, exploration-only sessions) over a period.
-Same surface as `stax optimize`.
-
-**Query parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `period` | string | `30days` | One of `today`, `7days`, `30days`, `month`, `all`. Unknown values return 400. |
-| `project` | string (repeatable) | — | Narrow project scope to these slugs |
-| `exclude` | string (repeatable) | — | Drop these project slugs |
-| `force` | bool | `false` | Bypass the in-process response cache for this call. The result is still written back to the cache. |
-
-**Response**
-
-```json
-{
-  "scope": "this month (May 2026)",
-  "waste": [
-    {
-      "project": "-Users-yadkonrad-dev-myproject",
-      "looped_pairs": 7,
-      "sample_questions": ["why did the test fail again", "..."]
-    }
-  ],
-  "patterns": [
-    {
-      "pattern_id": "unused_mcp_servers",
-      "severity": "high",
-      "title": "6 unused MCP server(s)",
-      "description": "6 MCP server(s) registered but no tool calls observed in the last 30 days.",
-      "affected_count": 6,
-      "suggested_fix": "Remove unused MCP server entries from ~/.claude.json — every server adds tool definitions to each request's context.",
-      "estimated_waste_tokens": null,
-      "details": {
-        "unused_servers": ["apple-calendar", "tavily", "..."],
-        "registered_total": 6,
-        "lookback_days": 30
-      }
-    }
-  ],
-  "warnings": [
-    {
-      "code": "mart_empty",
-      "level": "info",
-      "message": "message_tool_mart is empty — optimize detectors are running on the raw messages table and will be slower. Backfill via the ETL pipeline for the fast path."
-    }
-  ],
-  "cache": "miss"
-}
-```
-
-**Field notes (new)**
-
-- `warnings` — list of advisory hints. Currently the only emitted code
-  is `mart_empty`, raised when `message_tool_mart` has no rows so the
-  detectors are running the slow raw-`messages` fallback path.
-- `cache` — `"hit"` when the response came from the in-process cache,
-  `"miss"` on a fresh compute. The cache is keyed on
-  `(period, project, exclude, store.db mtime)` and self-invalidates
-  whenever an ingest run bumps the store mtime; `/api/refresh` also
-  drops it eagerly.
-
-**Field notes**
-
-- `scope` — human-readable label for the resolved period (e.g.
-  `"this month (May 2026)"`, `"last 7 days"`, `"all time"`).
-- `waste` — legacy Q&A loop heuristic. List of
-  `{project, looped_pairs, sample_questions}` with at most 3 sample
-  question strings each. Empty when no looped pairs are present.
-- `patterns` — list of `Finding` dicts emitted by the structural
-  detectors in `python-legacy: reports/optimize.py`. Each finding has:
-  `pattern_id` (one of `bloated_claude_md`, `unused_mcp_servers`,
-  `ghost_agents`, `low_read_edit_ratio`, `junk_reads`, `cache_overhead`,
-  `bash_output_limits`), `severity` (`high` | `medium` | `low`),
-  `title`, `description`, `affected_count`, `suggested_fix`,
-  `estimated_waste_tokens` (int or null when not applicable), and a
-  `details` dict whose keys vary by pattern. Sorted by severity desc,
-  then by `estimated_waste_tokens` desc.
-
-**Status codes:** `200` success; `400` unknown `period`
-(message lists the valid values).
-
----
-
-## Context Budget
-
-### GET /api/context-budget
-
-Per-session "context tax" estimator — system prompt, registered MCP
-servers, available skills, agent definitions, memory files. Same payload
-as `stax context-budget --format json`. The estimator walks
-visible config files defensively: any missing file contributes a
-zero-token slice rather than raising.
-
-**Query parameters**
-
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `project` | string | no | Project slug (the `url_slug` from `/api/projects`). When omitted, the **global** budget (`~/.claude` only — system prompt, global CLAUDE.md, registered MCP servers, every `~/.claude/skills/*/SKILL.md`) is returned. |
-
-**Response**
-
-```json
-{
-  "total_tokens": 19399,
-  "slices": [
-    {"name": "system_prompt", "tokens": 3000, "source_path": null},
-    {"name": "memory:global_CLAUDE.md", "tokens": 401, "source_path": "/Users/you/.claude/CLAUDE.md"},
-    {"name": "mcp:apple-calendar", "tokens": 400, "source_path": "/Users/you/.claude.json"},
-    {"name": "skill:anti-slop-guide", "tokens": 5856, "source_path": "/Users/you/.claude/skills/anti-slop-guide/SKILL.md"}
-  ],
-  "cost_per_session_usd": 0.058197,
-  "estimated_monthly_cost_usd": 5.8197,
-  "heuristic": "len(text) // 4; per-MCP-server 200 + 50/tool"
-}
-```
-
-**Field notes**
-
-- `total_tokens` — sum of `tokens` across every slice.
-- `slices` — list of `ContextSlice` dicts. `name` follows
-  `<kind>:<id>` for kinds `mcp`, `skill`, `agent`, `memory`; the
-  system prompt slice is named `system_prompt` with `source_path: null`.
-  `tokens` is `len(text) // 4` (rounded down — see `heuristic`).
-  `source_path` is the absolute path of the file that produced the
-  slice, or `null` for synthetic slices.
-- `cost_per_session_usd` — `total_tokens × current Anthropic Sonnet
-  input rate`. USD; not pre-converted to the active currency.
-- `estimated_monthly_cost_usd` — `cost_per_session_usd × 100`
-  (a flat 100-sessions/mo assumption). USD.
-- `heuristic` — the approximation string baked into every payload so
-  consumers know the numbers are advisory.
-
-When `project` points to a slug that exists in the store but whose
-on-disk path is gone, the global-budget shape is returned as a
-fallback (the project-CLAUDE.md slice silently contributes zero).
-
-**Status codes:** `200` success; `404` unknown project slug
-(`{"detail": "Unknown project slug: <slug>"}`).
-
----
-
-## ETL Pipeline
-
-### GET /api/etl/status
-
-Live snapshot of the ETL pipeline — watcher state, mart watermarks vs
-the max event id, per-provider event counts, and a coarse `health` enum
-so the dashboard can render a status badge with one fetch.
-
-Designed to be cheap (<50ms against a 200K-event store): every count
-is a `SELECT COUNT(*)` on an indexed column, every per-mart watermark
-is a primary-key lookup. Safe to poll from a UI status pill.
-
-**Query parameters**
-
-None.
-
-**Response**
-
-```json
-{
-  "watcher": {
-    "enabled": true,
-    "running": true,
-    "last_refresh_ts": "2026-05-06T08:24:11+00:00",
-    "seconds_since_refresh": 7,
-    "events_in_last_cycle": 12,
-    "lock_held_by": 48213
-  },
-  "marts": {
-    "daily":        {"watermark": 228311, "row_count": 4521, "last_refresh_ts": "..."},
-    "session":      {"watermark": 228311, "row_count": 1106, "last_refresh_ts": "..."},
-    "project":      {"watermark": 228311, "row_count": 188,  "last_refresh_ts": "..."},
-    "provider_day": {"watermark": 228311, "row_count": 312,  "last_refresh_ts": "..."},
-    "model_day":    {"watermark": 228311, "row_count": 482,  "last_refresh_ts": "..."}
-  },
-  "events": {
-    "total": 228311,
-    "max_id": 228311,
-    "by_provider": {"claude": 225245, "codex": 1171, "cursor": 1035, "cline": 860},
-    "by_cost_source": {"rate_card": 226000, "estimated": 2311}
-  },
-  "lag_seconds": 0,
-  "health": "live",
-  "current_job": {
-    "job_id": "3f9a1c2e8b7d4a6f9e0c1b2a3d4e5f60",
-    "started_at": "2026-05-06T08:23:54+00:00",
-    "force": false,
-    "status": "running"
-  },
-  "last_job": null
-}
-```
-
-**Field reference**
-
-| Field | Type | Description |
-|---|---|---|
-| `watcher.enabled` | bool | False iff `STACKUNDERFLOW_DISABLE_WATCHER=1` is set in the environment |
-| `watcher.running` | bool \| `"unknown"` | True iff the watcher's daemon thread is alive. `"unknown"` when the route is called outside the live FastAPI process (e.g. the CLI) — there's no way to introspect a thread that lives elsewhere |
-| `watcher.last_refresh_ts` | string \| null | ISO 8601 UTC timestamp of the most recent watcher cycle; null until the watcher publishes a refresh stamp |
-| `watcher.seconds_since_refresh` | int \| null | Seconds elapsed since `last_refresh_ts`. Drives the `health=syncing` rule |
-| `watcher.events_in_last_cycle` | int \| null | Number of events written in the most recent watcher cycle |
-| `watcher.lock_held_by` | int \| null | PID of the process currently holding the watcher lock; `null` when no lock is held or when the lock file is missing |
-| `marts.<name>.watermark` | int | The `last_event_id` the mart has caught up to. `0` until the mart has refreshed once |
-| `marts.<name>.row_count` | int | `SELECT COUNT(*)` against the underlying mart table |
-| `marts.<name>.last_refresh_ts` | string \| null | ISO 8601 UTC timestamp of the most recent mart refresh; null until the mart has refreshed once |
-| `events.total` | int | `COUNT(*) FROM usage_events` |
-| `events.max_id` | int | `MAX(id) FROM usage_events`; `0` on an empty store |
-| `events.by_provider` | object | `{provider: count}` over every row in `usage_events` |
-| `events.by_cost_source` | object | `{cost_source: count}` over every row in `usage_events`. The two values today are `rate_card` (priced from a published rate table) and `estimated` (priced from a heuristic when source data lacks per-token counts) |
-| `lag_seconds` | int | `max(0, max_event_id - min(mart watermarks))`. The spec key is `lag_seconds`; the unit is "events behind", not seconds — kept under the spec key to match the wave-4C contract |
-| `health` | enum | `"live"` (zero lag or empty store) / `"syncing"` (lag > 0 and a refresh in the last 10s) / `"stale"` (any mart > 100 events behind, watcher alive) / `"error"` (any mart > 100 events behind **and** watcher `running=false`, **or** the most recent backfill failed within its retention window) |
-| `current_job` | object \| null | The in-process backfill slot while a job runs: `{job_id, started_at, force, status}` (`status` is `"running"`); `null` when no backfill is running |
-| `last_job` | object \| null | The most recently finished backfill: `{job_id, started_at, completed_at, force, status, error}` where `status` is `"complete"` or `"failed"` and `error` is set only on failure; `null` until a backfill has finished |
-
-The `marts` block has five entries — `daily`, `session`, `project`, `provider_day`, `model_day`. The store
-holds additional mart tables (`tool`, `command`, `message_tool`), but the status route reports only these
-five. `current_job` and `last_job` are in-process slots — they can change between back-to-back calls with no
-database activity.
-
-**Status codes:** `200` success on every call (the route never 4xx/5xxs
-on a missing watcher or empty store — the response degrades gracefully
-to `running="unknown"` and zero counts so a status pill in the UI is
-never blocked by an in-flight bring-up).
-
----
-
-### POST /api/etl/backfill
-
-Kick off an ETL backfill in the background. Equivalent to running
-`stax etl backfill` from the CLI, but non-blocking — the route
-returns immediately with a job identifier and the caller polls
-`GET /api/etl/status` (`current_job` block) to track progress. Powers the
-"Backfill now" button on the Settings page.
-
-**Request body** — optional. `{"force": true}` requests a full rebuild; the default (`{}` or no body) is
-an incremental backfill.
-
-**Response (202 Accepted — backfill scheduled)**
-
-```json
-{
-  "job_id": "3f9a1c2e8b7d4a6f9e0c1b2a3d4e5f60",
-  "started_at": "2026-05-06T08:23:54+00:00"
-}
-```
-
-**Response (409 Conflict — a backfill is already running)**
-
-```json
-{
-  "error": "backfill_in_progress",
-  "job_id": "3f9a1c2e8b7d4a6f9e0c1b2a3d4e5f60"
-}
-```
-
-**Status codes:** `202` accepted; `409` a backfill is already in flight (the in-flight `job_id` is echoed in
-the body so the caller can join the existing run instead of starting a new one).
-
----
 
 ### GET /api/tool-distribution
 
-The `tool_count_distribution` map — number of commands keyed by how
-many tool calls each command made. Split off `/api/dashboard-data`
-(spec §D2) so the Overview chart can lazy-fetch this section without
-blocking initial paint. Mirrors the `/api/cost-data` pattern: same
-canonical `queries.get_project_stats` call, projected to a single key.
+How many prompts used how many tools.
 
-**Query parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `log_path` | string | current project | Override the active project (full log path, e.g. `/Users/you/.claude/projects/<slug>`) |
-| `timezone_offset` | int | `0` | Minutes offset from UTC for daily bucketing (forwarded to `get_project_stats`) |
-
-**Response**
+Takes `log_path`, `provider`, `model` and `timezone_offset`. The number of tools comes first:
 
 ```json
-{
-  "tool_count_distribution": {
-    "0": 273,
-    "1": 111,
-    "3": 41,
-    "13": 7,
-    "31": 1
-  }
-}
+{"tool_count_distribution": {"0": 1, "1": 21, "2": 14, "3": 26}}
 ```
 
-Keys are the per-command tool count as a string (`"0"` = commands that
-made no tool calls, `"3"` = commands that made exactly 3, etc.); values
-are the number of commands with that exact tool count. Missing data
-resolves to `{"tool_count_distribution": {}}` so the chart renders its
-empty state rather than 500ing.
+### GET /api/interaction/{interaction_id}
 
-**Status codes:** `200` success; `400` no project selected and no
-`log_path` provided; `404` project not in store
-(run `POST /api/refresh` first).
+One prompt with everything that followed.
 
-
----
-
-## Playback
-
-The Playback tab on the dashboard scrubs through a session's tool calls
-in order. Two routes back the event-stream view; a third reconstructs
-the working filesystem at any timestamp.
-
-### GET /api/playback/{session_id}
-
-Ordered tool-call event stream for one session.
-
-**Query parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `tool_filter` | string | `null` | Comma-separated exact tool names (`Edit,Write`) to keep |
-| `limit` | int | `1000` | Clamped to `[1, 10000]` |
-| `include_payload` | bool | `true` | Include the ~200-char `payload_excerpt` on each event (empty string when `false`) |
-
-**Response**
+`interaction_id` comes from `/api/commands` or `/api/cost-data`. Takes `log_path`.
 
 ```json
 {
-  "session_id": "abc…",
-  "events": [
+  "interaction_id": "8b773edb956a360a",
+  "session_id": "00000000-0000-4000-8000-000000000004",
+  "start_time": "2026-11-09T18:33:10.922Z",
+  "end_time": "2026-11-09T19:02:49.358Z",
+  "model": "claude-opus-5-6",
+  "tool_count": 14,
+  "assistant_steps": 22,
+  "is_continuation": false,
+  "tools_used": [
     {
-      "seq": 0,
-      "ts": "2026-05-13T11:55:00Z",
-      "message_id": 1234,
-      "tool_name": "Edit",
-      "summary": "Edit src/main.py",
-      "target_path": "src/main.py",
-      "byte_count": 1280,
-      "success": true,
-      "duration_ms": 42,
-      "payload_excerpt": "…",
-      "session_id": "abc…"
+      "name": "Read",
+      "id": "toolu_3a7caaabae520001",
+      "input": {"file_path": "/Users/anna/code/shop/templates/product.html"}
     }
   ],
-  "total": 1,
-  "truncated": false
-}
-```
-
-`success` is `true` / `false` / `null` (null when no authoritative tool-result flag was found).
-`truncated` is `true` when the event count hit `limit`.
-
-Returns 404 when the session id isn't in the store. Returns 200 with `events: []` when the session exists
-but issued no tool calls.
-
-### GET /api/playback/project/{project_slug}
-
-Cross-session timeline for one project. The top-level key is `project_slug` (not `session_id`); each event
-carries its own `session_id`.
-
-**Query parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `since` | string | `null` | Lower bound — no bound when omitted. Relative (`7d`, `24h`, `90m`) or an ISO-8601 timestamp. |
-| `tool_filter` | string | `null` | Comma-separated exact tool names |
-| `limit` | int | `5000` | Cap at 20000 |
-| `include_payload` | bool | `false` | Default off — project-wide streams are large |
-
-Returns 404 when the slug isn't in the store.
-
-### GET /api/playback/{session_id}/fs
-
-**Virtual-filesystem reconstruction at a point in time.** Replays the
-session's `Read` / `Write` / `Edit` / `MultiEdit` / `NotebookEdit` tool
-calls up to `at` and returns the reconstructed content of every file
-the session touched.
-
-**Query parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `at` | string | required | ISO-8601 timestamp; only operations with `ts <= at` are replayed |
-| `paths` | string | `null` | Comma-separated relative paths; restrict the response to these files |
-| `include_content` | bool | `true` | When `false`, omits the `content` field (file list + metadata only) |
-
-**Response**
-
-```json
-{
-  "session_id": "abc…",
-  "snapshot_ts": "2026-05-13T12:00:00Z",
-  "files": {
-    "src/main.py": {
-      "content": "def main():\n    …\n",
-      "byte_count": 1234,
-      "last_modified_ts": "2026-05-13T11:55:00Z",
-      "operations_applied": ["Read#0", "Edit#0", "Edit#1"],
-      "reconstruction_complete": true,
-      "risk": {
-        "reverted_count": 2,
-        "failed_count": 0,
-        "worked_count": 9,
-        "total_sessions": 11
-      }
-    }
+  "has_task_tool": false,
+  "command": {
+    "session_id": "00000000-0000-4000-8000-000000000004",
+    "kind": "user",
+    "timestamp": "2026-11-09T18:33:10.922Z",
+    "model": "N/A",
+    "content": "Two people can buy the last one of something",
+    "tokens": {"input": 0, "output": 0, "cache_creation": 0, "cache_read": 0},
+    "tools": [],
+    "is_error": false,
+    "error_category": null,
+    "is_interruption": false,
+    "has_tool_result": false,
+    "uuid": "00000000-0000-4000-8000-000000000005",
+    "parent_uuid": null,
+    "is_sidechain": false,
+    "message_id": "",
+    "cwd": "/Users/anna/code/shop"
   },
-  "warnings": [
-    "src/main.py: Edit#3 old_string did not match — substitution skipped"
+  "responses": [
+    {
+      "session_id": "00000000-0000-4000-8000-000000000004",
+      "kind": "assistant",
+      "timestamp": "2026-11-09T18:34:34.700Z",
+      "model": "claude-opus-5-6",
+      "content": "[Tool: Read]",
+      "tokens": {"input": 5, "output": 1572, "cache_creation": 15159, "cache_read": 0},
+      "tools": [
+        {
+          "name": "Read",
+          "id": "toolu_3a7caaabae520001",
+          "input": {"file_path": "/Users/anna/code/shop/templates/product.html"}
+        }
+      ],
+      "is_error": false,
+      "error_category": null,
+      "is_interruption": false,
+      "has_tool_result": false,
+      "uuid": "00000000-0000-4000-8000-000000000006",
+      "parent_uuid": "00000000-0000-4000-8000-000000000007",
+      "is_sidechain": true,
+      "message_id": "msg_3a7caaabae5270c41f0001",
+      "cwd": "/Users/anna/code/shop"
+    }
+  ],
+  "tool_results": [
+    {
+      "session_id": "00000000-0000-4000-8000-000000000004",
+      "kind": "user",
+      "timestamp": "2026-11-09T18:35:31.076Z",
+      "model": "N/A",
+      "content": "     1\t# product",
+      "tokens": {"input": 0, "output": 0, "cache_creation": 0, "cache_read": 0},
+      "tools": [],
+      "is_error": false,
+      "error_category": null,
+      "is_interruption": false,
+      "has_tool_result": true,
+      "uuid": "00000000-0000-4000-8000-000000000008",
+      "parent_uuid": "00000000-0000-4000-8000-000000000006",
+      "is_sidechain": true,
+      "message_id": "",
+      "cwd": "/Users/anna/code/shop"
+    }
   ]
 }
 ```
 
-A `risk` block is attached to a file only when it has been reverted or failed at least once across the
-store's history; files with a clean record have no `risk` key. `include_content=false` drops `content`
-but keeps `byte_count`, the metadata, and `risk`.
+`404` if the project has no such prompt.
 
-**Reconstruction semantics:**
-- **Read** seeds the initial content. The Claude Code `cat -n`-style line-number prefix is stripped so subsequent Edits match the raw bytes.
-- **Write** replaces full content; `reconstruction_complete` becomes `true` from this point regardless of prior state.
-- **Edit** / **MultiEdit** substitute `old_string → new_string`. An Edit without a prior Read records the `new_string` as best-effort content with `reconstruction_complete = false` and a warning. An Edit whose `old_string` doesn't match the current content is skipped (warning fired, prior state preserved).
-- **NotebookEdit** accumulates a JSON `{cell_id: source}` map keyed by cell id. Never marks `reconstruction_complete = true` because the full notebook tree is unobservable from edits alone.
-- `replace_all` on Edit / per-MultiEdit sub-edit is honoured.
+## Sessions
 
-**Status codes:** `200` success (including the "session exists but issued no FS-touching tool calls" case → `files: {}`); `404` unknown session id; `422` unparseable `at`.
+### GET /api/jsonl-files
 
----
+The sessions of a project.
 
-## Static Analysis & Session Quality
-
-Read-only surface over the per-session static-analysis findings (complexity / lint / type-completeness
-deltas, written by `stax analyze session` / `analyze backfill`) and the LLM-graded session
-quality metrics.
-
-### GET /api/static-analysis/session/{session_id}
-
-Persisted findings + aggregate summary for one session. Does **not** analyze on demand — analyzers fork
-shell subprocesses, so analysis is a CLI / backfill operation; a never-analyzed session returns `200` with
-empty `findings`.
-
-**Response**
+`project` is the project's name; without it, the chosen one is taken.
 
 ```json
 {
-  "session_id": "abc123…",
-  "findings": [
-    {"file_path": "src/foo.py", "language": "python", "ts": "…", "metric": "complexity",
-     "pre_value": 12.0, "post_value": 9.0, "delta": -3.0, "details_json": "…"}
+  "files": [
+    {
+      "name": "00000000-0000-4000-8000-000000000001.jsonl",
+      "path": "00000000-0000-4000-8000-000000000001.jsonl",
+      "created": 1790879565.69,
+      "modified": 1790885286.39,
+      "size": 0,
+      "messages": 148,
+      "prompts": 13,
+      "replies": 74,
+      "input_tokens": 1680,
+      "output_tokens": 73989,
+      "model": "claude-haiku-5-5",
+      "title": "The cart total ignores the discount",
+      "tool_calls": 61,
+      "estimated_cost": 0.4651,
+      "provider": "claude"
+    }
   ],
-  "summary": {
-    "files": 3,
-    "languages": ["python"],
-    "metrics": {
-      "complexity": {"files": 3, "avg_delta": -0.7, "improved": 2, "regressed": 0, "neutral": 1}
-    },
-    "headline": "Reduced complexity by 0.7 on average across 3 files."
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
+}
+```
+
+`title` is the first thing that was asked. `replies`, `tool_calls` and `estimated_cost`
+include the work of sub-agents.
+
+### GET /api/jsonl-content
+
+One session as the agent logged it.
+
+| Parameter | Default | |
+| --- | --- | --- |
+| `file` | required | `name` from the list of sessions |
+| `project` | the chosen project | |
+| `raw_media` | `false` | sends pictures too, instead of a note about their size |
+
+```json
+{
+  "lines": [
+    {
+      "parentUuid": null,
+      "isSidechain": false,
+      "userType": "external",
+      "cwd": "/Users/anna/code/shop",
+      "sessionId": "00000000-0000-4000-8000-000000000009",
+      "version": "2.1.340",
+      "gitBranch": "main",
+      "type": "user",
+      "message": {
+        "role": "user",
+        "content": "Add vouchers: a code takes ten percent off, once per customer"
+      },
+      "uuid": "00000000-0000-4000-8000-000000000010",
+      "timestamp": "2026-12-23T14:57:15.668Z"
+    }
+  ],
+  "total_lines": 36,
+  "metadata": {
+    "session_id": "00000000-0000-4000-8000-000000000009",
+    "file_size": 0,
+    "created": 1798037835.67,
+    "modified": 1798039032.46,
+    "first_timestamp": "2026-12-23T14:57:15.668Z",
+    "last_timestamp": "2026-12-23T15:17:12.458Z",
+    "duration_minutes": 19.9465,
+    "cwd": "/Users/anna/code/shop"
   }
 }
 ```
 
-**Status codes:** `200` always (empty `findings` + zero-count `summary` when not analyzed).
+### GET /api/sessions/compare
 
-### GET /api/static-analysis/session/{session_id}/quality
+Two sessions side by side.
 
-The session's quality grade, grading it lazily via the local Ollama model when no cached grade exists.
-
-**Response**
+`a` and `b` are session ids of one project; `log_path` names it. `diff` is `b` minus `a`.
 
 ```json
 {
-  "session_id": "abc123…",
-  "overall_score": 7.5,
-  "grades": {"goal_clarity": 8.0, "execution_efficiency": 7.0, "success": 7.5},
-  "rationale": "…",
-  "suggestions": ["…"],
-  "graded_at": "2026-06-30T12:00:00+00:00",
-  "grade_source": "llm"
+  "a": {
+    "session_id": "00000000-0000-4000-8000-000000000009",
+    "started_at": "2026-12-23T14:57:15.668Z",
+    "ended_at": "2026-12-23T15:17:12.458Z",
+    "duration_s": 1196.79,
+    "cost": 0.9107,
+    "tokens": {"input": 356, "output": 20980, "cache_creation": 65675, "cache_read": 806575},
+    "messages": 36,
+    "commands": 3,
+    "errors": 1,
+    "first_prompt_preview": "Add vouchers: a code takes ten percent off, once per customer",
+    "models_used": ["claude-opus-5-6"]
+  },
+  "b": {
+    "session_id": "00000000-0000-4000-8000-000000000004",
+    "started_at": "2026-11-09T18:33:10.922Z",
+    "ended_at": "2026-11-09T19:28:50.944Z",
+    "duration_s": 3340.022,
+    "cost": 2.1349,
+    "tokens": {"input": 956, "output": 44851, "cache_creation": 165715, "cache_read": 2027402},
+    "messages": 84,
+    "commands": 4,
+    "errors": 1,
+    "first_prompt_preview": "Two people can buy the last one of something",
+    "models_used": ["claude-opus-5-6"]
+  },
+  "diff": {
+    "cost": 1.2242,
+    "tokens": {"input": 600, "output": 23871, "cache_creation": 100040, "cache_read": 1220827},
+    "commands": 1,
+    "errors": 0,
+    "duration_s": 2143.232
+  },
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
 }
 ```
 
-**Status codes:** `200` success; `404` unknown session id.
+### GET /api/context-replay/{session_id}
 
-### POST /api/static-analysis/session/{session_id}/grade
+How a session's context grew.
 
-Force a re-grade (ignores the cached grade) and return the fresh quality metrics — same shape as the
-`quality` GET.
+`at` is a message number: only what was there up to then. `project` or `log_path` limits the
+search to one project. Tokens are estimated from the length of the text.
 
-**Status codes:** `200` success; `404` unknown session id.
+```json
+{
+  "session_id": "00000000-0000-4000-8000-000000000009",
+  "at_seq": null,
+  "message_count": 36,
+  "total_tokens": 690,
+  "events": [
+    {
+      "seq": 0,
+      "role": "user",
+      "content_preview": "Add vouchers: a code takes ten percent off, once per customer",
+      "tokens": 16,
+      "cumulative_tokens": 16,
+      "tool_calls": []
+    }
+  ],
+  "warnings": []
+}
+```
 
----
+This one never fails: for an unknown session the list is empty, and `warnings` says why.
 
-## Agent Teams
+## Playback
 
-Read-only views over Claude Code parallel-agent topology — sessions that spawned sub-agents. Since store
-migration v013, materialised `~/.claude/teams/` artefacts add `spawn_prompt`, `agent_role`, and team
-`description`; on stores without those artefacts the service falls back to the `is_sidechain` heuristic and
-those fields are `null`.
+### GET /api/playback/{session_id}
+
+What a session did, tool call by tool call.
+
+| Parameter | Default | |
+| --- | --- | --- |
+| `tool_filter` | all | names of tools, separated by commas: `Edit,Write` |
+| `limit` | `1000` | at most 10000 |
+| `include_payload` | `true` | the start of each result in `payload_excerpt` |
+
+```json
+{
+  "session_id": "00000000-0000-4000-8000-000000000009",
+  "events": [
+    {
+      "seq": 0,
+      "ts": "2026-12-23T14:57:32.611Z",
+      "message_id": 2496,
+      "tool_name": "Grep",
+      "summary": "Grep total",
+      "target_path": "/Users/anna/code/shop",
+      "byte_count": 38,
+      "success": true,
+      "duration_ms": 41892,
+      "payload_excerpt": "/Users/anna/code/shop\n⇒ cart.py\ncheckout.py\ntests/test_cart.py",
+      "session_id": "00000000-0000-4000-8000-000000000009"
+    }
+  ],
+  "total": 1,
+  "truncated": true
+}
+```
+
+`success` is `null` if the log has no result. `truncated` says that `limit` cut the list.
+`404` for an unknown session.
+
+### GET /api/playback/project/{project_slug}
+
+The same for all sessions of a project.
+
+| Parameter | Default | |
+| --- | --- | --- |
+| `since` | the beginning | `7d`, `24h`, `90m` or a date |
+| `tool_filter` | all | |
+| `limit` | `5000` | at most 20000 |
+| `include_payload` | `false` | |
+
+The answer has `project_slug` in place of `session_id`, and each event names its session.
+
+### GET /api/playback/{session_id}/fs
+
+The files as they were at one moment.
+
+Puts the files together again from what the session read, wrote and edited up to then.
+
+| Parameter | Default | |
+| --- | --- | --- |
+| `at` | required | a time, as in `ts` of an event |
+| `paths` | all | separated by commas |
+| `include_content` | `true` | |
+
+```json
+{
+  "session_id": "00000000-0000-4000-8000-000000000009",
+  "snapshot_ts": "2026-12-23T15:10:00Z",
+  "files": {
+    "/Users/anna/code/shop/vouchers.py": {
+      "byte_count": 472,
+      "last_modified_ts": "2026-12-23T15:01:23.235Z",
+      "operations_applied": ["Write#0"],
+      "reconstruction_complete": true,
+      "content": "\"\"\"Vouchers: a code takes a share off the total, once per customer.\"\"\"…"
+    }
+  },
+  "warnings": []
+}
+```
+
+`reconstruction_complete` is `false` if the session edited a file that it never read or
+wrote as a whole. What didn't fit is in `warnings`. A file that earlier sessions broke or
+took back also has a `risk` block with the counts.
+
+## Agent teams
 
 ### GET /api/agent-teams
 
-Recent sessions that spawned at least one sub-agent.
+Sessions that started sub-agents.
 
-**Query parameters**
-
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `limit` | int | `50` | Clamped to `[1, 500]` |
-| `project` | string | (none) | Restrict to teams whose lead session belongs to this project slug |
-
-**Response**
+`limit` is `50` unless given, at most 500; `project` is a project's name.
 
 ```json
 {
   "teams": [
     {
-      "session_id": "020a13e5-…",
-      "project_slug": "-Users-you-dev-myproj",
-      "project_display_name": "myproj",
-      "team_name": "doc-overhaul",
-      "first_ts": "2026-05-18T09:00:00Z",
-      "last_ts": "2026-05-18T11:30:00Z",
-      "agent_count": 14,
-      "sub_agent_message_count": 5821,
-      "lead_message_count": 240,
-      "description": "Documentation overhaul"
+      "session_id": "00000000-0000-4000-8000-000000000011",
+      "project_slug": "-Users-anna-code-shop",
+      "project_display_name": "-Users-anna-code-shop",
+      "team_name": null,
+      "title": "Let support cancel an order",
+      "first_ts": "2026-12-17T18:32:21.843Z",
+      "last_ts": "2026-12-17T19:59:14.427Z",
+      "agent_count": 2,
+      "sub_agent_message_count": 24,
+      "lead_message_count": 124,
+      "description": null
     }
   ]
 }
 ```
-
-Empty stores return `{"teams": []}`.
-
-**Status codes:** `200` always.
-
----
 
 ### GET /api/agent-teams/{session_id}
 
-Dependency graph for one team, rooted at the lead `session_id`.
-
-**Response**
+One session and its sub-agents.
 
 ```json
 {
-  "session_id": "020a13e5-…",
-  "team_name": "doc-overhaul",
-  "description": "Documentation overhaul",
-  "project_slug": "-Users-you-dev-myproj",
-  "project_display_name": "myproj",
+  "session_id": "00000000-0000-4000-8000-000000000004",
+  "team_name": null,
+  "description": null,
+  "project_slug": "-Users-anna-code-shop",
+  "project_display_name": "-Users-anna-code-shop",
   "lead": {
-    "session_id": "020a13e5-…",
+    "session_id": "00000000-0000-4000-8000-000000000004",
     "agent_id": null,
-    "agent_name": null,
+    "agent_name": "main",
+    "agent_type": null,
     "is_lead": true,
     "parent_session_id": null,
-    "message_count": 240,
-    "first_ts": "2026-05-18T09:00:00Z",
-    "last_ts": "2026-05-18T11:30:00Z",
-    "first_user_prompt": "Overhaul the docs…",
-    "model": "claude-opus-4-7",
-    "cost_usd": 12.40,
+    "message_count": 60,
+    "first_ts": "2026-11-09T18:33:10.922Z",
+    "last_ts": "2026-11-09T19:28:50.944Z",
+    "first_user_prompt": "Two people can buy the last one of something",
+    "model": "claude-opus-5-6",
+    "cost_usd": 1.5656,
     "spawn_prompt": null,
-    "agent_role": null
+    "agent_role": "lead"
   },
   "agents": [
-    {"session_id": "agent-7f…", "agent_id": "1", "agent_name": "api-reference",
-     "is_lead": false, "parent_session_id": "020a13e5-…", "message_count": 410,
-     "first_ts": "…", "last_ts": "…", "first_user_prompt": "…",
-     "model": "claude-opus-4-7", "cost_usd": 3.18,
-     "spawn_prompt": "Overhaul docs/api-reference.md", "agent_role": "claude"}
+    {
+      "session_id": "agent-ae5270c41f",
+      "agent_id": "ae5270c41f",
+      "agent_name": "Find who uses the stock",
+      "agent_type": "Explore",
+      "is_lead": false,
+      "parent_session_id": "00000000-0000-4000-8000-000000000004",
+      "message_count": 12,
+      "first_ts": "2026-11-09T18:33:22.956Z",
+      "last_ts": "2026-11-09T18:42:28.792Z",
+      "first_user_prompt": null,
+      "model": "claude-opus-5-6",
+      "cost_usd": 0.2679,
+      "spawn_prompt": "Find every place that reads or changes the stock, and say in which ord…",
+      "agent_role": "subagent"
+    }
   ]
 }
 ```
 
-`agents` is empty when the session exists but spawned no sub-agents.
-
-**Status codes:** `200` success; `404` lead session not found in store.
-
----
+Here each one has its own cost; everywhere else a sub-agent's work counts for the session
+that started it. `agent_role` is `lead`, `teammate` or `subagent`. If an agent's log is
+gone, its `message_count` is `0`. `404` for an unknown session.
 
 ### GET /api/agent-teams/{session_id}/agent/{agent_session_id}
 
-Full transcript for one agent within a team. `session_id` is the lead session; it acts as a same-project
-fence so the URL cannot surface a cross-project session.
-
-**Response**
+The transcript of one sub-agent.
 
 ```json
 {
-  "session_id": "020a13e5-…",
-  "agent_session_id": "agent-7f…",
+  "session_id": "00000000-0000-4000-8000-000000000004",
+  "agent_session_id": "agent-ae5270c41f",
   "messages": [
     {
-      "id": 91234, "seq": 0, "timestamp": "2026-05-18T09:05:00Z",
-      "role": "user", "model": null,
-      "input_tokens": 0, "output_tokens": 0,
-      "cache_create_tokens": 0, "cache_read_tokens": 0,
-      "content_text": "…", "tools_json": null, "raw_json": "{…}",
-      "is_sidechain": true, "uuid": "…", "parent_uuid": "…", "speed": "standard"
+      "id": 2533,
+      "seq": 0,
+      "timestamp": "2026-11-09T18:33:22.956Z",
+      "role": "user",
+      "model": null,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "cache_create_tokens": 0,
+      "cache_read_tokens": 0,
+      "content_text": "Find every place that reads or changes the stock, and say in which ord…",
+      "tools_json": "[]",
+      "raw_json": "{\"parentUuid\": null, \"isSidechain\": true, \"agentId\": \"ae5270c41f\", \"us…",
+      "is_sidechain": true,
+      "uuid": "00000000-0000-4000-8000-000000000007",
+      "parent_uuid": null,
+      "speed": "standard"
     }
   ],
-  "message_count": 410
+  "message_count": 12
 }
 ```
 
-**Status codes:** `200` success; `404` when the lead or agent session is missing, or the two sessions live
-in different projects.
+`404` if one of the two is unknown or they belong to different projects.
 
----
+## Search
 
-## Meta-Agent
+### GET /api/search
 
-Endpoints behind the right-side meta-agent sidebar (shipped v0.8.0). The agent answers questions about the
-user's own sessions by calling backend tools that read the local SQLite store, driven by a local Ollama
-model — no remote network call.
+Search the messages of all projects.
 
-### GET /api/meta-agent/tools
-
-The static tool catalogue the chat route hands the model on each turn.
-
-**Response**
+| Parameter | Default | |
+| --- | --- | --- |
+| `q` | required | words; all have to occur |
+| `project`, `model`, `role` | all | |
+| `date_from`, `date_to` | all | `2026-12-01` |
+| `page`, `per_page` | `1`, `20` | at most 100 at a time |
 
 ```json
 {
-  "tools": [{"type": "function", "function": {"name": "search_past_decisions", "...": "..."}}],
-  "names": ["search_past_decisions", "get_cost_summary", "get_file_risk", "..."],
-  "max_hops": 5
+  "results": [
+    {
+      "id": 6584,
+      "session_id": "00000000-0000-4000-8000-000000000009",
+      "project": "-Users-anna-code-shop",
+      "role": "user",
+      "content": "Add vouchers: a code takes ten percent off, once per customer",
+      "timestamp": "2026-12-23T14:57:15.668Z",
+      "model": "",
+      "tokens_input": 0,
+      "tokens_output": 0,
+      "snippet": "Add <mark>vouchers</mark>: a code takes ten percent off, once per cust…",
+      "relevance": -4.7631
+    }
+  ],
+  "total": 2,
+  "page": 1,
+  "per_page": 1,
+  "total_pages": 2,
+  "query": "voucher"
 }
 ```
 
-`tools` is the OpenAI-style schema array (14 tools); `names` is the flat name list; `max_hops` is the
-tool-call loop cap.
+`relevance` is negative: the lower, the better the match.
 
-**Status codes:** `200` always.
+### GET /api/search/stats
 
----
-
-### POST /api/meta-agent/chat
-
-Drive one user turn through the local model plus the tool catalogue. The response is **not** JSON — it is an
-NDJSON stream (`application/x-ndjson`), one JSON object per line.
-
-**Request body**
+What the search index holds.
 
 ```json
 {
-  "messages": [{"role": "user", "content": "What did this project cost last week?"}],
-  "model": "qwen2.5-coder:7b",
-  "tools_enabled": true,
-  "project_slug": "-Users-you-dev-myproj"
+  "total_messages": 871,
+  "total_projects": 6,
+  "models": ["claude-haiku-5-5"],
+  "indexed_projects": [{"project": "-Users-anna-code-blog", "message_count": 69}]
 }
 ```
 
-`messages` (non-empty list) and `model` (non-empty string) are required. `tools_enabled` defaults to
-`true`; `project_slug` is optional and sets the default scope for "this project" questions.
+### POST /api/search/reindex
 
-**Stream events** — each line carries a `type` discriminator:
+Build the search index again.
 
-- `{"type": "token", "delta": "...", "ts": "..."}` — a chunk of the final assistant message.
-- `{"type": "tool_call", "id": "...", "name": "...", "args": {...}, "ts": "..."}` — the model requested a
-  tool; `id` pairs with the result.
-- `{"type": "tool_result", "id": "...", "name": "...", "ok": bool, "data": {...}, "duration_ms": N, "ts": "..."}`
-  — execution finished.
-- `{"type": "error", "message": "...", "ts": "..."}` — terminal; the loop bailed (Ollama down, hop cap hit).
-- `{"type": "done", "hops": N, "ts": "..."}` — terminal; the model produced a content-only final turn.
+The index grows with every new message. This builds it from the start, for when it is
+damaged. It has no body.
 
-**Status codes:** `200` and the stream opens (when Ollama is down the first stream line is an `error`
-event); `400` for invalid JSON, an empty `messages` list, or a missing `model`.
+```json
+{"projects_indexed": 6, "total_messages_indexed": 871, "elapsed_ms": 52.03}
+```
 
----
+## Questions and answers
+
+Pairs of a question you typed and what the agent said until the next one. They aren't
+collected on their own: `POST /api/qa/reindex` does it.
+
+### GET /api/qa
+
+Search the pairs.
+
+| Parameter | Default | |
+| --- | --- | --- |
+| `search` | everything | words; the answer then has `question_snippet` and `answer_snippet` |
+| `project` | all | |
+| `date_from`, `date_to` | all | `2026-12-01` |
+| `resolution_status` | all | `resolved`, `looped`, `abandoned` or `open` |
+| `page`, `per_page` | `1`, `20` | at most 100 at a time |
+
+```json
+{
+  "results": [
+    {
+      "id": "81ee60a426a254e9",
+      "session_id": "00000000-0000-4000-8000-000000000012",
+      "project": "-Users-anna-code-shop",
+      "question_text": "Explain how checkout works, I haven't touched it since spring",
+      "answer_text": "Checkout reserves the stock, asks for the payment, and only then write…",
+      "code_snippets": [],
+      "tools_used": ["Bash"],
+      "timestamp": "2026-12-19T04:11:40.511Z",
+      "model": "gpt-5.5",
+      "num_attempts": 1,
+      "resolution_status": "open",
+      "loop_count": 0,
+      "question_snippet": "Explain how checkout works, I haven't touched it since spring",
+      "answer_snippet": "Checkout reserves the <mark>stock</mark>, asks for the payment, and on…"
+    }
+  ],
+  "total": 4,
+  "page": 1,
+  "per_page": 1,
+  "total_pages": 4
+}
+```
+
+`resolved` means that the answer holds code, `looped` that you had to ask again at least
+twice, and `abandoned` that the session ended there.
+
+### GET /api/qa/{qa_id}
+
+One pair.
+
+The same fields without the snippets. `404` for an unknown id.
+
+### GET /api/qa/stats
+
+How many pairs there are.
+
+```json
+{
+  "total_pairs": 123,
+  "by_project": [{"project": "-Users-anna-code-shop", "count": 47}],
+  "by_date": [{"date": "2026-12-23", "count": 4}],
+  "indexed_projects": [
+    {"project": "-Users-anna-code-blog", "indexed_at": "2026-12-23T20:14:33+00:00", "qa_count": 8}
+  ],
+  "with_code_snippets": 0
+}
+```
+
+### POST /api/qa/reindex
+
+Collect the pairs again.
+
+```json
+{"projects_indexed": 6, "total_qa_indexed": 123, "elapsed_ms": 31.02}
+```
+
+## Tags
+
+Tags say what a session was about: `topic`, `language`, `framework`, `tool` and `intent`
+are found by `POST /api/tags/reindex`, `custom` ones are your own.
+
+### GET /api/tags
+
+All tags.
+
+```json
+{"tags": [{"name": "Bash", "count": 55, "category": "tool", "color": "#718096"}], "total_sessions": 61}
+```
+
+### GET /api/tags/browse/{tag}
+
+The sessions with a tag.
+
+```json
+{
+  "tag": "python",
+  "sessions": [{"session_id": "00000000-0000-4000-8000-000000000001", "source": ["auto"]}],
+  "count": 25
+}
+```
+
+### GET /api/tags/session/{session_id}
+
+The tags of a session.
+
+```json
+{
+  "session_id": "00000000-0000-4000-8000-000000000009",
+  "auto": ["Bash"],
+  "manual": [],
+  "all": ["Bash"],
+  "metadata": {
+    "Bash": {"color": "#718096", "category": "tool"},
+    "Edit": {"color": "#718096", "category": "tool"},
+    "Grep": {"color": "#718096", "category": "tool"},
+    "Read": {"color": "#718096", "category": "tool"},
+    "Write": {"color": "#718096", "category": "tool"},
+    "intent:build": {"color": "#10b981", "category": "intent"},
+    "python": {"color": "#3572A5", "category": "language"}
+  }
+}
+```
+
+### POST /api/tags/session/{session_id}
+
+Add a tag of your own.
+
+The body is `{"tag": "vouchers"}`; the name is stored in lower case. Answers with the tags
+of the session.
+
+### DELETE /api/tags/session/{session_id}/{tag}
+
+Remove a tag of your own.
+
+Answers with the tags of the session.
+
+### POST /api/tags/reindex
+
+Find the tags again.
+
+Tags of your own stay.
+
+```json
+{"total_sessions_tagged": 61, "total_tags_assigned": 415, "elapsed_ms": 20.04}
+```
+
+## Bookmarks
+
+### GET /api/bookmarks
+
+All bookmarks.
+
+`tag` keeps those with a tag; `sort_by` is a field, `created_at` unless given.
+
+```json
+{
+  "bookmarks": [
+    {
+      "id": "00000000-0000-4000-8000-000000000013",
+      "session_id": "00000000-0000-4000-8000-000000000009",
+      "message_index": 4,
+      "title": "Vouchers",
+      "notes": "",
+      "tags": ["shop"],
+      "created_at": "2026-12-23T20:14:33+00:00",
+      "updated_at": "2026-12-23T20:14:33+00:00",
+      "session_first_ts": "2026-12-23T14:57:15.668Z",
+      "session_last_ts": "2026-12-23T15:17:12.458Z",
+      "session_message_count": 36
+    }
+  ]
+}
+```
+
+### POST /api/bookmarks
+
+Add a bookmark.
+
+Only `session_id` is required. `message_index` points at one message of the session.
+
+```json
+{"session_id": "00000000-0000-4000-8000-000000000001", "title": "Vouchers", "message_index": 4, "notes": "", "tags": ["shop"]}
+```
+
+`201` with the bookmark.
+
+### PUT /api/bookmarks/{bookmark_id}
+
+Change a bookmark.
+
+The body has the fields to change: `title`, `notes`, `tags`. Answers with the bookmark, or
+`404`.
+
+### DELETE /api/bookmarks/{bookmark_id}
+
+Delete a bookmark.
+
+```json
+{"status": "success", "message": "Bookmark removed"}
+```
+
+`404` for an unknown id.
+
+### POST /api/bookmarks/toggle
+
+Add a bookmark, or remove it if it is there.
+
+The body is that of `POST /api/bookmarks`. A bookmark is the same if session and
+`message_index` are. `action` is `added` or `removed`:
+
+```json
+{
+  "action": "added",
+  "bookmark": {
+    "id": "00000000-0000-4000-8000-000000000014",
+    "session_id": "00000000-0000-4000-8000-000000000004",
+    "message_index": null,
+    "title": "The last one",
+    "notes": "",
+    "tags": [],
+    "created_at": "2026-12-23T20:14:33+00:00",
+    "updated_at": "2026-12-23T20:14:33+00:00"
+  }
+}
+```
+
+### GET /api/bookmarks/session/{session_id}
+
+The bookmarks of a session.
+
+The same fields as in `GET /api/bookmarks`, without the ones that start with `session_`.
+
+## Reports
+
+The same numbers as the [report commands](cli-reference.md#reports) print.
+
+### GET /api/compare
+
+Models side by side.
+
+| Parameter | Default | |
+| --- | --- | --- |
+| `period` | `month` | `today`, `week`, `month` or `all` |
+| `project` | all | can be repeated |
+| `provider` | all | one agent |
+
+```json
+{
+  "period": "month",
+  "models": [
+    {
+      "model": "claude-opus-5-6",
+      "provider": "claude",
+      "sessions": 9,
+      "calls": 371,
+      "one_shot_pct": 0.0,
+      "calls_per_session": 41.2222,
+      "cache_hit_rate": 0.9618,
+      "cost_per_call": 0.05413,
+      "cost_per_session": 2.2313,
+      "total_cost": 20.0816,
+      "total_tokens": 32098059
+    }
+  ],
+  "generated": 1798056874.49
+}
+```
+
+`one_shot_pct` is the share of sessions with exactly one model call, `cache_hit_rate` the
+share of cached tokens that were read. Both go from 0 to 1.
+
+### GET /api/yield
+
+What became of the sessions: kept, reverted or abandoned.
+
+`period` is `month` unless given; `project` can be repeated.
+
+```json
+{
+  "period": "month",
+  "summary": {
+    "productive": 0,
+    "reverted": 0,
+    "abandoned": 0,
+    "no_repo": 33,
+    "total": 33,
+    "productive_cost": 0.0,
+    "reverted_cost": 0.0,
+    "abandoned_cost": 0.0,
+    "no_repo_cost": 33.6236,
+    "total_cost": 33.6236
+  },
+  "entries": [
+    {
+      "session_id": "00000000-0000-4000-8000-000000000003",
+      "project_slug": "-Users-anna-code-shop",
+      "cwd": "/Users/anna/code/shop",
+      "started_at": "2026-12-23T08:57:47.185Z",
+      "cost_usd": 4.5672,
+      "classification": "no_repo",
+      "follow_commit_sha": null,
+      "follow_commit_msg": null,
+      "follow_commit_age_hours": null,
+      "pr": [],
+      "ci_runs": []
+    }
+  ],
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null},
+  "warning": "Yield is correlated by time, not by content. A commit that lands withi…"
+}
+```
+
+`classification` is `productive`, `reverted`, `abandoned` or `no_repo`. It goes by time: a
+commit within a day of a session counts for that session, whatever it is about. `pr` and
+`ci_runs` are filled by the [webhooks](#webhooks).
+
+### GET /api/optimize
+
+Where tokens were wasted.
+
+| Parameter | Default | |
+| --- | --- | --- |
+| `period` | `30days` | `today`, `7days`, `month` or `all` |
+| `project` | all | can be repeated |
+| `exclude` | none | projects to leave out; can be repeated |
+| `force` | `false` | works it out again instead of answering from the last time |
+
+```json
+{
+  "scope": "last 30 days",
+  "waste": [],
+  "patterns": [
+    {
+      "pattern_id": "cache_overhead",
+      "severity": "medium",
+      "title": "7 session(s) wrote more to the cache than they read back",
+      "description": "7 session(s) ended before the context they had cached was used again.…",
+      "affected_count": 7,
+      "suggested_fix": "Ask related questions in one session, so that what is cached is read a…",
+      "estimated_waste_tokens": 116181,
+      "estimated_waste_usd": 0.4357,
+      "details": {
+        "sessions": [
+          {
+            "session_id": "00000000-0000-4000-8000-000000000015",
+            "cache_create_tokens": 18246,
+            "cache_read_tokens": 0
+          }
+        ]
+      }
+    }
+  ],
+  "total_waste_usd": 0.5437,
+  "anomalies": {
+    "method": "mad",
+    "k": 3.0,
+    "anomalies": [
+      {
+        "kind": "day",
+        "key": "2026-12-23",
+        "cost_usd": 5.4779,
+        "baseline_usd": 0.7958,
+        "deviation_usd": 4.6821,
+        "ratio": 6.88,
+        "score": 5.07,
+        "method": "mad",
+        "reason": "This day cost $5.48 — 6.9× the median of $0.80 (5.1σ over baseline).",
+        "details": {}
+      }
+    ],
+    "day_count": 31,
+    "session_count": 40
+  },
+  "warnings": [],
+  "cache": "miss"
+}
+```
+
+`patterns` are the findings, dearest first. `waste` lists projects in which a question had to
+be asked again and again. `anomalies` are days and sessions that cost far more than usual.
+
+### GET /api/optimize/prescriptions
+
+Cheaper models for the same work, and a shorter CLAUDE.md.
+
+`period` as above; `project` is one project's name, or the chosen one.
+
+```json
+{
+  "scope": "last 30 days",
+  "project": "-Users-anna-code-shop",
+  "routing": {
+    "recommendations": [],
+    "models": [
+      {
+        "model": "claude-opus-5-6",
+        "provider": "claude",
+        "speed": "standard",
+        "events": 336,
+        "sessions": 7,
+        "days_active": 6,
+        "window_cost_usd": 18.3966,
+        "output_tokens": 349638,
+        "reasoning_tokens": 0,
+        "reasoning_share": 0.0,
+        "reasoning_attributed": false,
+        "work_type": "unattributed",
+        "avg_quality_score": null,
+        "graded_sessions": 0
+      }
+    ],
+    "observed_days": 11,
+    "monthly_factor": 2.7273,
+    "caveats": ["These are the same tokens at another model's prices, not a second run:…"]
+  },
+  "claudemd_previews": [],
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
+}
+```
+
+`recommendations` name a cheaper model where the sessions allow it. `claudemd_previews` have
+the shape of the next answer's `preview`.
+
+### POST /api/optimize/claudemd-preview
+
+What a CLAUDE.md would look like without its dead weight.
+
+`text` is the file. `file_label` and `sessions_per_month` are optional. Nothing is written.
+
+```json
+{
+  "preview": {
+    "file_label": "CLAUDE.md",
+    "changed": false,
+    "preview_diff": "",
+    "slimmed_text": "",
+    "rationale": [],
+    "original_tokens": 277,
+    "slimmed_tokens": 277,
+    "tokens_saved": 0,
+    "estimated_savings_usd_per_session": 0.0,
+    "estimated_savings_usd_monthly": 0.0,
+    "sessions_per_month": 100,
+    "heuristic": "tokens ≈ len(text)//4; savings priced as input tokens at claude-sonnet…"
+  },
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
+}
+```
+
+### GET /api/forks
+
+Sub-agents and abandoned branches.
+
+| Parameter | Default | |
+| --- | --- | --- |
+| `period` | `all` | any |
+| `log_path` | the chosen project | without one, the whole store |
+
+```json
+{
+  "period": "all",
+  "scope": "all time",
+  "report": {
+    "sidechain_message_count": 48,
+    "sidechain_cost_usd": 1.1687,
+    "sidechain_token_total": 641309,
+    "total_cost_usd": 37.2911,
+    "total_token_total": 74348634,
+    "total_message_count": 1650,
+    "sidechain_cost_share": 0.0313,
+    "sidechain_token_share": 0.0086,
+    "fork_point_count": 0,
+    "abandoned_branch_count": 0,
+    "abandoned_cost_usd": 0,
+    "abandoned_branches": []
+  },
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null},
+  "warning": "Branch abandonment is inferred from the message DAG (parent_uuid): a f…"
+}
+```
+
+`sidechain_…` is the work of sub-agents. A branch counts as abandoned when the conversation
+went on somewhere else, which also happens after an edited prompt or a second try.
+
+### GET /api/whatif
+
+What the same tokens would have cost elsewhere.
+
+Takes `log_path`; without a project it covers the whole store.
+
+```json
+{
+  "tokens": {
+    "input": 179653,
+    "output": 854909,
+    "cache_read": 70818399,
+    "cache_create": 2495673,
+    "total": 74348634
+  },
+  "actual": {"cost_usd": 37.2911, "models": ["claude-haiku-5-5"]},
+  "cheapest": {
+    "provider": "OpenAI",
+    "model": "gpt-6-luna",
+    "label": "GPT-6 Luna",
+    "cost_usd": 1.4656,
+    "delta_usd": -35.8256,
+    "delta_pct": -96.0699
+  },
+  "candidates": [
+    {
+      "provider": "OpenAI",
+      "model": "gpt-6-luna",
+      "label": "GPT-6 Luna",
+      "cost_usd": 1.4656,
+      "delta_usd": -35.8256,
+      "delta_pct": -96.0699
+    }
+  ],
+  "scope": "project",
+  "project_slug": "-Users-anna-code-shop",
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
+}
+```
+
+`candidates` are the models vendors offer today, the cheapest first. `delta_usd` is negative
+if one is cheaper. It is the same tokens at another price: another model would have used more
+or fewer.
+
+### GET /api/benchmark
+
+Which model did best on your own work.
+
+| Parameter | Default | |
+| --- | --- | --- |
+| `period` | `all` | any |
+| `intent` | all | `build`, `fix`, `refactor`, … as in the tags |
+| `log_path` | the chosen project | without one, the whole store |
+
+```json
+{
+  "period": "month",
+  "scope": "this month (December 2026)",
+  "report": {
+    "verdict": {
+      "headline": "insufficient evidence",
+      "winning_model": null,
+      "confidence": "none",
+      "cost_per_outcome_usd": null,
+      "runner_up": null,
+      "caveats": ["Not enough comparable evidence to name a winner yet."]
+    },
+    "strata": [
+      {
+        "intent": "build",
+        "size_band": "large",
+        "models": [
+          {
+            "model": "claude-opus-5-6",
+            "n": 1,
+            "qualified": false,
+            "coverage": 1.0,
+            "success_measured_n": 1,
+            "success_rate": {"point": 0.0, "ci_wilson": [0.0, 0.7301]},
+            "cost_per_outcome": {"point": null, "ci": null},
+            "median_cost": {"point": 0.9107, "ci": [0.9107, 0.9107]},
+            "median_turns": 18,
+            "reasoning_share": 0.0,
+            "composite": 0.55
+          }
+        ],
+        "assignment_balance": {"claude-opus-5-6": 1},
+        "cell_verdict": "insufficient evidence",
+        "winner": null,
+        "effect": {}
+      }
+    ],
+    "coverage": {"sessions_total": 10, "sessions_scored": 10, "grade_coverage": 0.0},
+    "rubric_version": 1,
+    "weights": {"success": 0.45, "cost": 0.35, "effort": 0.2},
+    "ci_level": 0.9,
+    "success_threshold": 7.0,
+    "warning": "This compares models over sessions you already ran — a natural experim…",
+    "method_notes": ["Observed history is a natural experiment, not a randomized trial."]
+  },
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null},
+  "warning": "This compares models over sessions you already ran — a natural experim…"
+}
+```
+
+`strata` compares only sessions of the same kind and size. With too few of them the verdict
+stays `insufficient evidence`.
+
+### GET /api/benchmark/recommend
+
+Which model to take for a task.
+
+`intent` is required. `size` (`tiny`, `small`, `med`, `large`), `language`, `period`
+and `log_path` narrow it down.
+
+```json
+{
+  "period": "all",
+  "scope": "all time",
+  "recommendation": {
+    "intent": "fix",
+    "size": "small",
+    "language": null,
+    "recommended_model": null,
+    "confidence": "none",
+    "basis": "insufficient_evidence",
+    "stratum": null,
+    "evidence": null,
+    "rationale": "Not enough comparable evidence to name a winner yet.",
+    "rubric_version": 1,
+    "weights": {"success": 0.45, "cost": 0.35, "effort": 0.2}
+  },
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
+}
+```
+
+### GET /api/patterns
+
+Errors, commands and files that keep coming back.
+
+| Parameter | Default | |
+| --- | --- | --- |
+| `project` | the chosen project | empty for the whole store |
+| `since` | `90d` | days, up to `365d` |
+
+```json
+{
+  "project": "-Users-anna-code-shop",
+  "since": "90d",
+  "report": {
+    "window": {"since": "2026-09-24T20:14:34+00:00", "days": 90},
+    "sources": {"message_tool_mart": true},
+    "totals": {
+      "tool_call_count": 679,
+      "error_count": 55,
+      "attributed_error_count": 0,
+      "interruption_count": 0,
+      "interruption_session_count": 0,
+      "session_count": 19,
+      "sessions_with_failures": 15,
+      "files_touched": 21
+    },
+    "file_risk": [],
+    "error_signatures": [
+      {
+        "signature": "<n> failed, <n> passed in <n>.<n>s",
+        "category": "Other",
+        "count": 54,
+        "session_count": 14,
+        "resolved_session_count": 14,
+        "first_ts": "2026-10-01T18:40:56.360Z",
+        "last_ts": "2026-12-23T10:10:06.636Z",
+        "top_tools": [],
+        "top_files": [],
+        "resolution_hints": [{"action": "Edit test_stock.py", "count": 4}],
+        "example": "2 failed, 29 passed in 2.04s",
+        "reason": "Recurred in 14 sessions (54 occurrences). 14 moved past it — most ofte…"
+      }
+    ],
+    "command_clusters": []
+  }
+}
+```
+
+### POST /api/patterns/dismiss
+
+Stop hints about a pattern.
+
+`type` is `command-cluster`, `file-risk` or `error-signature`. With `target_key` and `counts`
+it is only about that one pattern, otherwise about all of the type.
+
+```json
+{"ok": true, "scope": "fingerprint", "dismissed": "0e22cb6fbad4f7502374c6c163fb8fc2873f1c7d"}
+```
+
+### GET /api/worktrees
+
+Git worktrees the agents worked in.
+
+Runs `git` to look at them and changes nothing. Takes `log_path`; without a project it looks
+at all of them.
+
+```json
+{
+  "scope": "store",
+  "worktrees": [
+    {
+      "path": "/Users/anna/code/shop/.claude/worktrees/stock",
+      "branch": "stock",
+      "head": "8c5b09ac7bb687516c1d78e91b244f68361d8a9f",
+      "parent_repo": "/Users/anna/code/shop",
+      "parent_slug": "-Users-anna-code-shop",
+      "dirty_count": 0,
+      "unique_commits": 0,
+      "age_days": 0.0,
+      "verdict": "ACTIVE",
+      "sessions": 1,
+      "cost_usd": 0.2258,
+      "prune_commands": [
+        "git worktree remove /Users/anna/code/shop/.claude/worktrees/stock",
+        "git branch -D stock"
+      ],
+      "note": null
+    }
+  ],
+  "summary": {
+    "total": 1,
+    "safe_to_prune": 0,
+    "has_unique_work": 0,
+    "active": 1,
+    "attributed_cost_usd": 0.2258
+  },
+  "scanned_at": "2026-12-23T19:41:02+00:00",
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
+}
+```
+
+`verdict` is `ACTIVE`, `MERGED_SAFE_TO_PRUNE` or `HAS_UNIQUE_WORK`. `400` for a project that
+the store doesn't know.
+
+### POST /api/worktrees/attribute
+
+Count old worktrees for their project.
+
+For worktrees that an older version stored as projects of their own. It has no body.
+
+```json
+{"updated": 0}
+```
+
+### GET /api/context-budget
+
+How many tokens a Claude Code session starts with.
+
+`project` is a project's name; without it, only what applies everywhere is counted.
+
+```json
+{
+  "total_tokens": 3017,
+  "slices": [
+    {"name": "system_prompt", "tokens": 3000, "source_path": null},
+    {"name": "memory:global_CLAUDE.md", "tokens": 17, "source_path": "/Users/anna/.claude/CLAUDE.md"}
+  ],
+  "cost_per_session_usd": 0.009051,
+  "estimated_monthly_cost_usd": 0.9051,
+  "heuristic": "len(text) // 4; per-MCP-server 200 + 50/tool"
+}
+```
+
+A token is taken as four characters. The cost is that of reading them once, and a month is
+taken as 100 sessions. `404` for an unknown project.
+
+### GET /api/plan
+
+Your subscription against what you used.
+
+`plan`, `usage` and `projection` are `null` until you set one with
+[`stax plan set`](cli-reference.md#stax-plan-set).
+
+```json
+{
+  "plan": {"name": "claude-max", "monthly_usd": 200.0, "reset_day": 1},
+  "usage": {
+    "used": 32.8419,
+    "budget": 200.0,
+    "remaining": 167.1581,
+    "pct": 16.421,
+    "projected": 44.2652,
+    "status": "ok",
+    "period_start": "2026-12-01",
+    "period_end": "2026-12-31",
+    "days_so_far": 23,
+    "days_in_period": 31
+  },
+  "projection": {
+    "projected_month_end_usd": 53.1041,
+    "projection_method": "weighted-7d",
+    "daily_burn_usd": 2.5328,
+    "days_to_limit": 65,
+    "thresholds": [50, 75, 90],
+    "crossed_threshold": null,
+    "alert": null
+  },
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
+}
+```
+
+`status` is `ok`, `warn` from 80% and `over` from 100%. `projected` goes on in a straight
+line; `projection` gives recent days more weight once there are three days with a cost
+(`weighted-7d`).
+
+### GET /api/budgets
+
+Your spending limits and how close you are.
+
+A limit counts for the whole store. `timezone_offset` moves the start of the day.
+
+```json
+{
+  "budget": {"monthly_usd": 60.0, "daily_usd": 5.0},
+  "status": {
+    "monthly": {
+      "budget": 60.0,
+      "used": 33.6236,
+      "remaining": 26.3764,
+      "pct": 56.0394,
+      "status": "under"
+    },
+    "daily": {"budget": 5.0, "used": 5.4779, "remaining": -0.4779, "pct": 109.5576, "status": "over"},
+    "projected_month_end": 45.3188,
+    "projection_overruns": false,
+    "models": ["claude-haiku-5-5"]
+  },
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
+}
+```
+
+`status` is `under`, `approaching` or `over`. A limit that isn't set is `null`.
+
+### PUT /api/budgets
+
+Set the limits.
+
+The body is `{"monthly_usd": 60, "daily_usd": 5}`, or one of the two; `null` removes a limit.
+Answers like `GET`. `422` for a limit of zero or less.
+
+### DELETE /api/budgets
+
+Remove both limits.
+
+Answers like `GET`.
+
+### GET /api/export
+
+Download the usage as CSV or JSON.
+
+| Parameter | Default | |
+| --- | --- | --- |
+| `format` | required | `csv` or `json` |
+| `period` | three periods | `today`, `week`, `month` or `all`; without it, today, the last 7 and the last 30 days in one file |
+| `provider` | all | one agent |
+| `project`, `exclude` | all, none | can be repeated |
+
+```json
+{
+  "label": "last 7 days",
+  "since": "2026-12-16T20:14:34+00:00",
+  "until": "2026-12-23T20:14:34+00:00",
+  "totals": {
+    "cost_usd": 16.9103,
+    "calls": 467,
+    "sessions": 13,
+    "input_tokens": 258711,
+    "output_tokens": 487845,
+    "cache_read_tokens": 39777216,
+    "cache_write_tokens": 1421926,
+    "projects": 5
+  },
+  "daily": [
+    {
+      "date": "2026-12-17",
+      "provider": "claude",
+      "project": "-Users-anna-code-shop",
+      "cost_usd": 3.9402,
+      "calls": 74,
+      "sessions": 1,
+      "input_tokens": 1594,
+      "output_tokens": 77078,
+      "cache_read_tokens": 6088685,
+      "cache_write_tokens": 234912
+    }
+  ],
+  "projects": [
+    {
+      "name": "-Users-anna-code-shop",
+      "provider": "claude",
+      "cost_usd": 11.8354,
+      "calls": 264,
+      "sessions": 6,
+      "input_tokens": 50994,
+      "output_tokens": 265992,
+      "cache_read_tokens": 22576721,
+      "cache_write_tokens": 796108
+    }
+  ],
+  "models": {
+    "claude-haiku-5-5": {
+      "calls": 145,
+      "cost_usd": 0.8624,
+      "input_tokens": 2955,
+      "output_tokens": 144547,
+      "cache_read_tokens": 13288227,
+      "cache_write_tokens": 470555
+    }
+  },
+  "activities": [{"name": "exploration", "calls": 34, "share_pct": 38.64}],
+  "tools": [{"name": "Read", "calls": 85, "share_pct": 39.35}],
+  "mcp": [],
+  "shell": [{"name": "Bash", "calls": 162, "share_pct": 100.0}]
+}
+```
+
+The name of the file is in `Content-Disposition` and `X-Suggested-Filename`.
+
+## Code quality
+
+### GET /api/static-analysis/session/{session_id}
+
+How a session changed the code's complexity, lint and types.
+
+It shows what [`stax analyze session`](cli-reference.md#stax-analyze-session) found, and
+analyses nothing itself. For a session that wasn't analysed the list is empty.
+
+```json
+{
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "findings": [
+    {
+      "file_path": "cart.py",
+      "language": "python",
+      "ts": "2026-12-23T15:06:03.891Z",
+      "metric": "complexity",
+      "pre_value": 12.0,
+      "post_value": 9.0,
+      "delta": -3.0,
+      "details_json": "{}"
+    }
+  ],
+  "summary": {
+    "files": 1,
+    "languages": ["python"],
+    "metrics": {"complexity": {"files": 1, "avg_delta": -3.0, "improved": 1, "regressed": 0, "neutral": 0}},
+    "headline": "Reduced complexity by 3.0 on average across 1 files."
+  }
+}
+```
+
+### GET /api/static-analysis/session/{session_id}/quality
+
+A local model's grade for a session.
+
+Graded by the model in your Ollama when it is asked for the first time, then stored.
+
+```json
+{
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "overall_score": 7.5,
+  "grades": {"goal_clarity": 8.0, "execution_efficiency": 7.0, "success": 7.5},
+  "rationale": "The goal was clear, and the tests passed at the second try.",
+  "suggestions": ["Say which tests to run."],
+  "graded_at": "2026-12-23T19:32:59.610331Z",
+  "grade_source": "llm"
+}
+```
+
+Without Ollama every grade is 5 and `grade_source` is `fallback`. `404` for an unknown
+session.
+
+### POST /api/static-analysis/session/{session_id}/grade
+
+Grade a session again.
+
+It has no body and answers like `quality`.
 
 ## Live
 
-Live-observability surface (Spec 13) for the dashboard's Live tab.
-
 ### GET /api/live/stats
 
-One-shot snapshot: rolling burn, per-tool latency percentiles, the current SSE watermarks, and watcher
-state. No query parameters.
+What is being spent right now.
 
-**Response**
+Takes `timezone_offset`.
 
 ```json
 {
   "burn": {
     "window_minutes": 5,
-    "window_cost": 0.84,
-    "per_minute": 0.168,
-    "per_hour": 10.08,
-    "today_cost": 22.40,
-    "month_to_date": 311.90,
-    "projected_month_end": 540.12,
-    "ts": "2026-05-19T17:00:00+00:00"
+    "window_cost": 0.0,
+    "per_minute": 0.0,
+    "per_hour": 0.0,
+    "today_cost": 5.4779,
+    "month_to_date": 33.6236,
+    "projected_month_end": 45.3188,
+    "ts": "2026-12-23T20:14:34+00:00"
   },
-  "tool_latency": [
-    {"tool_name": "Bash", "samples": 412, "p50": 0.8, "p95": 4.2, "p99": 9.1}
-  ],
-  "watermarks": {"event_id": 228311, "tool_call_id": 41020},
-  "watcher": {"running": true}
+  "tool_latency": [{"tool_name": "Bash", "samples": 33, "p50": 43.401, "p95": 63.83, "p99": 68.163}],
+  "watermarks": {"event_id": 2196, "tool_call_id": 1756},
+  "watcher": {"running": false}
 }
 ```
 
-`tool_latency` percentiles are in seconds, sorted by sample count, capped at the top 6 tools.
-`watcher.running` is `true` / `false` / `"unknown"`.
-
-**Status codes:** `200` always.
-
----
+`tool_latency` is in seconds, for the six tools used most.
 
 ### GET /api/live/stream
 
-Server-Sent Events stream for the Live tab. Returns `text/event-stream`; each message is a
-`event: <name>\ndata: <json>\n\n` block.
+The same as a stream of events.
 
-**Event names and payloads**
+Server-sent events (`text/event-stream`), until you close the connection:
 
-- `ready` — emitted once on connect: `{type, ts, payload: {watermarks, watcher, burn_interval_seconds}}`.
-- `event` — a new `usage_events` row: `{type, ts, payload: {…row…}}`.
-- `tool_call` — a new tool-call row: `{type, ts, payload: {…row…}}`.
-- `burn_tick` — emitted every 5s: `{type, ts, payload: {…rolling burn…}}`.
+| Event | When | `payload` |
+| --- | --- | --- |
+| `ready` | once, at the start | `watermarks`, `watcher`, `burn_interval_seconds` |
+| `event` | a reply was stored | its tokens and cost |
+| `tool_call` | a tool was used | its name and file |
+| `burn_tick` | every five seconds | the `burn` block |
 
-The store is polled every 2s; each cycle emits at most 100 rows per stream. The loop exits within ~100ms of
-a client disconnect.
+```text
+event: ready
+data: {"type":"ready","ts":"…","payload":{…}}
+```
 
-**Status codes:** `200`, then the stream stays open until the client disconnects.
+## Store and settings
 
----
+### GET /api/health
+
+Is the server up.
+
+```json
+{
+  "status": "ok",
+  "services": {"search": true, "tags": true, "qa": true, "bookmarks": true, "pricing": true}
+}
+```
+
+### GET /api/etl/status
+
+Is the store up to date.
+
+```json
+{
+  "watcher": {
+    "running": true,
+    "doing": "watching",
+    "files_read": null,
+    "files": null,
+    "last_refresh_ts": "2026-12-23T19:41:05+00:00",
+    "seconds_since_refresh": 6,
+    "lock_held_by": 33431
+  },
+  "marts": {
+    "daily": {"watermark": 2196, "row_count": 66, "last_refresh_ts": "2026-12-23T19:41:05+00:00"},
+    "session": {"watermark": 2196, "row_count": 67, "last_refresh_ts": "2026-12-23T19:41:05+00:00"},
+    "project": {"watermark": 2196, "row_count": 13, "last_refresh_ts": "2026-12-23T19:41:05+00:00"},
+    "provider_day": {
+      "watermark": 2196,
+      "row_count": 62,
+      "last_refresh_ts": "2026-12-23T19:41:05+00:00"
+    },
+    "model_day": {"watermark": 2196, "row_count": 63, "last_refresh_ts": "2026-12-23T19:41:05+00:00"}
+  },
+  "events": {
+    "total": 2196,
+    "max_id": 2196,
+    "by_provider": {"claude": 2072},
+    "by_cost_source": {"rate_card": 2196}
+  },
+  "coverage": {
+    "projects": 13,
+    "projects_with_mart": 13,
+    "projects_without_mart": 0,
+    "projects_without_mart_sample": []
+  },
+  "events_behind": 0,
+  "health": "live",
+  "current_job": null,
+  "last_job": null
+}
+```
+
+- `watcher.doing` is `reading` (with `files_read` of `files`), `correcting`, `watching`, or
+  `null` if nobody reads. `lock_held_by` is the process that does.
+- `marts` are the stored totals: up to which event each one counts, and how many rows it has.
+- `health` is `live`, `syncing` while events aren't in the totals yet, `stale` if nobody
+  reads new sessions, or `error` if the last backfill failed.
+- `coverage` counts projects that have no totals yet.
+
+### POST /api/etl/backfill
+
+Work out the stored totals again.
+
+Runs in the background; follow it in `current_job` and `last_job` of `/api/etl/status`. The
+body is `{}`, or `{"force": true}` to start from nothing.
+
+`202` with the job:
+
+```json
+{"job_id": "ec5f0435443049018140ec9ee6f4b0e4", "started_at": "2026-12-23T20:14:34+00:00"}
+```
+
+`409` with `{"error": "backfill_in_progress", "job_id": "…"}` if one is running.
+
+### GET /api/cfg
+
+All settings.
+
+```json
+{
+  "settings": {
+    "port": 8081,
+    "host": "127.0.0.1",
+    "auto_browser": true,
+    "max_date_range_days": 30,
+    "messages_initial_load": 500,
+    "log_level": "INFO",
+    "auto_reindex_on_ingest": true,
+    "currency": "USD",
+    "model_aliases": {},
+    "plan_name": null,
+    "plan_monthly_usd": null,
+    "plan_reset_day": 1,
+    "budget_monthly_usd": null,
+    "budget_daily_usd": null,
+    "plan_alert_thresholds": [50, 75, 90],
+    "discovery_budget_tokens": 2000,
+    "discovery_rank_weights": "0.5,0.2,0.3",
+    "proactive_enabled": false,
+    "proactive_types": "command-cluster,file-risk",
+    "proactive_max_per_session": 3,
+    "proactive_cooldown_hours": 24,
+    "proactive_dismiss_suppress_after": 3
+  },
+  "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
+}
+```
+
+What they mean: [`stax cfg ls`](cli-reference.md#stax-cfg-ls). To change one, use
+[`stax cfg set`](cli-reference.md#stax-cfg-set).
+
+### GET /api/cfg/currencies
+
+The currencies: US dollars.
+
+```json
+{
+  "common": ["USD"],
+  "supported": ["USD"],
+  "current": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
+}
+```
+
+### POST /api/cfg/currency
+
+Choose the currency.
+
+Only `{"code": "USD"}` is accepted. Everything else gets a `400`.
+
+### GET /api/cfg/model-aliases
+
+Names that a proxy gives to models.
+
+```json
+{"aliases": {"my-proxy/opus": "claude-opus-5-6"}}
+```
+
+### POST /api/cfg/model-aliases
+
+Add a name.
+
+```json
+{"from": "my-proxy/opus", "to": "claude-opus-5-6"}
+```
+
+Answers with all of them. `400` if one of the two is empty.
+
+### DELETE /api/cfg/model-aliases
+
+Remove a name.
+
+It goes into the address, as in `?from=my-proxy/opus`. `404` if there is none.
+
+### GET /api/pricing
+
+The price of every model, per token.
+
+```json
+{
+  "checked": "2026-12-23",
+  "pricing": {
+    "claude-fable-5-2": {
+      "input_cost_per_token": 8e-06,
+      "output_cost_per_token": 4e-05,
+      "cache_creation_cost_per_token": 1e-05,
+      "cache_creation_1h_cost_per_token": 1.6e-05,
+      "cache_read_cost_per_token": 2e-07
+    }
+  }
+}
+```
+
+The prices are part of the program. `checked` is the day they were last compared with the
+providers' lists.
+
+### GET /api/pricing/doctor
+
+Which of your models have no price.
+
+`limit` is the length of the lists, `50` unless given.
+
+```json
+{
+  "ok": true,
+  "summary": {
+    "total_events": 2196,
+    "total_cost_usd": 74.5607,
+    "unpriced_model_count": 0,
+    "billable_unpriced_model_count": 0,
+    "unknown_cost_source_model_count": 0,
+    "unknown_nonzero_cost_rows": 0,
+    "estimated_unpriced_exposure_usd": 0.0,
+    "assumed_model_count": 0
+  },
+  "unpriced_models": [],
+  "assumed_models": [],
+  "unknown_cost_source": [],
+  "prices": {"models": 150, "checked": "2026-12-23"}
+}
+```
+
+`assumed_models` are newer than the price list and priced like the version before them. `ok`
+is `false` if a model with tokens has no price.
+
+### GET /api/sync/status
+
+Whether this machine shares its totals, and with whom.
+
+```json
+{
+  "enabled": false,
+  "device_uuid": null,
+  "fingerprint": null,
+  "bucket_url": null,
+  "endpoint_url": null,
+  "shard_count": 0,
+  "pending": [],
+  "pending_count": 0,
+  "last_push_ts": null,
+  "peers": [],
+  "peer_count": 0,
+  "remote_rows": 0,
+  "all_devices_available": false,
+  "scanned_at": "2026-12-23T20:14:34+00:00"
+}
+```
+
+### GET /api/sync/overview
+
+Totals of all your machines.
+
+Only with `?scope=all-devices`, and if [sync](cli-reference.md#stax-sync-init) is set up.
+Otherwise:
+
+```json
+{
+  "scope": "this-device",
+  "merged": false,
+  "sync_enabled": false,
+  "hint": "pass ?scope=all-devices to union pulled peers"
+}
+```
+
+## Chat
+
+### GET /api/meta-agent/tools
+
+What the chat can look up.
+
+```json
+{
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "search_past_decisions",
+        "description": "Search the user's staxtrace store for past sessions whose messages men…",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "query": {"type": "string", "description": "Free-form text. Empty returns no matches."},
+            "limit": {
+              "type": "integer",
+              "description": "Max sessions to return (1..20). Default 5.",
+              "minimum": 1,
+              "maximum": 20
+            },
+            "project": {
+              "type": "string",
+              "description": "Optional project slug filter (matches ``projects.slug``)."
+            },
+            "since": {
+              "type": "string",
+              "description": "Optional cutoff. ``\"7d\"`` / ``\"30d\"`` / ``\"24h\"`` or an ISO timestamp."
+            }
+          },
+          "required": ["query"]
+        }
+      }
+    }
+  ],
+  "names": ["search_past_decisions"],
+  "max_hops": 5
+}
+```
+
+### POST /api/meta-agent/chat
+
+Ask about your sessions.
+
+Answered by a model in your Ollama, which looks things up with these tools.
+
+```json
+{
+  "messages": [{"role": "user", "content": "What did this project cost last week?"}],
+  "model": "qwen3:8b",
+  "project_slug": "-Users-anna-code-shop"
+}
+```
+
+`project_slug` says what "this project" is and can be left out. `"tools_enabled": false`
+turns the tools off. The answer comes line by line, one JSON object each:
+
+| `type` | Other fields |
+| --- | --- |
+| `tool_call` | `id`, `name`, `args` |
+| `tool_result` | `id`, `name`, `ok`, `data`, `duration_ms` |
+| `token` | `delta`, the next piece of the answer |
+| `done` | `hops`, how often it looked things up |
+| `error` | `message`; the last line, as is `done` |
+
+`400` without `messages` or `model`. If Ollama isn't running, the answer is a `200` with an
+`error` line.
+
+### GET /ollama-api/{path}
+
+Your Ollama, for the chat's list of models.
+
+Passes `GET`, `POST`, `PUT` and `DELETE` on to `/api/{path}` of the Ollama on this machine,
+or of the one in `STAXTRACE_OLLAMA_URL`. `502` if it isn't running.
 
 ## Webhooks
 
-Opt-in inbound receivers for PR / CI events. Each endpoint validates a signature header **before** parsing
-the body, and reads its signing secret from an environment variable — never the database. If the secret env
-var is unset the receiver returns `503` (opt-in by design; anonymous payloads are never accepted).
+They connect sessions with what became of them on GitHub, GitLab or another CI. Each one is
+off until its secret is set, and answers `503` until then.
 
-| Endpoint | Signature header | Secret env var |
-|----------|------------------|----------------|
-| `POST /api/webhooks/github` | `X-Hub-Signature-256` (HMAC-SHA256) | `STACKUNDERFLOW_GITHUB_WEBHOOK_SECRET` |
-| `POST /api/webhooks/gitlab` | `X-Gitlab-Token` (static-token compare) | `STACKUNDERFLOW_GITLAB_WEBHOOK_SECRET` |
-| `POST /api/webhooks/ci` | `X-Webhook-Signature-256` (HMAC-SHA256) | `STACKUNDERFLOW_CI_WEBHOOK_SECRET` |
+### POST /api/webhooks/github
 
-All comparisons use `hmac.compare_digest`. `github` handles `pull_request` and `workflow_run` events (and
-replies `{"status": "pong"}` to a `ping`); `gitlab` handles `merge_request` and `pipeline`; `ci` accepts a
-generic workflow-run-shaped body.
+Pull requests and workflow runs of GitHub.
 
-**Response** — a small status object echoed back to the sender, for example:
+Secret: `STAXTRACE_GITHUB_WEBHOOK_SECRET`. The signature is in `X-Hub-Signature-256`
+(HMAC-SHA256). Events: `pull_request`, `workflow_run`, `ping`.
+
+### POST /api/webhooks/gitlab
+
+Merge requests and pipelines of GitLab.
+
+Secret: `STAXTRACE_GITLAB_WEBHOOK_SECRET`, sent as it is in `X-Gitlab-Token`. Events:
+`merge_request`, `pipeline`.
+
+### POST /api/webhooks/ci
+
+Runs of any other CI.
+
+Secret: `STAXTRACE_CI_WEBHOOK_SECRET`. The signature is in `X-Webhook-Signature-256`
+(HMAC-SHA256). The body is shaped like GitHub's `workflow_run`.
+
+All three answer alike:
 
 ```json
 {"status": "ok", "kind": "pr", "verb": "inserted", "pr_number": 412}
 ```
 
-An unrecognised event type is accepted with `{"status": "ignored", ...}` rather than failing.
-
-**Status codes:** `200` accepted (including the `ignored` case); `400` invalid JSON or a payload missing
-required fields; `403` missing or mismatched signature; `503` the signing secret env var is unset.
+`status` is `ignored` for other events. `400` if the body can't be read, `403` if the
+signature is wrong or missing.

@@ -8,28 +8,11 @@ body:
       value: |
         Thanks for taking the time to file a bug. Clear repro steps make a huge difference — the more specific you can be about what you did and what you saw, the faster this gets fixed.
 
-  - type: dropdown
+  - type: input
     id: version
     attributes:
-      label: StackUnderflow version
-      description: Output of `stackunderflow --version`.
-      options:
-        - 0.3.0
-        - 0.2.x
-        - main (from source)
-        - other (specify in description)
-    validations:
-      required: true
-
-  - type: dropdown
-    id: python
-    attributes:
-      label: Python version
-      options:
-        - "3.10"
-        - "3.11"
-        - "3.12"
-        - other
+      label: staxtrace version
+      description: Output of `stax --version`.
     validations:
       required: true
 
@@ -38,9 +21,9 @@ body:
     attributes:
       label: Operating system
       options:
-        - macOS
+        - macOS (Apple chip)
+        - macOS (Intel)
         - Linux
-        - Windows
         - other
     validations:
       required: true
@@ -49,8 +32,8 @@ body:
     id: install
     attributes:
       label: How did you install it?
-      description: pip, pipx, from source, etc.
-      placeholder: pipx install stackunderflow
+      description: Homebrew, a release archive, from source, etc.
+      placeholder: brew install 0bserver07/tap/staxtrace
     validations:
       required: true
 
@@ -60,7 +43,7 @@ body:
       label: What you did
       description: Minimal steps to reproduce. Include commands, config, and any relevant input.
       placeholder: |
-        1. Ran `stackunderflow init`
+        1. Ran `stax init`
         2. Opened the dashboard
         3. Clicked ...
     validations:
@@ -77,7 +60,7 @@ body:
     id: actual
     attributes:
       label: What actually happened
-      description: Paste full tracebacks where possible. Don't truncate.
+      description: Paste the full output where possible. Check it for paths, names and keys you don't want to publish.
       render: shell
     validations:
       required: true
@@ -86,7 +69,7 @@ body:
     id: extra
     attributes:
       label: Logs, screenshots, or other context
-      description: Optional. Drag-and-drop images, paste logs, or link to a gist.
+      description: Optional. `stax doctor` output helps. Please don't attach session logs or the store, because they hold your conversations.
 
   - type: checkboxes
     id: searched

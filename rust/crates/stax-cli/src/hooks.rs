@@ -57,17 +57,17 @@ pub enum HooksVerb {
         /// Show what would change; write nothing.
         #[arg(long = "dry-run")]
         dry_run: bool,
-        /// Store full hook payloads (prompt text, tool output) instead of sanitised
-        /// metadata. Off by default — the conservative choice.
+        /// Store all that the hooks are given (prompts, what tools printed), not
+        /// only that something happened. Off by default.
         #[arg(long = "capture-content")]
         capture_content: bool,
-        /// Also install the context-injection hooks (SessionStart / UserPromptSubmit /
-        /// PreToolUse) that feed StackUnderflow's memory back into the live agent.
-        /// Opt-in separately from capture; off by default.
+        /// Also install the hooks that tell the agent what staxtrace knows: when a
+        /// session starts, at a prompt, and before a file is changed. Off by
+        /// default.
         #[arg(long)]
         inject: bool,
     },
-    /// Rewrite stale StackUnderflow hook commands to the portable form (changes nothing else).
+    /// Rewrite stale staxtrace hook entries in place (changes nothing else).
     Repair {
         /// project = cwd's git root; user = ~/.claude; all = walk $HOME for every .claude/settings.json
         #[arg(long, default_value = "project", value_parser = ["project", "user", "all"])]

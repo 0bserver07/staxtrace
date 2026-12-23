@@ -236,8 +236,7 @@ async fn get_benchmark(State(state): State<AppState>, RawQuery(raw): RawQuery) -
     .await
     .map_err(|err| join_failure(&err))??;
 
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
     convert_report_costs(&mut report, rate_from(&currency));
 
     // `report.get("warning")` is read AFTER the conversion, from the same
@@ -301,8 +300,7 @@ async fn get_benchmark_recommend(
     .await
     .map_err(|err| join_failure(&err))??;
 
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
     let rate = rate_from(&currency);
     // `if rate != 1.0 and isinstance(rec.get("evidence"), dict)` — the guard is
     // on the whole pair, so a null evidence block is skipped entirely.
@@ -422,7 +420,7 @@ mod tests {
         convert_report_costs(&mut report, 1.0);
         assert_eq!(report, original);
         // …and the USD payload the harness serves has exactly that rate.
-        let currency = active_currency_payload("USD").expect("USD resolves");
+        let currency = active_currency_payload("USD");
         assert_eq!(rate_from(&currency), 1.0);
         assert_eq!(
             JsonBody::ok(currency).render(),

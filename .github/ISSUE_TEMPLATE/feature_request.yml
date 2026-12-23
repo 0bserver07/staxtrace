@@ -12,7 +12,7 @@ body:
     id: problem
     attributes:
       label: The problem you're hitting
-      description: What are you trying to do? Where does StackUnderflow get in the way or fall short today?
+      description: What are you trying to do? Where does staxtrace get in the way or fall short today?
     validations:
       required: true
 

@@ -60,8 +60,8 @@ pub struct RiskArgs {
 pub enum RiskVerb {
     /// Risk summary for PATH: how many sessions reverted / failed / worked.
     ///
-    /// Counts distinct sessions classified by the v0.7.2 outcome heuristic.
-    /// ``recent_session_ids`` is the up-to-5 most recent failure-mode
+    /// Counts distinct sessions classified by the outcome heuristic.
+    /// `recent_session_ids` is the up-to-5 most recent failure-mode
     /// sessions (reverted ∪ failed) for the file.
     File(RiskFileArgs),
 }
@@ -69,9 +69,7 @@ pub enum RiskVerb {
 /// `risk file PATH`.
 #[derive(Debug, Args)]
 pub struct RiskFileArgs {
-    /// `click.Path(file_okay=True, dir_okay=True)` — and `exists` defaults to
-    /// `False`, so Click performs **no** filesystem check. A missing path is a
-    /// normal run that finds nothing, not an exit-2 parameter error.
+    /// The file. It does not have to exist any more
     #[arg(value_name = "PATH")]
     pub path: String,
     /// Only sessions whose activity is newer than this. Accepts '7d', '1w',

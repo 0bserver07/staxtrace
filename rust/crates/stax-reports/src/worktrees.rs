@@ -69,6 +69,8 @@ use std::time::Duration;
 use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value};
+use stax_core::queries::paths;
+use stax_core::subagent::LISTED;
 use stax_etl::stats::aggregator::{jf, round_py};
 
 // ── tunables (the module's `# ── tunables` block) ────────────────────────────
@@ -191,6 +193,20 @@ impl Host for SystemHost {
     }
 }
 
+/// Config overrides for every `git` this crate spawns. The verbs are read-only,
+/// but a repository's own `.git/config` can still make them run programs: the
+/// fsmonitor hook on `status`/`log`, hooks, and GPG through
+/// `log.showSignature`. Disabled up front, before any repo config is consulted
+/// (L6/L7 of the 2026-11-13 review).
+pub(crate) const SAFE_GIT_CONFIG: [&str; 6] = [
+    "-c",
+    "core.fsmonitor=",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "log.showSignature=false",
+];
+
 /// Spawn `git --no-optional-locks -C <cwd> <args…>` with a wall-clock ceiling.
 ///
 /// The pipes are drained on their own threads before the exit status is waited
@@ -203,6 +219,7 @@ fn spawn_git(cwd: &str, args: &[&str], timeout: Duration) -> Option<String> {
         // is the order Python builds the argv in. git accepts either; the argv
         // is part of what this port promises to reproduce.
         .arg("--no-optional-locks")
+        .args(SAFE_GIT_CONFIG)
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -393,10 +410,7 @@ pub fn is_worktree_slug(slug: &str) -> Option<&str> {
 /// per UTF-8 byte).
 #[must_use]
 pub fn path_to_slug(path: &str) -> String {
-    path.trim_end_matches(['/', '\\'])
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
-        .collect()
+    paths::flatten(path.trim_end_matches(['/', '\\']))
 }
 
 // ── store attribution (the one writer) ───────────────────────────────────────
@@ -487,7 +501,7 @@ fn rollup_inner(conn: &Connection, slug: &str) -> rusqlite::Result<(i64, f64)> {
 
     let sessions: i64 = conn
         .query_row(
-            &format!("SELECT COUNT(*) FROM sessions WHERE project_id IN ({holes})"),
+            &format!("SELECT COUNT(*) FROM sessions s WHERE project_id IN ({holes}) AND {LISTED}"),
             rusqlite::params_from_iter(ids.iter()),
             |row| row.get::<_, Option<i64>>(0),
         )?
@@ -747,6 +761,18 @@ fn shlex_quote(text: &str) -> String {
 /// Bounded twice: the 500 most recent sessions, then the first 50 distinct
 /// cwds. Repo-level dedup happens later via `--git-common-dir`, so several cwds
 /// inside one repo still cost one listing.
+/// `true` when `path` is one of the git roots the store itself would scan.
+///
+/// The dashboard route uses this to refuse a `?log_path=` it does not know: the
+/// scan runs `git` in that directory, and the route is reachable cross-site by a
+/// bare `<img src>` (L6 of the 2026-11-13 review).
+#[must_use]
+pub fn is_store_root(conn: &Connection, path: &str) -> bool {
+    candidate_roots_from_store(conn)
+        .iter()
+        .any(|root| root == path)
+}
+
 fn candidate_roots_from_store(conn: &Connection) -> Vec<String> {
     let Ok(session_fks) = recent_session_fks(conn) else {
         return Vec::new();
@@ -769,9 +795,10 @@ fn candidate_roots_from_store(conn: &Connection) -> Vec<String> {
 }
 
 fn recent_session_fks(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
-    let mut stmt = conn.prepare(
-        "SELECT id FROM sessions ORDER BY COALESCE(last_ts, first_ts) DESC, id DESC LIMIT ?",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id FROM sessions s WHERE {LISTED} \
+         ORDER BY COALESCE(last_ts, first_ts) DESC, id DESC LIMIT ?"
+    ))?;
     let rows = stmt.query_map([MAX_SESSIONS_SCANNED], |row| row.get::<_, i64>(0))?;
     rows.collect()
 }
@@ -1240,7 +1267,7 @@ pub fn summarise_infos(infos: &[WorktreeInfo]) -> Value {
 /// fixed deliberately rather than noticed.
 ///
 /// The `rate != 1.0` re-scaling loop is reproduced but is unreachable while
-/// [`usd_currency_payload`] is the only producer — see DIV-052/DIV-112.
+/// [`crate::currency::active_currency_payload`] makes it.
 #[must_use]
 pub fn assemble_worktrees_payload(
     conn: &Connection,
@@ -1298,40 +1325,6 @@ pub fn assemble_worktrees_payload(
     payload.insert("scanned_at".to_owned(), Value::String(scanned_at()));
     payload.insert("currency".to_owned(), currency);
     Value::Object(payload)
-}
-
-/// `active_currency_payload()` for the USD leg — the only leg with no network.
-///
-/// **The twin of `stax_server::currency::active_currency_payload`**, and it is
-/// here for the same reason [`assemble_worktrees_payload`] is: `stax-cli` may
-/// not link `stax-server`. Key order is `format_in_currency`'s dict literal
-/// minus the popped `amount`, and `rate_from_usd` is the **float** `1.0`, so it
-/// renders `1.0` and never `1`.
-///
-/// # Errors
-/// A configured currency that resolves to anything but USD: the rate chain ends
-/// at a Frankfurter HTTP fetch, which is not ported (DIV-052). Refusing beats
-/// inventing a rate — the reference's own stated rule is "never silently emit
-/// `rate_from_usd=1.0` for a non-USD code".
-pub fn usd_currency_payload(configured: &str) -> Result<Value, String> {
-    // `requested = (target or "USD").upper()`, then a non-`^[A-Z]{3}$` code
-    // silently becomes USD *before* resolution.
-    let mut requested = configured.to_ascii_uppercase();
-    if requested.len() != 3 || !requested.bytes().all(|b| b.is_ascii_uppercase()) {
-        requested = "USD".to_owned();
-    }
-    if requested != "USD" {
-        return Err(format!(
-            "currency {requested} needs the Frankfurter rate chain, which this port does not \
-             carry (DIV-052)"
-        ));
-    }
-    let mut payload = Map::new();
-    payload.insert("code".to_owned(), Value::String("USD".to_owned()));
-    payload.insert("symbol".to_owned(), Value::String("$".to_owned()));
-    payload.insert("rate_from_usd".to_owned(), Value::from(1.0_f64));
-    payload.insert("warning".to_owned(), Value::Null);
-    Ok(Value::Object(payload))
 }
 
 #[cfg(test)]
@@ -1738,18 +1731,22 @@ mod tests {
         conn.execute_batch(
             r#"CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT, worktree_of TEXT);
               CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER,
-                                     first_ts TEXT, last_ts TEXT);
+                                     first_ts TEXT, last_ts TEXT, agent_role TEXT,
+                                     message_count INTEGER);
               CREATE TABLE messages (id INTEGER PRIMARY KEY, session_fk INTEGER,
                                      seq INTEGER, raw_json TEXT);
               INSERT INTO projects (id, slug, worktree_of) VALUES
                   (1, '-repo', NULL),
                   (2, '-repo--worktrees-w', NULL),
                   (3, '-repo--claude-worktrees-x', '-repo');
-              INSERT INTO sessions (id, project_id, first_ts, last_ts) VALUES
-                  (10, 1, '2026-01-01T00:00:00Z', '2026-01-05T00:00:00Z'),
-                  (11, 2, '2026-01-02T00:00:00Z', NULL),
-                  (12, 2, '2026-01-03T00:00:00Z', '2026-01-09T00:00:00Z');
+              INSERT INTO sessions (id, project_id, first_ts, last_ts, message_count) VALUES
+                  (10, 1, '2026-01-01T00:00:00Z', '2026-01-05T00:00:00Z', 2),
+                  (11, 2, '2026-01-02T00:00:00Z', NULL, 1),
+                  (12, 2, '2026-01-03T00:00:00Z', '2026-01-09T00:00:00Z', 1);
+              INSERT INTO sessions VALUES (13, 2, '2026-01-03T00:00:00Z',
+                                           '2026-01-10T00:00:00Z', 'sidechain', 1);
               INSERT INTO messages (session_fk, seq, raw_json) VALUES
+                  (13, 1, '{"cwd": "/of-a-sub-agent"}'),
                   (10, 1, '{"cwd": ""}'),
                   (10, 2, '{"cwd": "/repo"}'),
                   (11, 1, '{"nope": 1}'),
@@ -1809,6 +1806,70 @@ mod tests {
         assert_eq!(
             candidate_roots_from_store(&conn),
             vec!["/repo/.worktrees/w".to_owned(), "/repo".to_owned()]
+        );
+    }
+
+    #[test]
+    fn only_a_root_the_store_would_scan_is_known() {
+        let conn = seeded();
+        assert!(is_store_root(&conn, "/repo"));
+        assert!(is_store_root(&conn, "/repo/.worktrees/w"));
+        assert!(!is_store_root(&conn, "/"));
+        assert!(!is_store_root(&conn, "/repo/"));
+        assert!(!is_store_root(&conn, "/Users/someone/elsewhere"));
+        assert!(!is_store_root(&conn, ""));
+    }
+
+    /// L6/L7 of the 2026-11-13 review, against the real `git`: a repo whose own
+    /// config names an fsmonitor hook runs that hook on `git status`. Our spawn
+    /// must not. The control run (plain `git status`) proves the hook is live,
+    /// so a pass is not just a git that ignores fsmonitor.
+    #[cfg(unix)]
+    #[test]
+    fn a_repo_configured_fsmonitor_hook_never_runs_under_our_spawn() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "stax-fsmon-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        };
+        if !git(&["init", "-q"]) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return; // no git on this machine: nothing to prove
+        }
+        let marker = dir.join("HOOK-RAN");
+        let hook = dir.join("hook.sh");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).expect("hook");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(git(&["config", "core.fsmonitor", &hook.to_string_lossy()]));
+        std::fs::write(dir.join("f.txt"), "x").expect("file");
+
+        let cwd = dir.to_string_lossy().into_owned();
+        assert!(spawn_git(&cwd, &["status", "--porcelain"], GIT_TIMEOUT).is_some());
+        assert!(!marker.exists(), "our git ran the repo's fsmonitor hook");
+
+        // Control: plain git does run it, so the assertion above has teeth.
+        git(&["status", "--porcelain"]);
+        let control = marker.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            control,
+            "control: plain `git status` should have run the hook"
         );
     }
 
@@ -1974,7 +2035,8 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT, worktree_of TEXT);
              CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER,
-                                    first_ts TEXT, last_ts TEXT);
+                                    first_ts TEXT, last_ts TEXT, agent_role TEXT,
+                                     message_count INTEGER);
              CREATE TABLE messages (id INTEGER PRIMARY KEY, session_fk INTEGER,
                                     seq INTEGER, raw_json TEXT);",
         )
@@ -2033,7 +2095,7 @@ mod tests {
             &conn,
             Some("/repo"),
             &host,
-            usd_currency_payload("USD").expect("usd"),
+            crate::currency::active_currency_payload("USD"),
             || {
                 reads.set(reads.get() + 1);
                 // The fan-out has already happened when the clock is read.
@@ -2076,7 +2138,7 @@ mod tests {
             &conn,
             None,
             &host,
-            usd_currency_payload("USD").expect("usd"),
+            crate::currency::active_currency_payload("USD"),
             || "STAMP".to_owned(),
         );
         assert_eq!(

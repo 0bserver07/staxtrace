@@ -4,9 +4,7 @@
 //! the pipeline's own `classifier` / `enricher` / `aggregator` functions so the
 //! materialised counts are identical to `get_project_stats` (the Python suite's
 //! equivalence tests pin that). Porting the marts therefore means porting those
-//! functions, and porting them **bug-for-bug** — `classifier._determine_kind`'s
-//! fall-through to `"assistant"` is DIV-002 and 5,656 turns on the live store
-//! depend on it staying wrong (`docs/specs/rust-port.md` §6b divergence 2).
+//! functions.
 //!
 //! Scope, as of wave 5 batch E: the whole `stats/` package except
 //! `enricher.scan_sessions` and `aggregator.recompute_tz_stats` (each named in
@@ -31,10 +29,10 @@
 
 pub mod aggregator;
 pub mod classifier;
-pub mod command_analysis;
 pub mod dataset;
 pub mod enricher;
 pub mod formatter;
+pub mod line;
 pub mod pydatetime;
 pub mod pytext;
 pub mod sha256;

@@ -15,6 +15,7 @@
 import { useEffect, useState, useCallback } from 'react'
 import { IconChevronRight, IconChevronLeft, IconMessageChatbot } from '@tabler/icons-react'
 import MetaAgentInterface from '../discussion/MetaAgentInterface'
+import { formatProjectName } from '../../services/nameMode'
 import {
   _readPersisted,
   _writePersisted,
@@ -56,7 +57,7 @@ export default function MetaAgentSidebar({
       const w = window.innerWidth
       if (w < 768) setState(HIDDEN)
       else if (state === HIDDEN) {
-        setState(_readPersisted() || (w >= 1280 ? EXPANDED : COLLAPSED))
+        setState(_readPersisted() || COLLAPSED)
       } else {
         // Pick up persisted-state changes triggered by the header toggle.
         const persisted = _readPersisted()
@@ -93,11 +94,7 @@ export default function MetaAgentSidebar({
           </button>
         </div>
         <div className="flex-1 overflow-hidden">
-          <MetaAgentInterface
-            currentQA={null}
-            currentSessionFile={null}
-            selectedProject={selectedProject}
-          />
+          <MetaAgentInterface selectedProject={selectedProject} />
         </div>
       </div>
     )
@@ -141,9 +138,9 @@ export default function MetaAgentSidebar({
         {selectedProject && (
           <span
             className="px-1.5 py-0.5 text-[10px] bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300 rounded font-mono truncate max-w-[120px]"
-            title={`Scoped to ${selectedProject}`}
+            title={`Asks about ${selectedProject}`}
           >
-            {selectedProject}
+            {formatProjectName(selectedProject)}
           </span>
         )}
         <span className="flex-1" />
@@ -157,11 +154,7 @@ export default function MetaAgentSidebar({
         </button>
       </header>
       <div className="flex-1 overflow-hidden">
-        <MetaAgentInterface
-          currentQA={null}
-          currentSessionFile={null}
-          selectedProject={selectedProject}
-        />
+        <MetaAgentInterface selectedProject={selectedProject} />
       </div>
     </aside>
   )

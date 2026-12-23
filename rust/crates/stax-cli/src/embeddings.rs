@@ -24,23 +24,7 @@ use stax_core::queries;
 /// `embeddings._resolve_endpoints(None)` read from this process's environment.
 #[must_use]
 pub fn endpoints_from_process() -> Vec<(String, Option<String>)> {
-    let api_key = stax_core::settings::env_var("OLLAMA_API_KEY")
-        .ok_or(())
-        .ok()
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            std::env::var("OLLAMA_API_KEY")
-                .ok()
-                .filter(|value| !value.is_empty())
-        });
-    ask::resolve_endpoints(
-        std::env::var("OLLAMA_URL").ok().as_deref(),
-        stax_core::settings::env_var("OLLAMA_URL")
-            .ok_or(())
-            .ok()
-            .as_deref(),
-        api_key.as_deref(),
-    )
+    ask::endpoints_from_env()
 }
 
 /// `embeddings._resolve_model(model)` — the flag, else the env, else the default.

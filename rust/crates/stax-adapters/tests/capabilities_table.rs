@@ -33,14 +33,7 @@ fn every_provider_row_in_the_shipped_table_loads() {
         stax_adapters::capabilities::FILE_SCHEMA,
         "the data file's schema string"
     );
-    // 20 providers ship today; the assertion is on "all of them", not on a
-    // hardcoded list of names — the count is derived from the file itself.
     assert_eq!(table.len(), table.providers().len());
-    assert!(
-        table.len() >= 20,
-        "expected the full provider set, got {}",
-        table.len()
-    );
     for cap in table.iter() {
         assert!(!cap.provider.is_empty());
         assert!(!cap.label.is_empty(), "{} has no label", cap.provider);
@@ -79,11 +72,9 @@ fn every_registered_adapter_has_a_capabilities_row() {
 }
 
 #[test]
-fn the_table_and_the_registry_cover_the_same_twenty_providers() {
-    // The other half of Python's drift test, which only became assertable when
-    // the twentieth provider landed: a curated row with no adapter behind it is
-    // a support matrix that lies in the *other* direction — it advertises a
-    // fidelity nothing can deliver.
+fn the_table_and_the_registry_cover_the_same_providers() {
+    // A curated row with no adapter behind it is a support matrix that lies: it
+    // advertises a fidelity nothing can deliver.
     let table = table();
     let mut registered = registered_names();
     registered.sort();
@@ -94,7 +85,6 @@ fn the_table_and_the_registry_cover_the_same_twenty_providers() {
         registered, curated,
         "the registry and capabilities.json disagree about which providers exist"
     );
-    assert_eq!(registered.len(), 20, "the full provider set");
 }
 
 #[test]

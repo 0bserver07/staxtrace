@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
+use stax_core::subagent::LISTED;
 
 use crate::click::{Output, UsageError};
 use crate::compare::sort_keys;
@@ -299,11 +300,11 @@ fn run_quality(args: &QualityArgs) -> Result<Output> {
     let conn = crate::reports::open_store()?;
 
     if args.all_flag {
-        let mut statement = conn.prepare(
-            "SELECT session_id FROM sessions \
-             WHERE first_ts IS NOT NULL \
-               AND session_id NOT IN (SELECT session_id FROM session_quality_metrics)",
-        )?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT session_id FROM sessions s \
+             WHERE first_ts IS NOT NULL AND {LISTED} \
+               AND session_id NOT IN (SELECT session_id FROM session_quality_metrics)"
+        ))?;
         let sessions: Vec<String> = statement
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;

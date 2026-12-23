@@ -775,7 +775,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             body,
-            r#"{"session_id":"sess","events":[{"seq":0,"ts":"2026-01-01T00:00:00Z","message_id":1,"tool_name":"Read","summary":"Read repo/a.py","target_path":"/repo/a.py","byte_count":4,"success":null,"duration_ms":1000,"payload_excerpt":"/repo/a.py\n⇒ body","session_id":"sess"}],"total":1,"truncated":false}"#
+            r#"{"session_id":"sess","events":[{"seq":0,"ts":"2026-01-01T00:00:00Z","message_id":1,"tool_name":"Read","summary":"Read repo/a.py","target_path":"/repo/a.py","byte_count":4,"success":true,"duration_ms":1000,"payload_excerpt":"/repo/a.py\n⇒ body","session_id":"sess"}],"total":1,"truncated":false}"#
         );
     }
 

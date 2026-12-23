@@ -20,7 +20,7 @@ import type {
   Trends,
 } from '../../types/api'
 import { getParam, openInteraction, openSession } from '../../services/navigation'
-import { buildCostDataQuery } from '../../services/api'
+import { getCostData } from '../../services/api'
 import { useFilters } from '../../services/filters'
 import { formatModelName } from '../../services/format'
 import TrendDeltaStrip from '../cost/TrendDeltaStrip'
@@ -109,13 +109,8 @@ interface CostData {
  * the `tool_costs` block off `tool_mart` (which is day-keyed). The response's
  * `tool_costs_windowed` says whether the window actually applied.
  */
-async function fetchCostData(models: string[], range: RangeKey): Promise<CostData> {
-  const res = await fetch(`/api/cost-data${buildCostDataQuery(models, range)}`)
-  if (!res.ok) {
-    const text = await res.text().catch(() => '')
-    throw new Error(`${res.status} ${res.statusText}${text ? `: ${text}` : ''}`)
-  }
-  return res.json() as Promise<CostData>
+function fetchCostData(models: string[], range: RangeKey): Promise<CostData> {
+  return getCostData<CostData>(models, range)
 }
 
 function parseTs(iso: string | undefined | null): number | null {

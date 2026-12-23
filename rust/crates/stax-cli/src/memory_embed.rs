@@ -81,7 +81,7 @@ pub fn run_memory_embed(args: &EmbedArgs) -> Result<Output> {
         return Ok(Output {
             stdout: String::new(),
             stderr: "No Ollama reachable. Point it at your cloud with \
-                     STACKUNDERFLOW_OLLAMA_URL (+ STACKUNDERFLOW_OLLAMA_API_KEY), or start \
+                     STAXTRACE_OLLAMA_URL (+ STAXTRACE_OLLAMA_API_KEY), or start \
                      a local Ollama, then re-run `stax memory embed`.\n"
                 .to_owned(),
             code: 1,
@@ -142,7 +142,7 @@ pub fn run_memory_embed(args: &EmbedArgs) -> Result<Output> {
         out.push_str(&format!(
             "0 embedded — everything is already vectorised, or the embed model \
              isn't available. Pull it with `ollama pull {}` \
-             (or set STACKUNDERFLOW_EMBED_MODEL) and re-run.\n",
+             (or set STAXTRACE_EMBED_MODEL) and re-run.\n",
             ask::DEFAULT_EMBED_MODEL
         ));
     }

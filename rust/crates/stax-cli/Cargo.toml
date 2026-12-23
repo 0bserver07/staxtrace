@@ -61,8 +61,7 @@ stax-sync = { path = "../stax-sync" }
 # tranche and this is that crate. `stax-cli`'s dependency graph no longer
 # contains axum, tokio, tower, tower-http or hyper.
 stax-reports = { path = "../stax-reports" }
-# `build_report`'s pre-backfill fallback path re-derives cost, and the CLI's
-# engine is the MANIFEST one (`cli.py` never calls `use_price_book_store`).
+# Reading, normalising and pricing sessions.
 stax-etl = { path = "../stax-etl" }
 # WAVE 8 TRANCHE 2 — `hooks install|uninstall|status|repair|run` are thin
 # wrappers over the wave-6 sidecar crate: the templates, the handlers and the

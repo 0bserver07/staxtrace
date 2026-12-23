@@ -2,7 +2,7 @@
 
 **Date:** 2026-04-30
 **Status:** Design — ready for Wave 2 implementation
-**Inputs:** `codeburn-catalog.md`, `adapter-audit.md`, `cost-calc-design.md`, `local-inventory.md`
+**Inputs:** `codeburn-catalog.md`, `adapter-audit.md`, `cost-calc-design.md`, and a per-machine data inventory (kept out of the repo)
 
 ## TL;DR
 

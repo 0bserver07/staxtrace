@@ -25,8 +25,8 @@ use crate::click::Output;
 /// `stax clear-cache [PROJECT]`.
 #[derive(Debug, Args)]
 pub struct ClearCacheArgs {
-    /// Accepted for compatibility and ignored, exactly as the reference does.
-    #[arg(value_name = "PROJECT")]
+    /// Has no effect
+    #[arg(value_name = "PROJECT", hide = true)]
     pub project: Option<String>,
 }
 

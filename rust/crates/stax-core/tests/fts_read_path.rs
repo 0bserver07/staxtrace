@@ -67,7 +67,8 @@ const STORE_SCHEMA: &str = "
     CREATE TABLE sessions (
       id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL,
       session_id TEXT NOT NULL, first_ts TEXT, last_ts TEXT,
-      message_count INTEGER NOT NULL DEFAULT 0);
+      message_count INTEGER NOT NULL DEFAULT 0,
+      agent_role TEXT, spawned_by_session_id TEXT);
     CREATE TABLE session_mart (
       session_id TEXT PRIMARY KEY, project_id INTEGER NOT NULL,
       provider TEXT NOT NULL, first_ts TEXT NOT NULL, last_ts TEXT NOT NULL,
@@ -644,6 +645,31 @@ fn worked_unions_the_tool_and_content_halves_and_carries_clustering() {
         let outcome = session_match.outcome.as_ref().expect("an outcome");
         assert_eq!(outcome.outcome, "worked");
     }
+}
+
+/// What a sub-agent wrote is in the index as its session's.
+#[test]
+fn worked_finds_what_a_sub_agent_of_the_session_wrote() {
+    let scratch = Scratch::new("workedagent");
+    let conn = store(&scratch);
+    conn.execute_batch(&format!(
+        "INSERT INTO sessions (id, project_id, session_id, agent_role, spawned_by_session_id)
+         VALUES (9, 1, 'agent-1', 'sidechain', '{SID_A}');
+         INSERT INTO messages_202601
+           (id, session_fk, seq, timestamp, role, content_text, tools_json, is_sidechain)
+         VALUES (20, 9, 7, '2026-01-01T09:15:00+00:00', 'assistant', 'the flange fits', '[]', 1);"
+    ))
+    .expect("a sub-agent");
+    let text = "the flange fits";
+    let idx = index(
+        &scratch,
+        &[(SID_A, "-home-dev-alpha", text, "2026-01-01T09:15:00")],
+    );
+    let worked = queries::ActionWorked::new(None, None, 20, 0.5);
+    let matches =
+        queries::find_sessions_where_action_worked_indexed(&conn, Some(&idx), "flange", &worked)
+            .expect("query");
+    assert_eq!(ids(&matches), [SID_A]);
 }
 
 #[test]

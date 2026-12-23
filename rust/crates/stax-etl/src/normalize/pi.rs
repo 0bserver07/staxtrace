@@ -4,10 +4,8 @@
 //! Python class registers `PiNormalizer` under `omp` as well, because Pi and
 //! OMP differ only in their on-disk root — an adapter concern.
 //!
-//! The alias has a consequence worth stating: `provider_name` stays `"pi"` for
-//! an OMP row, so the row prices through **Pi's** pricer while the event's
-//! `provider` column still reads `"omp"` (it comes from the row, not the
-//! class). Both halves are pinned by [`tests::an_omp_row_prices_as_pi_but_is_stamped_omp`].
+//! The event's `provider` column still reads `"omp"`, because it comes from the
+//! row: see [`tests::an_omp_row_prices_as_pi_but_is_stamped_omp`].
 
 use stax_core::queries::pyjson::Value as PyValue;
 
@@ -51,7 +49,7 @@ impl Normalizer for PiNormalizer {
             empty if empty.is_empty() => DEFAULT_MODEL.to_string(),
             model => model,
         };
-        let cost_source = ctx.rate_card_or_unknown(&model);
+        let cost_source = ctx.price_source(&model);
 
         Ok(vec![
             self.build_event(
@@ -78,6 +76,7 @@ fn canonical_tokens(row: &MsgRow) -> Result<Tokens, PyRaise> {
             output: safe_int(usage.get("output"))?,
             cache_read: safe_int(usage.get("cacheRead"))?,
             cache_creation: safe_int(usage.get("cacheWrite"))?,
+            ..Tokens::default()
         });
     }
     Ok(Tokens {
@@ -85,6 +84,7 @@ fn canonical_tokens(row: &MsgRow) -> Result<Tokens, PyRaise> {
         output: int_or_zero(row, "output_tokens")?,
         cache_read: int_or_zero(row, "cache_read_tokens")?,
         cache_creation: int_or_zero(row, "cache_create_tokens")?,
+        ..Tokens::default()
     })
 }
 
@@ -164,11 +164,6 @@ mod tests {
             .with("provider", PyValue::Str("omp".into()));
         let events = PiNormalizer.normalize(&ctx(), &row).unwrap();
         assert_eq!(events[0].provider, "omp", "the column comes off the row");
-        assert_eq!(
-            PiNormalizer.provider_name(),
-            "pi",
-            "the pricer key does not"
-        );
         let as_pi = PiNormalizer
             .normalize(&ctx(), &pi_row(r#"{"input": 1000, "output": 100}"#))
             .unwrap();

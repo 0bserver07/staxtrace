@@ -39,10 +39,13 @@
 //! is the classic silent divergence on the first non-ASCII tool argument, and
 //! both directions appear within four lines of each other in the reference.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::ControlFlow;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 use serde_json::{Map, Value};
+use stax_adapters::claude::is_request_copy;
+use stax_etl::stats::line::line;
 use stax_etl::stats::pydatetime::{PyDateTime, parse_ts};
 use stax_etl::stats::pytext::{py_repr, py_str, py_strip, py_truthy};
 
@@ -71,52 +74,66 @@ const WRITE_TOOLS: [&str; 4] = ["Write", "Edit", "MultiEdit", "NotebookEdit"];
 const CAPTURED_ANCHOR_BACK_S: f64 = 90.0;
 const CAPTURED_ANCHOR_FWD_S: f64 = 2.0;
 
-// ── the row shape both public entries read ───────────────────────────────────
+// ── the messages both public entries read ────────────────────────────────────
 
-/// One `messages` row, as `SELECT id, session_fk, seq, timestamp, role,
-/// raw_json` hands it over.
-///
-/// `id` and `timestamp` stay `Option` because the reference tests both
-/// (`if r["id"] is not None`, `r["timestamp"] if r["timestamp"] else None`) and
-/// a partitioned-view read is not obliged to honour the base table's
-/// constraints.
+/// One assistant message of a stream, held only while its calls are read: all of
+/// a large project's at once took over 1.5 GB.
 #[derive(Debug, Clone)]
 pub struct MessageRow {
     /// `messages.id`.
-    pub id: Option<i64>,
+    pub id: i64,
     /// `messages.session_fk`.
     pub session_fk: i64,
+    /// `messages.seq` — its place in the session.
+    pub seq: i64,
     /// `messages.timestamp` — an ISO-8601 string, or NULL.
     pub timestamp: Option<String>,
-    /// `messages.role`.
-    pub role: String,
-    /// `messages.raw_json` — the transcript envelope.
-    pub raw_json: Option<String>,
+    /// The message as a line of Claude Code's log, whichever agent wrote it.
+    pub line: Map<String, Value>,
 }
 
-/// `SELECT id, session_fk, seq, timestamp, role, raw_json FROM messages …`.
-///
-/// `seq` is selected by the reference and never read: it is the `ORDER BY` key
-/// and nothing else, so it is not carried on [`MessageRow`].
+/// The agent a session is of.
+fn provider_of(conn: &Connection, session_fk: i64) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT provider FROM projects WHERE id = (SELECT project_id FROM sessions WHERE id = ?)",
+        [session_fk],
+        |row| row.get(0),
+    )
+    .optional()
+    .map(Option::flatten)
+}
+
+/// Hand over the assistant messages of one session in order, until `visit`
+/// says to stop.
 ///
 /// # Errors
 /// Any SQLite failure.
-pub fn read_rows(
+pub fn each_message(
     conn: &Connection,
-    sql: &str,
-    params: &[&dyn rusqlite::ToSql],
-) -> rusqlite::Result<Vec<MessageRow>> {
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map(params, |row| {
-        Ok(MessageRow {
-            id: row.get(0)?,
+    session_fk: i64,
+    mut visit: impl FnMut(MessageRow) -> ControlFlow<()>,
+) -> rusqlite::Result<()> {
+    let provider = provider_of(conn, session_fk)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, session_fk, seq, timestamp, raw_json \
+         FROM messages WHERE session_fk = ? AND +role = 'assistant' ORDER BY seq",
+    )?;
+    let mut rows = stmt.query([session_fk])?;
+    while let Some(row) = rows.next()? {
+        let id = row.get::<_, Option<i64>>(0)?.unwrap_or(0);
+        let raw: Option<String> = row.get(4)?;
+        let message = MessageRow {
+            id,
             session_fk: row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+            seq: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
             timestamp: row.get(3)?,
-            role: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-            raw_json: row.get(5)?,
-        })
-    })?;
-    rows.collect()
+            line: envelope(conn, provider.as_deref(), id, raw.as_deref())?,
+        };
+        if visit(message).is_break() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 // ── the event ────────────────────────────────────────────────────────────────
@@ -141,7 +158,8 @@ pub struct PlaybackEvent {
     pub target_path: Option<String>,
     /// UTF-8 **byte** length of the result text (or of what was written).
     pub byte_count: Option<i64>,
-    /// `captured_events` first, then the transcript's `is_error`, else unknown.
+    /// Whether it worked, by `captured_events` or else by its result. `None` when
+    /// there is no result.
     pub success: Option<bool>,
     /// `int((result_ts - call_ts).total_seconds() * 1000)`, when non-negative.
     pub duration_ms: Option<i64>,
@@ -200,13 +218,21 @@ pub fn loads(blob: Option<&str>) -> Option<Value> {
     serde_json::from_str(blob).ok()
 }
 
-/// `_envelope` — the top-level transcript object, or `{}`.
-#[must_use]
-pub fn envelope(raw_json: Option<&str>) -> Map<String, Value> {
-    match loads(raw_json) {
+/// The message as a line of Claude Code's log, or `{}` when it can't be read.
+///
+/// Empty for a request copy as well: its calls and results have lines of their
+/// own, with the time a copy lacks.
+fn envelope(
+    conn: &Connection,
+    provider: Option<&str>,
+    id: i64,
+    raw_json: Option<&str>,
+) -> rusqlite::Result<Map<String, Value>> {
+    Ok(match line(conn, provider, id, raw_json)? {
+        Some(line) if is_request_copy(&line) => Map::new(),
         Some(Value::Object(map)) => map,
         _ => Map::new(),
-    }
+    })
 }
 
 /// `_content_blocks` — `envelope["message"]["content"]` when both are the right
@@ -268,28 +294,53 @@ pub fn stringify_result_content(content: Option<&Value>) -> String {
     }
 }
 
-// ── tool-result index ────────────────────────────────────────────────────────
+// ── tool results ─────────────────────────────────────────────────────────────
 
 /// `_ResultInfo` — a `tool_result` reduced to what an event needs.
 #[derive(Debug, Clone)]
-struct ResultInfo {
-    text: String,
-    is_error: Option<bool>,
-    ts: Option<String>,
+pub struct ResultInfo {
+    /// What the tool returned.
+    pub text: String,
+    /// How long it was, if the store has only a part of it.
+    pub size: Option<i64>,
+    /// Whether the tool failed. Agents often say so only when it did.
+    pub is_error: bool,
+    /// When the message with the result was written.
+    pub ts: Option<String>,
 }
 
-/// `_index_results` — every `tool_use_id` → its result.
+/// Hand over the result of each of `calls`, a session's `tool_use` ids, and
+/// give back the calls that have none.
 ///
-/// The Claude Code `toolUseResult` field on the same user message supplies the
-/// error flag **only** when the block itself carries no boolean `is_error`; the
-/// block's `content` is always the canonical text.
-fn index_results(rows: &[MessageRow]) -> HashMap<String, ResultInfo> {
-    let mut out: HashMap<String, ResultInfo> = HashMap::new();
-    for row in rows {
-        if row.role != "user" {
+/// A result comes after its call, so the look starts at `from`, the `seq` of the
+/// first call, and ends with the last result.
+///
+/// `toolUseResult`, which Claude Code adds to the message, says whether it failed
+/// only where the block itself doesn't.
+///
+/// # Errors
+/// Any SQLite failure.
+pub fn find_results<T>(
+    conn: &Connection,
+    session_fk: i64,
+    from: i64,
+    mut calls: HashMap<String, T>,
+    mut found: impl FnMut(T, ResultInfo),
+) -> rusqlite::Result<Vec<T>> {
+    let provider = provider_of(conn, session_fk)?;
+    let mut stmt = conn.prepare(
+        "SELECT timestamp, raw_json, id FROM messages \
+         WHERE session_fk = ? AND seq >= ? AND +role IN ('user', 'tool') ORDER BY seq",
+    )?;
+    let mut rows = stmt.query([session_fk, from])?;
+    while !calls.is_empty()
+        && let Some(row) = rows.next()?
+    {
+        let raw: Option<String> = row.get(1)?;
+        let Some(raw) = raw.filter(|raw| raw.contains("tool_result")) else {
             continue;
-        }
-        let env = envelope(row.raw_json.as_deref());
+        };
+        let env = envelope(conn, provider.as_deref(), row.get(2)?, Some(&raw))?;
         // `for k in ("is_error", "isError")` — the FIRST key holding a real
         // bool wins; a non-bool under `is_error` does not stop the loop.
         let mut tur_is_error: Option<bool> = None;
@@ -306,32 +357,26 @@ fn index_results(rows: &[MessageRow]) -> HashMap<String, ResultInfo> {
             if map.get("type").and_then(Value::as_str) != Some("tool_result") {
                 continue;
             }
-            // `isinstance(tuid, str) and tuid` — a non-string or empty id is
-            // unusable as a key here.
-            let Some(tuid) = map
+            let Some(call) = map
                 .get("tool_use_id")
                 .and_then(Value::as_str)
-                .filter(|tuid| !tuid.is_empty())
+                .and_then(|id| calls.remove(id))
             else {
                 continue;
             };
-            let is_error = match map.get("is_error") {
-                Some(Value::Bool(flag)) => Some(*flag),
-                _ => tur_is_error,
-            };
-            out.insert(
-                tuid.to_owned(),
+            let is_error = map.get("is_error").and_then(Value::as_bool);
+            found(
+                call,
                 ResultInfo {
                     text: stringify_result_content(map.get("content")),
-                    is_error,
-                    // `r["timestamp"] if r["timestamp"] else None` — an EMPTY
-                    // timestamp is falsy and becomes `None`.
-                    ts: row.timestamp.clone().filter(|ts| !ts.is_empty()),
+                    size: map.get("size").and_then(Value::as_i64),
+                    is_error: is_error.or(tur_is_error).unwrap_or(false),
+                    ts: row.get(0)?,
                 },
             );
         }
     }
-    out
+    Ok(calls.into_values().collect())
 }
 
 // ── captured_events (spec 05) — optional ─────────────────────────────────────
@@ -345,12 +390,32 @@ fn has_captured_events(conn: &Connection) -> bool {
     table_exists(conn, "captured_events").unwrap_or(false)
 }
 
-/// `_captured_failure_message_ids` — the best-effort outcome overlay.
+/// `_captured_failure_message_ids` — the best-effort outcome overlay: when the
+/// hooks recorded a failure or a correction in this session.
 ///
-/// Only ever yields `false`: hooks record failures and corrections, never
-/// positive confirmations, so a missing entry leaves `success` to the
-/// transcript signal. Any unexpected table shape yields `{}` rather than
-/// failing the request — `except sqlite3.Error: return {}`.
+/// Hooks never record positive confirmations, so a call with none near it leaves
+/// `success` to the transcript signal. Any unexpected table shape yields nothing
+/// rather than failing the request — `except sqlite3.Error: return {}`.
+fn captured_failures(conn: &Connection, session_id: &str) -> Vec<PyDateTime> {
+    if session_id.is_empty() || !has_captured_events(conn) {
+        return Vec::new();
+    }
+    let stamps = || -> rusqlite::Result<Vec<Option<String>>> {
+        conn.prepare(
+            "SELECT ts FROM captured_events \
+             WHERE session_id = ? AND event_kind IN ('failure', 'correction')",
+        )?
+        .query_map([session_id], |row| row.get(0))?
+        .collect()
+    };
+    stamps()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|stamp| parse_iso(stamp.as_deref()))
+        .collect()
+}
+
+/// Whether one of `failures` was recorded right after the message at `ts`.
 ///
 /// **Narrowing (recorded).** `(f_dt - m_dt)` raises `TypeError` in CPython when
 /// exactly one of the two stamps carries a UTC offset, and that raise is
@@ -358,57 +423,17 @@ fn has_captured_events(conn: &Connection) -> bool {
 /// `None` for the mixed case and this treats it as "no match", which serves a
 /// 200 where the reference serves a 500. Both stamps come from ISO writers on
 /// the same machine, so the mixed case has never been observed.
-fn captured_failure_message_ids(
-    conn: &Connection,
-    session_id: &str,
-    rows: &[MessageRow],
-) -> HashMap<i64, bool> {
-    let mut out: HashMap<i64, bool> = HashMap::new();
-    if session_id.is_empty() || !has_captured_events(conn) {
-        return out;
+fn failed_at(failures: &[PyDateTime], ts: Option<&str>) -> bool {
+    if failures.is_empty() {
+        return false;
     }
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT ts FROM captured_events \
-         WHERE session_id = ? AND event_kind IN ('failure', 'correction')",
-    ) else {
-        return out;
-    };
-    let Ok(stamps) = stmt.query_map([session_id], |row| row.get::<_, Option<String>>(0)) else {
-        return out;
-    };
-    let mut failure_ts: Vec<PyDateTime> = Vec::new();
-    for stamp in stamps {
-        // A row that will not read is `sqlite3.Error` — the whole overlay is
-        // abandoned, not just this row.
-        let Ok(stamp) = stamp else {
-            return HashMap::new();
-        };
-        if let Some(parsed) = parse_iso(stamp.as_deref()) {
-            failure_ts.push(parsed);
-        }
-    }
-    if failure_ts.is_empty() {
-        return out;
-    }
-    for row in rows {
-        if row.role != "assistant" {
-            continue;
-        }
-        let Some(id) = row.id else { continue };
-        let Some(m_dt) = parse_iso(row.timestamp.as_deref()) else {
-            continue;
-        };
-        for f_dt in &failure_ts {
-            let Some(delta) = f_dt.sub_total_seconds(m_dt) else {
-                continue;
-            };
-            if (-CAPTURED_ANCHOR_FWD_S..=CAPTURED_ANCHOR_BACK_S).contains(&delta) {
-                out.insert(id, false);
-                break;
-            }
-        }
-    }
-    out
+    parse_iso(ts).is_some_and(|sent| {
+        failures.iter().any(|failure| {
+            failure
+                .sub_total_seconds(sent)
+                .is_some_and(|d| (-CAPTURED_ANCHOR_FWD_S..=CAPTURED_ANCHOR_BACK_S).contains(&d))
+        })
+    })
 }
 
 // ── summary / excerpt formatting ─────────────────────────────────────────────
@@ -968,140 +993,140 @@ fn duration_ms(call_ts: Option<&str>, result_ts: Option<&str>) -> Option<i64> {
 
 // ── core builder ─────────────────────────────────────────────────────────────
 
-/// Where each event's `session_id` comes from: one id for the whole stream, or
-/// a `{session_fk: session_id}` map for the cross-session path.
-enum SessionIdFor<'a> {
-    One(&'a str),
-    ByFk(&'a HashMap<i64, String>),
+/// An event by its index, and what its call was given.
+type Unsettled = (usize, Map<String, Value>);
+
+/// The calls of one session that wait for their result.
+#[derive(Default)]
+struct Waiting {
+    /// `seq` of the message with the first of them.
+    from: i64,
+    /// By `tool_use` id.
+    calls: HashMap<String, Vec<Unsettled>>,
 }
 
-impl SessionIdFor<'_> {
-    fn resolve(&self, row: &MessageRow) -> String {
-        match self {
-            Self::One(sid) => (*sid).to_owned(),
-            // `.get(fk, "")` — an orphan row yields the empty string.
-            Self::ByFk(map) => map.get(&row.session_fk).cloned().unwrap_or_default(),
+/// `_build_events` — a stream of messages, one at a time, as a list of events.
+struct Events<'a> {
+    tool_filter: Option<&'a [String]>,
+    limit: usize,
+    include_payload: bool,
+    /// Every tool call so far, filter or no filter.
+    calls: i64,
+    events: Vec<PlaybackEvent>,
+    waiting: BTreeMap<i64, Waiting>,
+}
+
+impl<'a> Events<'a> {
+    fn new(tool_filter: Option<&'a [String]>, limit: i64, include_payload: bool) -> Self {
+        Self {
+            tool_filter,
+            // `max(0, int(limit))`.
+            limit: usize::try_from(limit).unwrap_or(0),
+            include_payload,
+            calls: 0,
+            events: Vec::new(),
+            waiting: BTreeMap::new(),
         }
     }
-}
 
-/// `_build_events` — the seq/ts-ordered message list as an event stream.
-///
-/// Returns `(events, truncated)`. The reference's control flow is a `for … else`
-/// with a trailing `break`: the inner block loop `break`s when `limit` is hit,
-/// and that `break` propagates out of the OUTER loop too. Every other exit from
-/// the inner loop falls into `else: continue` and the next message is read.
-/// `'rows` reproduces that exactly.
-fn build_events(
-    rows: &[MessageRow],
-    session_id_for: &SessionIdFor<'_>,
-    tool_filter: Option<&[String]>,
-    limit: i64,
-    include_payload: bool,
-    captured_success: &HashMap<i64, bool>,
-) -> (Vec<PlaybackEvent>, bool) {
-    let results = index_results(rows);
-    let mut events: Vec<PlaybackEvent> = Vec::new();
-    let mut global_idx: i64 = 0;
-    let mut truncated = false;
-    let limit = usize::try_from(limit).unwrap_or(0);
-
-    'rows: for row in rows {
-        if row.role != "assistant" {
-            continue;
-        }
-        let env = envelope(row.raw_json.as_deref());
-        for block in content_blocks(&env) {
+    /// Add the calls of one message. `Break` when there is one too many.
+    fn add(&mut self, row: &MessageRow, session_id: &str, failed: bool) -> ControlFlow<()> {
+        for block in content_blocks(&row.line) {
             let Value::Object(map) = block else { continue };
             if map.get("type").and_then(Value::as_str) != Some("tool_use") {
                 continue;
             }
-            let this_idx = global_idx;
-            global_idx += 1;
+            let this_idx = self.calls;
+            self.calls += 1;
 
             // `if not isinstance(tname, str) or not tname` — a recoverable
-            // envelope with a bad inner shape.
-            let Some(tname) = map
+            // envelope with a bad inner shape. The marker is suppressed entirely
+            // when a filter is active: it has no tool name to match.
+            let tname = map
                 .get("name")
                 .and_then(Value::as_str)
-                .filter(|name| !name.is_empty())
-            else {
-                // The marker is suppressed entirely when a filter is active —
-                // it has no tool name to match.
-                if tool_filter.is_some() {
-                    continue;
-                }
-                if events.len() >= limit {
-                    truncated = true;
-                    break 'rows;
-                }
-                events.push(PlaybackEvent {
-                    seq: this_idx,
-                    ts: row.timestamp.clone().unwrap_or_default(),
-                    message_id: row.id.unwrap_or(0),
-                    tool_name: "?".to_owned(),
-                    summary: "(unparseable)".to_owned(),
-                    target_path: None,
-                    byte_count: None,
-                    success: None,
-                    duration_ms: None,
-                    payload_excerpt: String::new(),
-                    session_id: session_id_for.resolve(row),
-                });
-                continue;
-            };
-
-            if tool_filter.is_some_and(|filter| !filter.iter().any(|want| want == tname)) {
+                .filter(|name| !name.is_empty());
+            if self
+                .tool_filter
+                .is_some_and(|filter| !filter.iter().any(|want| Some(want.as_str()) == tname))
+            {
                 continue;
             }
-            if events.len() >= limit {
-                truncated = true;
-                break 'rows;
+            if self.events.len() >= self.limit {
+                return ControlFlow::Break(());
             }
-
-            let empty = Map::new();
-            let tinput = match map.get("input") {
-                Some(Value::Object(obj)) => obj,
-                _ => &empty,
-            };
-            let res = map
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(|tuid| results.get(tuid));
-            let result_text = res.map(|info| info.text.as_str());
-
-            let mid = row.id.unwrap_or(0);
-            // captured_events (authoritative) > transcript is_error > unknown.
-            let success = if let Some(flag) = captured_success.get(&mid) {
-                Some(*flag)
-            } else {
-                res.and_then(|info| info.is_error).map(|is_error| !is_error)
-            };
-
-            events.push(PlaybackEvent {
+            let index = self.events.len();
+            self.events.push(PlaybackEvent {
                 seq: this_idx,
                 ts: row.timestamp.clone().unwrap_or_default(),
-                message_id: mid,
-                tool_name: tname.to_owned(),
-                summary: summarize_tool_call(tname, Some(tinput), result_text),
-                target_path: input_path(tinput),
-                byte_count: byte_count(tname, tinput, result_text),
-                success,
-                duration_ms: duration_ms(
-                    row.timestamp.as_deref(),
-                    res.and_then(|info| info.ts.as_deref()),
-                ),
-                payload_excerpt: if include_payload {
-                    payload_excerpt(tname, tinput, result_text)
-                } else {
-                    String::new()
-                },
-                session_id: session_id_for.resolve(row),
+                message_id: row.id,
+                tool_name: tname.unwrap_or("?").to_owned(),
+                summary: "(unparseable)".to_owned(),
+                target_path: None,
+                byte_count: None,
+                success: (failed && tname.is_some()).then_some(false),
+                duration_ms: None,
+                payload_excerpt: String::new(),
+                session_id: session_id.to_owned(),
             });
+            if tname.is_none() {
+                continue;
+            }
+            let input = match map.get("input") {
+                Some(Value::Object(input)) => input.clone(),
+                _ => Map::new(),
+            };
+            // An empty id is unusable as a key.
+            let id = map.get("id").and_then(Value::as_str);
+            let Some(id) = id.filter(|id| !id.is_empty()) else {
+                self.settle(index, &input, None);
+                continue;
+            };
+            let session = self
+                .waiting
+                .entry(row.session_fk)
+                .or_insert_with(|| Waiting {
+                    from: row.seq,
+                    ..Waiting::default()
+                });
+            session.from = session.from.min(row.seq);
+            let events = session.calls.entry(id.to_owned()).or_default();
+            events.push((index, input));
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Fill in what depends on the call's input and on its result.
+    fn settle(&mut self, index: usize, input: &Map<String, Value>, result: Option<&ResultInfo>) {
+        let event = &mut self.events[index];
+        let text = result.map(|info| info.text.as_str());
+        event.summary = summarize_tool_call(&event.tool_name, Some(input), text);
+        event.target_path = input_path(input);
+        event.byte_count = result
+            .and_then(|info| info.size)
+            .or_else(|| byte_count(&event.tool_name, input, text));
+        event.success = event.success.or_else(|| result.map(|info| !info.is_error));
+        event.duration_ms =
+            duration_ms(Some(&event.ts), result.and_then(|info| info.ts.as_deref()));
+        if self.include_payload {
+            event.payload_excerpt = payload_excerpt(&event.tool_name, input, text);
         }
     }
 
-    (events, truncated)
+    /// Look the results up, now that it is known which are wanted.
+    fn finish(mut self, conn: &Connection) -> rusqlite::Result<Vec<PlaybackEvent>> {
+        for (session_fk, Waiting { from, calls }) in std::mem::take(&mut self.waiting) {
+            let without = find_results(conn, session_fk, from, calls, |events, result| {
+                for (index, input) in events {
+                    self.settle(index, &input, Some(&result));
+                }
+            })?;
+            for (index, input) in without.into_iter().flatten() {
+                self.settle(index, &input, None);
+            }
+        }
+        Ok(self.events)
+    }
 }
 
 /// `_norm_filter` — the stripped, de-duplicated tool names, or `None`.
@@ -1173,22 +1198,16 @@ pub fn session_playback_page(
     let Some((session_fk, sid)) = resolve_session(conn, session_id)? else {
         return Ok(None);
     };
-    let rows = read_rows(
-        conn,
-        "SELECT id, session_fk, seq, timestamp, role, raw_json \
-         FROM messages WHERE session_fk = ? ORDER BY seq",
-        &[&session_fk],
-    )?;
-    let captured = captured_failure_message_ids(conn, &sid, &rows);
-    Ok(Some(build_events(
-        &rows,
-        &SessionIdFor::One(&sid),
-        norm_filter(tool_filter).as_deref(),
-        // `max(0, int(limit))`.
-        limit.max(0),
-        include_payload,
-        &captured,
-    )))
+    let failures = captured_failures(conn, &sid);
+    let filter = norm_filter(tool_filter);
+    let mut events = Events::new(filter.as_deref(), limit, include_payload);
+    let mut truncated = false;
+    each_message(conn, session_fk, |row| {
+        let step = events.add(&row, &sid, failed_at(&failures, row.timestamp.as_deref()));
+        truncated = step.is_break();
+        step
+    })?;
+    Ok(Some((events.finish(conn)?, truncated)))
 }
 
 /// `project_timeline_page` — the cross-session stream for one project.
@@ -1225,29 +1244,52 @@ pub fn project_timeline_page(
         return Ok((Vec::new(), false));
     }
 
+    // Which messages, in what order; each one's JSON is read at its turn. The
+    // `+`s leave the index on the session as the one to use.
     let mut sql = String::from(
-        "SELECT m.id, m.session_fk, m.seq, m.timestamp, m.role, m.raw_json \
-         FROM messages m JOIN sessions s ON s.id = m.session_fk \
-         WHERE s.project_id = ?",
+        "SELECT m.id, m.session_fk, m.seq, m.timestamp FROM messages m \
+         WHERE m.session_fk IN (SELECT id FROM sessions WHERE project_id = ?) \
+           AND +m.role = 'assistant'",
     );
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(project_id)];
     // `if since:` — Python truthiness, so an EMPTY `since` adds no clause.
     if let Some(bound) = since.filter(|value| !value.is_empty()) {
-        sql.push_str(" AND m.timestamp >= ?");
+        sql.push_str(" AND +m.timestamp >= ?");
         params.push(Box::new(bound.to_owned()));
     }
     sql.push_str(" ORDER BY m.timestamp, m.session_fk, m.seq");
-    let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(std::convert::AsRef::as_ref).collect();
-    let rows = read_rows(conn, &sql, refs.as_slice())?;
+    let mut order = conn.prepare(&sql)?;
+    let mut rows = order.query(rusqlite::params_from_iter(params))?;
+    let mut json = conn.prepare("SELECT raw_json FROM messages WHERE id = ?")?;
+    let provider: Option<String> = conn
+        .query_row(
+            "SELECT provider FROM projects WHERE id = ?",
+            [project_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
 
-    Ok(build_events(
-        &rows,
-        &SessionIdFor::ByFk(&sid_by_fk),
-        norm_filter(tool_filter).as_deref(),
-        limit.max(0),
-        include_payload,
-        &HashMap::new(),
-    ))
+    let filter = norm_filter(tool_filter);
+    let mut events = Events::new(filter.as_deref(), limit, include_payload);
+    let mut truncated = false;
+    while !truncated && let Some(row) = rows.next()? {
+        let id = row.get::<_, Option<i64>>(0)?.unwrap_or(0);
+        let raw: Option<String> = json.query_row([id], |row| row.get(0))?;
+        let message = MessageRow {
+            id,
+            session_fk: row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+            seq: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+            timestamp: row.get(3)?,
+            line: envelope(conn, provider.as_deref(), id, raw.as_deref())?,
+        };
+        // `.get(fk, "")` — an orphan row yields the empty string.
+        let sid = sid_by_fk
+            .get(&message.session_fk)
+            .map_or("", String::as_str);
+        truncated = events.add(&message, sid, false).is_break();
+    }
+    Ok((events.finish(conn)?, truncated))
 }
 
 #[cfg(test)]
@@ -1545,7 +1587,7 @@ mod tests {
     fn seeded() -> Connection {
         let conn = Connection::open_in_memory().expect("open");
         conn.execute_batch(
-            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT);
+            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT, provider TEXT);
              CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER,
                  session_id TEXT, last_ts TEXT);
              CREATE TABLE messages (id INTEGER PRIMARY KEY, session_fk INTEGER,
@@ -1597,8 +1639,8 @@ mod tests {
         assert_eq!(events[0].summary, "Read b/c.py");
         assert_eq!(events[0].byte_count, Some(9));
         assert_eq!(events[0].duration_ms, Some(2000));
-        // No `is_error` on the block and no `toolUseResult` → unknown.
-        assert_eq!(events[0].success, None);
+        // It has a result, and nothing says that it failed.
+        assert_eq!(events[0].success, Some(true));
         assert_eq!(events[1].summary, "Bash: pytest");
         assert_eq!(events[1].success, Some(false));
         assert_eq!(events[1].session_id, "sess");
@@ -1702,6 +1744,29 @@ mod tests {
                 .expect("query")
                 .expect("session");
         assert_eq!(events.len(), 1);
+    }
+
+    /// Claude Code logs a request as it was sent, next to the messages in it.
+    #[test]
+    fn a_request_copy_adds_no_call_and_answers_none() {
+        let conn = seeded();
+        let page = || {
+            let page = session_playback_page(&conn, "sess", None, 100, true);
+            page.expect("query").expect("known").0
+        };
+        let before = page();
+        assert_eq!(before[0].duration_ms, Some(2000));
+        // Every line twice more: ahead of the original, which puts the copied
+        // result between the call and its own, and at the end.
+        conn.execute_batch(
+            "UPDATE messages SET seq = seq * 10;
+             INSERT INTO messages (id, session_fk, seq, timestamp, role, raw_json)
+             SELECT id + shift, session_fk, seq + shift - 10, '', role,
+                    json_set(raw_json, '$.type', 'api-request-blob')
+             FROM messages, (SELECT 5 AS shift UNION SELECT 500);",
+        )
+        .expect("copies");
+        assert_eq!(page(), before);
     }
 
     #[test]

@@ -7,6 +7,11 @@ on:
   pull_request:
     paths: ['rust/**', '.github/workflows/rust.yml']
 
+# Read-only token: CI builds and tests PR code, so it must not be able to
+# push (L21 of the 2026-11-13 review).
+permissions:
+  contents: read
+
 jobs:
   test:
     name: workspace (${{ matrix.os }})

@@ -714,6 +714,18 @@ pub fn pull(
             warnings.push(format!("{remote_uuid}: unrecognised manifest schema"));
             continue;
         }
+        // L14 of the 2026-11-13 review: bind the manifest to the folder it was
+        // read from. A host WITHOUT the key can still copy another device's
+        // encrypted manifest into a new device folder; the pull then ingested
+        // that device's sessions a second time under the new label.
+        let claimed = manifest.get("device_uuid").and_then(Value::as_str);
+        if claimed != Some(remote_uuid.as_str()) {
+            warnings.push(format!(
+                "{remote_uuid}: manifest belongs to {} — rejected",
+                claimed.unwrap_or("no device")
+            ));
+            continue;
+        }
 
         // `int(manifest.get("generation", 0))` — `int()` of a float truncates
         // toward zero and of a numeric string parses; of anything else it
@@ -770,6 +782,15 @@ pub fn pull(
             // `entry.get("object_key")` — `None` when absent, and `store.get`
             // then raises, which lands in the warning below.
             let object = entry.get("object_key").and_then(Value::as_str);
+            // L14: an entry may only name its own device's object.
+            if let Some(key) = object
+                && key != object_key(remote_uuid, &shard_key, prefix)
+            {
+                warnings.push(format!(
+                    "{remote_uuid}/{shard_key}: object outside the device's folder — skipped"
+                ));
+                continue;
+            }
             let shard_ct = match object
                 .ok_or_else(|| StoreError::Transport("None".to_owned()))
                 .and_then(|key| store.get(key))
@@ -874,14 +895,16 @@ pub fn resolve(
     };
     let Some(secret) = crate::keys::resolve_secret(state_dir, sources) else {
         return Err(SyncError::KeyMissing(format!(
-            "no sync key found — set STACKUNDERFLOW_SYNC_KEY, add it to the keychain,              or place it at {}",
+            "no sync key found — set STAXTRACE_SYNC_KEY, add it to the keychain, \
+             or place it at {}",
             crate::keys::identity_path(state_dir).display()
         )));
     };
     let recipient = crate::keys::recipient_for(&secret).map_err(SyncError::Other)?;
     if crate::keys::fingerprint(&recipient) != identity.key_fingerprint {
         return Err(SyncError::KeyMismatch(format!(
-            "the resolved key does not match the fingerprint recorded at `sync init`              ({}) — check STACKUNDERFLOW_SYNC_KEY / the key file",
+            "the resolved key does not match the fingerprint recorded at `sync init` \
+             ({}) — check STAXTRACE_SYNC_KEY / the key file",
             identity.key_fingerprint
         )));
     }
@@ -898,7 +921,7 @@ pub fn resolve(
             }
             crate::bucket::Destination::S3 { .. } => {
                 return Err(SyncError::Other(
-                    "s3:// destinations need an S3 client this build does not carry — DIV-213"
+                    "s3:// destinations are not supported; use ssh://[user@]host[:port]/abs/path"
                         .to_owned(),
                 ));
             }
@@ -1386,6 +1409,76 @@ mod tests {
             result.warnings,
             vec!["dev-peer: stale manifest (generation 2 < accepted 5) — rejected".to_owned()]
         );
+    }
+
+    /// L14 of the 2026-11-13 review: a manifest copied into another device's
+    /// folder is rejected, and an entry naming another folder's object is
+    /// skipped.
+    #[test]
+    fn a_manifest_is_bound_to_its_own_device_folder() {
+        let target = fixture(true);
+        let mut store = InMemoryObjectStore::new();
+        let copied = serde_json::json!({
+            "created_at": "2026-07-31T00:00:00+00:00",
+            "device_uuid": "dev-peer",
+            "generation": 1,
+            "key_fingerprint": "fp",
+            "layout_version": 1,
+            "schema": MANIFEST_SCHEMA,
+            "shards": {},
+        });
+        store
+            .put(
+                &manifest_key("dev-ghost", DEFAULT_PREFIX),
+                stax_memory::pyjson::dumps_compact(&copied).as_bytes(),
+            )
+            .expect("seed copied manifest");
+        let foreign_entry = serde_json::json!({
+            "created_at": "2026-07-31T00:00:00+00:00",
+            "device_uuid": "dev-peer",
+            "generation": 1,
+            "key_fingerprint": "fp",
+            "layout_version": 1,
+            "schema": MANIFEST_SCHEMA,
+            "shards": {
+                "daily_mart.2026-07": {
+                    "content_hash": "h",
+                    "object_key": object_key("dev-other", "daily_mart.2026-07", DEFAULT_PREFIX),
+                },
+            },
+        });
+        store
+            .put(
+                &manifest_key("dev-peer", DEFAULT_PREFIX),
+                stax_memory::pyjson::dumps_compact(&foreign_entry).as_bytes(),
+            )
+            .expect("seed peer manifest");
+
+        let result = pull(
+            &target,
+            &mut store,
+            "dev-local",
+            &identity_encryptor,
+            "2026-07-31T01:00:00+00:00",
+            DEFAULT_PREFIX,
+        )
+        .expect("pull");
+        assert!(
+            result
+                .warnings
+                .contains(&"dev-ghost: manifest belongs to dev-peer — rejected".to_owned()),
+            "{:?}",
+            result.warnings
+        );
+        assert!(
+            result.warnings.contains(
+                &"dev-peer/daily_mart.2026-07: object outside the device's folder — skipped"
+                    .to_owned()
+            ),
+            "{:?}",
+            result.warnings
+        );
+        assert_eq!(result.shards_ingested, 0);
     }
 
     #[test]

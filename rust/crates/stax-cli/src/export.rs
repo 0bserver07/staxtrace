@@ -39,8 +39,7 @@ use stax_reports::export::{ExportError, WriteError, run_export, safe_write_text}
 use stax_reports::scope::Instant;
 
 use crate::click::Output;
-use crate::reports::{IngestFlags, click_exception, guard_refresh, open_store};
-use crate::status::{engine_for_cli, package_dir};
+use crate::reports::{IngestFlags, called, click_exception, guard_refresh, open_store};
 
 /// `stax export`.
 #[derive(Debug, Args)]
@@ -65,10 +64,10 @@ pub struct ExportArgs {
     /// Filter by provider (e.g. claude, codex, cursor).
     #[arg(long = "provider", value_name = "PROVIDER")]
     pub provider: Option<String>,
-    /// Include only this project slug (repeatable).
+    /// Include only this project, by the name shown or its folder (repeatable).
     #[arg(long = "project", value_name = "PROJECT", allow_hyphen_values = true)]
     pub include: Vec<String>,
-    /// Exclude this project slug (repeatable).
+    /// Exclude this project, by the name shown or its folder (repeatable).
     #[arg(long = "exclude", value_name = "EXCLUDE", allow_hyphen_values = true)]
     pub exclude: Vec<String>,
     /// Overwrite the output file if it already exists.
@@ -88,20 +87,16 @@ pub struct ExportArgs {
 pub fn run_export_cmd(args: &ExportArgs) -> Result<Output> {
     let conn = open_store()?;
     guard_refresh(&conn, &args.ingest)?;
-    let engine = engine_for_cli(package_dir().as_deref())?;
 
-    // `list(include) or None` / `list(exclude) or None`.
-    let include = (!args.include.is_empty()).then_some(args.include.as_slice());
-    let exclude = (!args.exclude.is_empty()).then_some(args.exclude.as_slice());
+    let (include, exclude) = (called(&args.include), called(&args.exclude));
 
     let export = match run_export(
         &conn,
-        &engine,
         &args.format,
         args.period.as_deref(),
         args.provider.as_deref(),
-        include,
-        exclude,
+        include.as_deref(),
+        exclude.as_deref(),
         &Instant::now_utc,
     ) {
         Ok(export) => export,

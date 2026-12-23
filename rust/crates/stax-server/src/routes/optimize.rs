@@ -72,7 +72,6 @@ use crate::qs::Query;
 use crate::services::optimize::{FsRoots, round_half_even};
 use crate::services::prescribe::{
     DEFAULT_SESSIONS_PER_MONTH, build_routing_recommendations, generate_claudemd_preview,
-    routing_candidates,
 };
 use crate::services::scope::{Instant, Scope, parse_period};
 use crate::services::{anomaly, mart_queries, optimize};
@@ -301,8 +300,6 @@ fn compute_optimize(
     let internal =
         |err: rusqlite::Error| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
 
-    // LAW 2 — the engine is the store's primed `price_book` when there is one,
-    // never `default_engine()`'s bare manifest.
     let engine = crate::pricing::engine(&conn, state.package_dir())
         .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
 
@@ -336,7 +333,7 @@ fn compute_optimize(
         &optimize::lookback_iso(30),
     )
     .map_err(internal)?;
-    let anomalies = anomaly::find_cost_anomalies(&conn, Some(scope)).map_err(internal)?;
+    let anomalies = anomaly::find_cost_anomalies(&conn, Some(scope), project).map_err(internal)?;
 
     let pattern_dicts: Vec<Value> = patterns.iter().map(optimize::Finding::to_dict).collect();
 
@@ -421,8 +418,7 @@ async fn get_prescriptions(
 
     // The currency stamp is resolved before the worker so a non-USD
     // configuration fails fast rather than after a mart sweep.
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
 
     // Captured BEFORE the scope moves into the worker: one clock read, one
     // label. Re-deriving it afterwards would be a second `parse_period`.
@@ -460,14 +456,8 @@ fn compute_prescriptions(
     // yields `[]`, which `build_routing_recommendations` treats as "matched
     // nothing" — advisory scope, never the whole store.
     let project_ids = slug.map(|slug| project_ids_for_slug(&conn, slug));
-    let candidates = routing_candidates(state.package_dir());
-    let routing = build_routing_recommendations(
-        &conn,
-        &engine,
-        &candidates,
-        Some(scope),
-        project_ids.as_deref(),
-    );
+    let routing =
+        build_routing_recommendations(&conn, &engine, Some(scope), project_ids.as_deref());
 
     let roots = FsRoots::from_env();
     let filter = slug.map(|slug| vec![slug.to_owned()]);
@@ -563,13 +553,11 @@ async fn post_claudemd_preview(State(state): State<AppState>, body: Bytes) -> Ha
         ));
     }
 
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
 
     let worker = state.clone();
     let preview = tokio::task::spawn_blocking(move || -> Result<Value, HttpError> {
-        // The pricing engine needs the store's price book (LAW 2), which is the
-        // only reason this pure function touches sqlite at all.
+        // The connection is for the pricing engine: the aliases are next to the store.
         let conn = worker
             .connect()
             .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;

@@ -3,15 +3,15 @@
   "command": "decisions",
   "query": {
     "text": "why rsync instead of a second copy",
-    "project": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
+    "project": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
     "since": null,
     "limit": 2
   },
   "results": [
     {
       "session_id": "9f1c2b7e-4a0d-4f52-9d18-6f1a3c8e5b40",
-      "project_slug": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
-      "project_path": "/Users/yadkonrad/dev/dev/year26/jan26/StackUnderflow",
+      "project_slug": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
+      "project_path": "/Users/developer/dev/dev/year26/jan26/StackUnderflow",
       "provider": "claude",
       "first_ts": "2026-06-14T09:12:03.114Z",
       "last_ts": "2026-06-14T11:48:52.507Z",
@@ -21,8 +21,8 @@
     },
     {
       "session_id": "1d4e8a06-3c77-4a91-bb2e-70d9e5c1f832",
-      "project_slug": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
-      "project_path": "/Users/yadkonrad/dev/dev/year26/jan26/StackUnderflow",
+      "project_slug": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
+      "project_path": "/Users/developer/dev/dev/year26/jan26/StackUnderflow",
       "provider": "claude",
       "first_ts": "2026-06-14T09:12:03.114Z",
       "last_ts": "2026-06-14T11:48:52.507Z",

@@ -3,12 +3,9 @@ title: Installation
 description: How to install staxtrace and open the dashboard.
 ---
 
-:::note[The engine is Rust now]
-staxtrace's engine is the Rust workspace under `rust/`. Build it from source
-(Rust 1.89+) — prebuilt binaries are coming to GitHub Releases. The Python
-instructions below cover the previous implementation, which lives on the
-`python-legacy` branch in maintenance mode, reads the same store, and whose
-old PyPI packages have been removed — install it from this repo if you need it.
+:::note
+staxtrace is the Rust workspace under `rust/`. Build it from source
+(Rust 1.89+); prebuilt binaries are coming to GitHub Releases.
 :::
 
 ## Install the Rust engine
@@ -51,26 +48,8 @@ touches its own entries. Verify with `stax hooks status`.
 
 ## Requirements
 
-- **Python 3.10 or newer**
+- **Rust 1.89 or newer**, to build from source
 - An existing `~/.claude/` directory from having used [Claude Code](https://claude.ai/code). Adapters for more coding agents are on the way.
-
-## Install the Python implementation (python-legacy)
-
-The old PyPI packages have been removed — install from this repo's
-`python-legacy` branch:
-
-```bash
-git clone --branch python-legacy https://github.com/0bserver07/staxtrace
-cd staxtrace && pip install .
-```
-
-:::caution[This shadows the Rust binary]
-The legacy package installs **two** console scripts — `stackunderflow` and a
-`stax` alias — and the alias lands on your `PATH` over the native Rust `stax`.
-If you use both, re-run the `cargo install` above after any Python
-(re)install, and confirm with `stax --version` (the native binary answers
-`stax 1.0.0`, the alias answers `stackunderflow, version 0.9.x`).
-:::
 
 ## Launch the dashboard
 
@@ -80,8 +59,8 @@ stax init
 
 This:
 
-1. Ingests every session under `~/.claude/projects/` into a local SQLite store at `~/.stackunderflow/store.db`.
-2. Starts a FastAPI server at `http://127.0.0.1:8081` (or the next free port).
+1. Ingests every session under `~/.claude/projects/` into a local SQLite store at `~/.staxtrace/store.db`.
+2. Starts the dashboard server at `http://127.0.0.1:8081` (or the next free port).
 3. Opens the dashboard in your default browser.
 
 Use `Ctrl+C` to stop.
@@ -107,12 +86,12 @@ stax init
 
 | Path | Purpose |
 |---|---|
-| `~/.stackunderflow/store.db` | SQLite session store (can be several GB once populated) |
-| `~/.stackunderflow/config.json` | Your persistent settings (port, filters, etc.) |
-| `~/.stackunderflow/cache/pricing.json` | Cached model pricing from LiteLLM |
+| `~/.staxtrace/store.db` | SQLite session store (can be several GB once populated) |
+| `~/.staxtrace/config.json` | Your persistent settings (port, filters, etc.) |
+| `~/.staxtrace/cache/pricing.json` | Cached model pricing from LiteLLM |
 | `~/.claude/` | Read-only source data — staxtrace never writes here |
 
-To start over from scratch, delete `~/.stackunderflow/store.db` and run `stax reindex`.
+To start over from scratch, delete `~/.staxtrace/store.db` and run `stax reindex`.
 
 ## Upgrade
 
@@ -121,8 +100,7 @@ git pull && cd rust && cargo build --release
 cargo install --path crates/stax-cli --path crates/stax-server --path crates/stax-hooks
 ```
 
-(For the Python implementation: `git pull` on the `python-legacy` checkout —
-the install is from the repo, there is no package to upgrade.) The ingest
+The ingest
 pipeline is incremental, so re-running `stax init` after an upgrade only
 processes new or changed session files.
 

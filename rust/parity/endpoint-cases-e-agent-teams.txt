@@ -38,7 +38,7 @@
 # deliberately.
 
 # ── the state row this file needs first (integrator strips it) ───────────────
-P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 
 # ═══ GET /api/agent-teams — RS-5-042 ═════════════════════════════════════════
 #
@@ -60,13 +60,13 @@ A-list              | GET | /api/agent-teams                     | -
 # sidechain message either, so `_list_team_sessions_scan` returns `[]`, which is
 # FALSY and falls through. The answer is the `tools_json LIKE '%"Task"%'` rollup:
 # one row, 37 invocations, with the interpolated `description` f-string.
-A-list-scoped       | GET | /api/agent-teams?limit=5&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+A-list-scoped       | GET | /api/agent-teams?limit=5&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 
 # (1) INDEXED, FILTERED. A slug that DOES have `agent_teams` rows, so the same
 # path as `A-list` but with the `WHERE p.slug = ?` arm — 14 teams. This is the
 # only row that proves the filtered branch of the indexed SQL builder; without
 # it a port that ignored `project` entirely would still pass `A-list`.
-A-list-scoped-idx   | GET | /api/agent-teams?limit=20&project=-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow | -
+A-list-scoped-idx   | GET | /api/agent-teams?limit=20&project=-Users-developer-dev-dev-year26-jan26-StackUnderflow | -
 
 # (2) SIDECHAIN SCAN. The only row that reaches it. This project has sidechain
 # messages but NO `agent_teams` row, so gate 2 fails and the scan finds one
@@ -74,7 +74,7 @@ A-list-scoped-idx   | GET | /api/agent-teams?limit=20&project=-Users-yadkonrad-d
 # `agentId` extraction (the `agent_count` is `len(set(agent ids))`, 2, not
 # `len(other_subs)`), the `sum(...)` of sub-message counts (4), and that
 # `team_name` stays null when no blob carries `teamName`.
-A-list-scan         | GET | /api/agent-teams?limit=5&project=-Users-yadkonrad-dev-dev-year25-dec25-mycelium-ecosystem | -
+A-list-scan         | GET | /api/agent-teams?limit=5&project=-Users-developer-dev-dev-year25-dec25-mycelium-ecosystem | -
 
 # `?project=` — the EMPTY string. `_indexed_teams_match_project` tests
 # `project_slug is None`, an IDENTITY test, so `""` does not short-circuit: it
@@ -137,13 +137,13 @@ A-graph             | GET | /api/agent-teams/44b8f238-3609-4445-97a9-37a5a99f1c9
 # `spawned_by_session_id` reaching `parent_session_id`, the `agent_role`
 # passthrough, and — the byte contract the brief flags — that the `agents` array
 # order is the SQL's insertion order and not a re-sort.
-A-graph-indexed     | GET | /api/agent-teams/b29f314f-3f98-46cd-aebc-f4d085f7aef4 | -
+A-graph-indexed     | GET | /api/agent-teams/00000000-0000-4000-8000-000000000011 | -
 
 # INDEXED GRAPH, entered by a SUB-AGENT's id. `t.lead_session_id = ?` misses, so
 # the second lookup resolves `sessions.team_id` and re-roots the graph at the
-# team's lead: the response's `session_id` is `b29f314f…`, NOT the id in the
+# team's lead: the response's `session_id` is `00000000…`, NOT the id in the
 # URL. The only row that proves the member-resolution branch.
-A-graph-member      | GET | /api/agent-teams/15f6a8d0-3e55-4867-b662-93b83a38484f | -
+A-graph-member      | GET | /api/agent-teams/00000000-0000-4000-8000-000000000003 | -
 
 # Neither a lead, nor a member, nor a session — 404 with the id interpolated
 # verbatim into the detail string.

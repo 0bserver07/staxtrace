@@ -1,54 +1,14 @@
-//! `etl/backfill.py` (365 ln) — the backfill orchestrator.
+//! Backfill: read every stored message again and bring the usage events and the
+//! summary tables up to date. `stax etl backfill` and `POST /api/etl/backfill`
+//! both run it.
 //!
-//! | Item | Python | Consumed by |
-//! |---|---|---|
-//! | [`backfill`] | `backfill.backfill` | `routes/etl.rs` (the background task), `stax-cli`'s `etl backfill` |
-//! | [`drop_events_and_marts`] | `backfill._drop_events_and_marts` | [`backfill`] |
+//! # The wipe leaves no watermark behind
 //!
-//! # Why this file is here and not in `stax-server`
-//!
-//! Batch E ported `etl/backfill.py` and `etl/backfill_jobs.py` into ONE module
-//! inside `stax-server`, which was right while the only caller was
-//! `POST /api/etl/backfill`. It is not right now: `cli.py`'s `etl backfill`
-//! verb calls `stackunderflow.etl.backfill` directly and never touches the job
-//! slot, and `stax-cli` may not link `stax-server` (DIV-279). So the two Python
-//! files are two Rust modules again — the orchestrator here, in the crate whose
-//! charter is `etl/`, and the process-local slot (`backfill_jobs.py`, which
-//! genuinely is server state) still in `stax_server::services::etl_backfill`,
-//! which re-exports these three names so no route path changed.
-//!
-//! # The events half is already ported; this is the orchestrator
-//!
-//! `backfill._run_normalizers` — the streaming keyset walk, the per-chunk
-//! transaction, `INSERT OR IGNORE` against `uniq_events_msg`, the WAL checkpoint
-//! and the poison-row swallow — is [`crate::normalize::pass::run`], written for
-//! RS-3 and pinned by its own tests. Re-transliterating it here would fork it.
-//! What that file explicitly did *not* take, by the design note at its top, is
-//! exactly what lives here: the `force` wipe, the empty-registry short circuit,
-//! and the `refresh_all_marts` call that follows the pass.
-//!
-//! # `_drop_events_and_marts` is NOT `watermark::rebuild_all_marts`
-//!
-//! They look interchangeable and are not. `rebuild_all_marts` **stamps a
-//! watermark per mart** (`set_watermark(conn, name, max_event_id, now)`);
-//! Python's `_drop_events_and_marts` stamps nothing — it `DELETE`s
-//! `mart_watermark` wholesale and then calls each builder's
-//! `rebuild_from_scratch`, which is `DELETE FROM <name>_mart` + `refresh(conn,
-//! 0)` and never touches the watermark table. Reusing `rebuild_all_marts` would
-//! leave eight `mart_watermark` rows stamped at the pre-wipe high-water mark
-//! *before* the normalize pass re-created the events, so the `refresh_all_marts`
-//! that follows would skip every event it had just written and every mart would
-//! come back empty. That is the DIV-148-shaped trap in this file: two
-//! nearly-identical helpers, one correct.
+//! [`drop_events_and_marts`] looks like `watermark::rebuild_all_marts` and must
+//! not be replaced by it: that one stamps a watermark per summary table. Stamped
+//! before the pass writes the events again, the refresh afterwards would skip
+//! every one of them, and the tables would come back empty.
 //! [`tests::the_force_wipe_leaves_no_watermark_behind`] pins it.
-//!
-//! # The price book seam runs through the CALLER's `NormalizeContext`
-//!
-//! `stax etl backfill` (the CLI) runs unprimed — `use_price_book_store`
-//! is only ever called by `server.py`'s lifespan — so the CLI verb builds its
-//! context from the manifest and the route builds one from `crate::pricing::
-//! engine`. Both are correct and they differ; that is DIV-016 / RS-3-082, and
-//! it is the reason the context is a parameter here rather than a constant.
 
 use anyhow::Result;
 use rusqlite::Connection;
@@ -58,13 +18,7 @@ use crate::marts::watermark::refresh_all_marts;
 use crate::normalize::NormalizeContext;
 use crate::normalize::pass;
 
-/// `BackfillReport` — what one [`backfill`] call did.
-///
-/// Nothing on the wire reads this: `POST /api/etl/backfill` answers `202` with
-/// the job id long before the run finishes, and the background worker discards
-/// the report exactly as Python's `_run_backfill_in_background` does. It is
-/// returned anyway because the CLI verb (wave 8) is the other caller of this
-/// function and does render it.
+/// What one [`backfill`] did.
 #[derive(Debug, Clone, Default)]
 pub struct BackfillReport {
     /// Rows written to `usage_events`.
@@ -73,6 +27,8 @@ pub struct BackfillReport {
     pub events_skipped_duplicate: u64,
     /// `messages` rows streamed.
     pub messages_seen: u64,
+    /// Earlier events whose price or label changed ([`crate::reprice`]).
+    pub events_repriced: u64,
     /// `{mart_name: events_processed}` in registry order.
     pub marts_refreshed: Vec<(String, i64)>,
     /// `time.perf_counter()` delta across the whole call.
@@ -121,21 +77,19 @@ pub fn backfill(
         drop_events_and_marts(conn)?;
     }
 
-    // `if not normalizers:` — the registry is a twenty-entry `const` array here,
-    // so this branch cannot be reached. Kept because reaching it in Python skips
-    // the pass and *still* calls `refresh_all_marts` ("so empty marts can
-    // finalize their watermarks"), and a port that silently dropped the
-    // distinction would be one refactor away from dropping the call too.
-    if crate::normalize::all().is_empty() {
-        report.marts_refreshed = refresh_all_marts(conn, now)?;
-        report.duration_seconds = started.elapsed().as_secs_f64();
-        return Ok(report);
-    }
+    crate::ingest::request_copies::remove(conn, None, &|| true)?;
+
+    crate::replies::recount(conn, ctx, now, &|| true)?;
+    crate::marts::watermark::recount_if_off(conn)?;
 
     let pass_report = pass::run(conn, ctx)?;
     report.events_inserted = pass_report.events_inserted;
     report.events_skipped_duplicate = pass_report.events_skipped_duplicate;
     report.messages_seen = pass_report.messages_seen;
+
+    // The pass skips a message that already has an event, so an event priced from
+    // an earlier table would keep that price.
+    report.events_repriced = crate::reprice::reprice(conn, ctx, &|| true)?.events;
 
     report.marts_refreshed = refresh_all_marts(conn, now)?;
     report.duration_seconds = started.elapsed().as_secs_f64();
@@ -167,7 +121,8 @@ pub mod testdb {
             id INTEGER PRIMARY KEY, provider TEXT NOT NULL, slug TEXT NOT NULL,
             display_name TEXT NOT NULL, UNIQUE (provider, slug));
         CREATE TABLE sessions (
-            id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, session_id TEXT NOT NULL);
+            id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, session_id TEXT NOT NULL,
+            agent_role TEXT, spawned_by_session_id TEXT);
         CREATE TABLE messages (
             id INTEGER PRIMARY KEY, session_fk INTEGER NOT NULL, seq INTEGER NOT NULL,
             timestamp TEXT, role TEXT, model TEXT,
@@ -188,7 +143,9 @@ pub mod testdb {
             reasoning_tokens INTEGER NOT NULL DEFAULT 0,
             cost_usd REAL NOT NULL DEFAULT 0.0,
             cost_source TEXT NOT NULL DEFAULT 'rate_card',
-            raw_extras TEXT);
+            raw_extras TEXT, reply_id TEXT, agent TEXT,
+            calls INTEGER NOT NULL DEFAULT 1,
+            cache_create_1h_tokens INTEGER NOT NULL DEFAULT 0);
         CREATE UNIQUE INDEX uniq_events_msg ON usage_events(source_message_fk);
         CREATE TABLE daily_mart (
             day TEXT NOT NULL, project_id INTEGER NOT NULL, provider TEXT NOT NULL,
@@ -247,12 +204,6 @@ pub mod testdb {
             calls_total INTEGER NOT NULL DEFAULT 0, cache_read INTEGER NOT NULL DEFAULT 0,
             cache_create INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (day, project_id, provider, tool_name));
-        CREATE TABLE command_mart (
-            day TEXT NOT NULL, project_id INTEGER NOT NULL, command_name TEXT NOT NULL,
-            event_count INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0.0,
-            tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
-            session_count INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (day, project_id, command_name));
         CREATE TABLE command_day_mart (
             day TEXT NOT NULL, project_id INTEGER NOT NULL,
             command_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, project_id));
@@ -260,7 +211,8 @@ pub mod testdb {
             id INTEGER PRIMARY KEY, message_id INTEGER NOT NULL, project_id INTEGER NOT NULL,
             session_id TEXT NOT NULL, ts TEXT NOT NULL, day TEXT NOT NULL,
             tool_name TEXT NOT NULL, file_path TEXT, byte_count INTEGER,
-            call_index INTEGER NOT NULL, UNIQUE (message_id, tool_name, call_index));
+            call_index INTEGER NOT NULL, command TEXT,
+            UNIQUE (message_id, tool_name, call_index));
         CREATE TABLE mart_watermark (
             mart_name TEXT PRIMARY KEY, last_event_id INTEGER NOT NULL DEFAULT 0,
             last_refresh_ts TEXT NOT NULL);
@@ -341,12 +293,7 @@ mod tests {
         )
         .expect("seed");
 
-        let manifest = package_dir().join("data").join("models.toml");
-        let Ok(ctx) = NormalizeContext::unprimed(&manifest) else {
-            // The manifest lives in the Python checkout; skip rather than fail
-            // when this test runs from a tree without it.
-            return;
-        };
+        let ctx = NormalizeContext::new(crate::pricing::PricingEngine::embedded());
 
         let first = backfill(&conn, &ctx, false, "2026-01-01T00:00:00+00:00").expect("first");
         assert_eq!(first.events_inserted, 1);
@@ -362,14 +309,6 @@ mod tests {
         let marks: i64 = conn
             .query_row("SELECT COUNT(*) FROM mart_watermark", [], |row| row.get(0))
             .expect("count");
-        assert_eq!(marks, 8);
-    }
-
-    /// `stackunderflow/` in the Python checkout this worktree carries.
-    fn package_dir() -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets")
-            .canonicalize()
-            .unwrap_or_else(|_| std::path::PathBuf::from("/nonexistent"))
+        assert_eq!(marks, 8 + 2, "the prompts were counted, and the replies");
     }
 }

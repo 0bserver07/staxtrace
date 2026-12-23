@@ -8,18 +8,6 @@
 //! is where the assembler now lives — the DIV-375 shape, applied before the
 //! fork rather than after it.
 //!
-//! # The engine is the MANIFEST one, and that is a real asymmetry
-//!
-//! `routes/pricing.py` imports `estimate_cost` / `is_rate_card_model` from
-//! `infra.costs` at module scope, and `server.py`'s lifespan flips that module
-//! onto the `price_book` table before it serves a byte. `cli.py` never calls
-//! `use_price_book_store`, so the *same assembler* prices from the in-code
-//! manifest when a human runs it and from the table when a request does. That
-//! is RS-3-082's seam (DIV-016), it is the reference's behaviour, and it is why
-//! the engine is a parameter of the assembler rather than a constant inside it:
-//! this verb passes [`crate::status::engine_for_cli`], the route passes
-//! `crate::pricing::engine`.
-//!
 //! # `--strict` is a `SystemExit(1)` AFTER the render
 //!
 //! `raise SystemExit(1)` runs *after* `click.echo`, so a strict failure still
@@ -41,7 +29,7 @@ use clap::{Args, Subcommand};
 use serde_json::Value;
 use stax_core::queries::pyint::PyInt;
 use stax_etl::pricing::costs::format_dollars;
-use stax_reports::pricing_doctor::{DEFAULT_LIMIT, DEFAULT_STALE_DAYS, assemble_pricing_health};
+use stax_reports::pricing_doctor::{DEFAULT_LIMIT, assemble_pricing_health};
 use stax_reports::render::py_thousands;
 
 use crate::click::Output;
@@ -60,10 +48,10 @@ pub struct PricingArgs {
 /// `pricing`'s one leaf.
 #[derive(Debug, Subcommand)]
 pub enum PricingVerb {
-    /// Report pricing health: unpriced models, stale rates, unknown cost rows.
+    /// Report pricing health: models without a price, or priced like an earlier version.
     ///
-    /// Reads the live store (``~/.stackunderflow/store.db``) and renders the
-    /// same payload ``GET /api/pricing/doctor`` returns. Works without a
+    /// Reads the live store (`~/.staxtrace/store.db`) and renders the
+    /// same payload `GET /api/pricing/doctor` returns. Works without a
     /// running server. Strictly read-only — no DB writes, no network.
     Doctor(DoctorArgs),
 }
@@ -75,24 +63,13 @@ pub struct DoctorArgs {
     #[arg(long = "format", value_name = "FMT", default_value = "text",
           value_parser = ["text", "json"])]
     pub format: String,
-    /// Flag the rate overlay stale when older than this many days.
-    ///
-    /// `click.option(type=int)` — so `allow_hyphen_values` plus the campaign's
-    /// `PyInt` parser, because `--stale-days -1` is a legal Click invocation
-    /// and clap would otherwise read `-1` as a flag (the wave-1 lesson, and the
-    /// tranche-5 finding that only a test transfers it).
-    #[arg(long = "stale-days", value_name = "INTEGER",
-          default_value_t = PyInt::from(DEFAULT_STALE_DAYS),
-          allow_hyphen_values = true, value_parser = crate::memory::py_int,
-          overrides_with = "stale_days")]
-    pub stale_days: PyInt,
     /// Max model entries listed per section (full counts stay in the summary).
     #[arg(long = "limit", value_name = "INTEGER",
           default_value_t = PyInt::from(DEFAULT_LIMIT),
           allow_hyphen_values = true, value_parser = crate::memory::py_int,
           overrides_with = "limit")]
     pub limit: PyInt,
-    /// Exit non-zero when a hard defect is found (billable unpriced model or unknown row with nonzero cost) — for CI gating.
+    /// Exit with an error if a model that is used has no price, or a cost no known source.
     #[arg(long = "strict", default_value_t = false)]
     pub strict: bool,
 }
@@ -111,18 +88,7 @@ pub fn run_pricing(args: &PricingArgs) -> Result<Output> {
 fn run_doctor(args: &DoctorArgs) -> Result<Output> {
     let conn = open_store()?;
     let engine = engine_for_cli(package_dir().as_deref())?;
-    // `PricingService.read_cache_status()` reads `app_dir()/cache/pricing.json`
-    // — `settings.app_dir()`, not the store file's parent. They are the same
-    // directory today; naming the right one keeps them the same directory the
-    // day `--data-dir` moves the store.
-    let app_dir = stax_core::settings::app_dir();
-    let payload = assemble_pricing_health(
-        &conn,
-        &engine,
-        Some(app_dir.as_path()),
-        args.stale_days.saturating_i64(),
-        args.limit.saturating_i64(),
-    )?;
+    let payload = assemble_pricing_health(&conn, &engine, args.limit.saturating_i64())?;
     drop(conn);
 
     let mut out = if args.format == "json" {
@@ -168,34 +134,11 @@ pub fn render_pricing_doctor_text(payload: &Value) -> String {
         format_dollars(total_cost)
     ));
 
-    // ── rate overlay freshness ───────────────────────────────────────────────
-    let freshness = payload
-        .get("rate_freshness")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let age = freshness.get("age_days").and_then(Value::as_f64);
-    // `freshness.get("source", "none")` — the DEFAULT is "none", so a present
-    // key holding `null` renders `None` (Python's `str(None)`), not `"none"`.
-    let source = py_str(freshness.get("source"), "none");
-    // `freshness.get("stale_days_threshold", payload.get("stale_days"))` — the
-    // fallback is itself a `.get`, so an absent key on both sides is `None`.
-    let threshold = match freshness.get("stale_days_threshold") {
-        Some(value) => py_number_str(value),
-        None => py_number_str(payload.get("stale_days").unwrap_or(&Value::Null)),
-    };
-    let age_phrase = match age {
-        // `f"{age:.1f}d old"`. Rust's `{:.1}` and CPython's `.1f` both round
-        // the EXACT binary value half-to-even, so they agree on every tie
-        // (`0.25`→`0.2`, `0.35`→`0.3`, `1.15`→`1.1`) — measured, not assumed,
-        // and the same equivalence `worktrees.rs`'s `{:.2}` already rides on.
-        Some(age) => format!("{age:.1}d old"),
-        None if source == "none" => "no cached overlay".to_owned(),
-        None => "age unknown".to_owned(),
-    };
-    let stale = truthy(freshness.get("stale"));
+    let prices = payload.get("prices").unwrap_or(&Value::Null);
     out.push_str(&format!(
-        "  Rate overlay:  {source} — {age_phrase} (threshold {threshold}d) [{}]\n",
-        if stale { "STALE" } else { "fresh" }
+        "  Prices:        built in, {} model names, last checked {}\n",
+        py_thousands(int_of(prices, "models")),
+        py_str(prices.get("checked"), "")
     ));
     out.push('\n');
 
@@ -240,6 +183,26 @@ pub fn render_pricing_doctor_text(payload: &Value) -> String {
             py_str(row.get("provider"), ""),
             py_str(row.get("model"), ""),
             py_thousands(int_of(row, "events")),
+        ));
+    }
+    let assumed = payload
+        .get("assumed_models")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    if !assumed.is_empty() {
+        out.push_str(&format!(
+            "  Not on the rate card yet, priced like an earlier version: {}\n",
+            int_of(&summary, "assumed_model_count")
+        ));
+    }
+    for row in assumed {
+        out.push_str(&format!(
+            "      {}/{}: {} events, {} at the price of {}\n",
+            py_str(row.get("provider"), ""),
+            py_str(row.get("model"), ""),
+            py_thousands(int_of(row, "events")),
+            format_dollars(float_of(row, "cost_usd")),
+            py_str(row.get("priced_like"), ""),
         ));
     }
     out.push('\n');
@@ -338,21 +301,16 @@ mod tests {
 
     fn cold_payload() -> Value {
         json!({
-            "stale_days": 7,
             "ok": true,
             "summary": {
                 "total_events": 0, "total_cost_usd": 0.0,
                 "unpriced_model_count": 0, "billable_unpriced_model_count": 0,
                 "unknown_cost_source_model_count": 0, "unknown_nonzero_cost_rows": 0,
-                "estimated_unpriced_exposure_usd": 0.0, "rate_cache_stale": true,
+                "estimated_unpriced_exposure_usd": 0.0,
             },
             "unpriced_models": [],
             "unknown_cost_source": [],
-            "rate_freshness": {
-                "source": "none", "timestamp": null, "age_days": null,
-                "is_stale": true, "model_count": 0,
-                "stale_days_threshold": 7, "stale": true,
-            },
+            "prices": {"models": 150, "checked": "2026-12-23"},
         })
     }
 
@@ -363,22 +321,12 @@ mod tests {
             "Pricing health — OK\n\
              \n\
              \x20 Events:        0 ($0.0000 total cost)\n\
-             \x20 Rate overlay:  none — no cached overlay (threshold 7d) [STALE]\n\
+             \x20 Prices:        built in, 150 model names, last checked 2026-12-23\n\
              \n\
              \x20 Unpriced models (no rate card): 0 (est. exposure $0.0000)\n\
              \n\
              \x20 Unknown cost_source models: 0\n"
         );
-    }
-
-    #[test]
-    fn an_unreadable_overlay_says_age_unknown_only_when_a_source_is_named() {
-        // `age_phrase` branches on `src == "none"`, NOT on the presence of the
-        // cache file — a cached overlay whose timestamp will not parse is
-        // `source: "cache"` with `age_days: null`, and that is the second leg.
-        let mut payload = cold_payload();
-        payload["rate_freshness"]["source"] = json!("cache");
-        assert!(render_pricing_doctor_text(&payload).contains("cache — age unknown"));
     }
 
     #[test]
@@ -423,37 +371,5 @@ mod tests {
         assert!(text.ends_with(
             "    ! 12,345 unknown rows carry a NONZERO cost (contract: unknown ⇒ $0.0)\n"
         ));
-    }
-
-    #[test]
-    fn the_age_phrase_is_one_decimal_place() {
-        let mut payload = cold_payload();
-        payload["rate_freshness"]["source"] = json!("cache");
-        payload["rate_freshness"]["age_days"] = json!(30.449_999);
-        payload["rate_freshness"]["stale"] = json!(false);
-        assert!(
-            render_pricing_doctor_text(&payload)
-                .contains("  Rate overlay:  cache — 30.4d old (threshold 7d) [fresh]\n")
-        );
-    }
-
-    #[test]
-    fn the_threshold_falls_back_to_the_payloads_stale_days() {
-        let mut payload = cold_payload();
-        payload["rate_freshness"]
-            .as_object_mut()
-            .unwrap()
-            .remove("stale_days_threshold");
-        payload["stale_days"] = json!(90);
-        assert!(render_pricing_doctor_text(&payload).contains("(threshold 90d)"));
-    }
-
-    #[test]
-    fn strict_only_bites_when_ok_is_false() {
-        // The renderer is not the gate — `--strict` reads `payload["ok"]`, and
-        // `ok` is a HARD-defect flag: a stale overlay leaves it true.
-        let payload = cold_payload();
-        assert!(payload["ok"].as_bool().unwrap());
-        assert!(payload["rate_freshness"]["stale"].as_bool().unwrap());
     }
 }

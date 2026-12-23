@@ -48,14 +48,13 @@ use stax_core::anchor::{
     render_set_receipt, render_text, resolve_db_path,
 };
 
-/// `stax anchor` — keyed, append-only campaign state.
+/// `stax anchor` — notes under a key, for an agent that will lose its context.
 #[derive(Debug, Args)]
 pub struct AnchorArgs {
-    /// Anchor sidecar to use. Defaults to `$STAX_ANCHOR_DB`, else
-    /// `./.stax-anchors.db` in the working directory.
-    ///
-    /// `global` so both spellings work: an agent writes
-    /// `anchor --db X set k v` as readily as `anchor set k v --db X`.
+    /// The file the notes are in. Default: `$STAX_ANCHOR_DB`, else
+    /// `./.stax-anchors.db`.
+    // `global` so both spellings work: an agent writes `anchor --db X set k v`
+    // as readily as `anchor set k v --db X`.
     #[arg(long, value_name = "PATH", global = true)]
     pub db: Option<PathBuf>,
 
@@ -78,14 +77,12 @@ pub enum AnchorCommand {
 /// Arguments for `stax anchor set`.
 #[derive(Debug, Args)]
 pub struct AnchorSetArgs {
-    /// The key to append under — `architect-state`, `wave-state`, …
+    /// The key to append under, such as `plan` or `release-state`.
     pub key: String,
 
-    /// The body. Unquoted words are joined with single spaces, so
-    /// `anchor set wave-state wave 1 fanning out` needs no quoting.
-    ///
-    /// A plain multi-value positional rather than `trailing_var_arg`: the
-    /// latter would swallow a trailing `--db` into the body.
+    /// The note. Words needn't be quoted: they are joined with single spaces.
+    // A plain multi-value positional rather than `trailing_var_arg`: the latter
+    // would swallow a trailing `--db` into the body.
     #[arg(value_name = "TEXT")]
     pub text: Vec<String>,
 
@@ -131,6 +128,17 @@ pub fn run_anchor(args: &AnchorArgs) -> Result<()> {
         &cwd,
         home_dir().as_deref(),
     );
+    // Only the default is picked up without anyone naming it. `--db` and
+    // `$STAX_ANCHOR_DB` are a deliberate choice, a committed file included.
+    let named = args.db.is_some() || configured.as_ref().is_some_and(|value| !value.is_empty());
+    if !named && db_path.exists() && stax_core::anchor::is_committed(&db_path) {
+        anyhow::bail!(
+            "{} came with this repository (git tracks it), so its anchors are not yours. \
+             Pass --db {} to use it anyway, or keep your own elsewhere with $STAX_ANCHOR_DB.",
+            db_path.display(),
+            db_path.display()
+        );
+    }
 
     match &args.command {
         AnchorCommand::Set(set) => run_set(set, &db_path, &SystemClock, session_hint().as_deref()),

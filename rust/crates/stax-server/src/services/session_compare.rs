@@ -70,17 +70,18 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::Connection;
 use serde_json::{Map, Value};
+use stax_core::subagent::WORK_OF;
 use stax_etl::pricing::PricingEngine;
 use stax_etl::stats::aggregator::{jf, ji, summarise_session_costs};
-use stax_etl::stats::classifier::{RawEntry, tag};
-use stax_etl::stats::enricher::build_detailed;
+use stax_etl::stats::dataset;
+use stax_etl::stats::enricher::{Builder, Detail};
 
-/// One row of `SELECT id, session_id, project_id FROM sessions …`.
+/// One row of `sessions`.
 #[derive(Debug, Clone)]
 pub struct SessionRef {
     /// The session's integer PK — `messages.session_fk`.
     pub id: i64,
-    /// The public session id the caller passed as `a` / `b`.
+    /// The session whose work it is: the caller's `a` or `b`.
     pub session_id: String,
     /// The owning project, used only to look up the pricing provider.
     pub project_id: i64,
@@ -117,19 +118,11 @@ fn placeholders(count: usize) -> String {
 
 // ── the session-id resolution and its 404 ───────────────────────────────────
 
-/// The handler's up-front session lookup.
+/// The rows of the sessions `a` and `b`, each with those of the sub-agents it
+/// started, which go by its id.
 ///
-/// ```sql
-/// SELECT id, session_id, project_id FROM sessions
-///  WHERE project_id IN (?, …) AND session_id IN (?, ?)
-/// ```
-///
-/// The `IN (?, ?)` is ALWAYS two placeholders, both bound, even when `a == b` —
-/// SQLite collapses the duplicate and returns one row, which is exactly what
-/// Python gets and why the `a == b` case answers `200` with a zero diff instead
-/// of a 404.
-///
-/// A missing id 404s here, before a single message is read.
+/// `a` and `b` can be the same. A missing one 404s here, before a single
+/// message is read.
 ///
 /// # Errors
 /// On a SQLite failure.
@@ -140,8 +133,8 @@ pub fn resolve_sessions(
     b: &str,
 ) -> rusqlite::Result<Vec<SessionRef>> {
     let sql = format!(
-        "SELECT id, session_id, project_id FROM sessions \
-         WHERE project_id IN ({}) AND session_id IN (?, ?)",
+        "SELECT id, {WORK_OF}, project_id FROM sessions \
+         WHERE project_id IN ({}) AND {WORK_OF} IN (?, ?)",
         placeholders(project_ids.len())
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -188,10 +181,9 @@ pub fn not_found_detail(missing: &[String]) -> String {
 ///
 /// Reconstructs pipeline `RawEntry` values from just these sessions' `raw_json`
 /// (driven off `session_fk`, so the partitioned `messages` view stays on its
-/// per-partition index), then runs `classifier::tag` →
-/// `enricher::build_detailed` → `aggregator::summarise_session_costs`.
-///
-/// `classifier::tag` and the enricher are not skippable: the collector's
+/// per-partition index), then runs each message through the classifier and the
+/// enricher as it is read, and `aggregator::summarise_session_costs` over the
+/// result. Neither is skippable: the collector's
 /// `commands` tally comes from `ds.interactions`, which only the enricher
 /// produces.
 ///
@@ -231,58 +223,34 @@ pub fn session_costs_for_sessions(
 
     // NO `ORDER BY` — see the module docs. The statement is Python's, verbatim.
     let sql = format!(
-        "SELECT session_fk, raw_json, timestamp FROM messages \
+        "SELECT session_fk, raw_json, timestamp, id FROM messages \
          WHERE session_fk IN ({})",
         placeholders(fks.len())
     );
-    let mut raw_entries: Vec<RawEntry> = Vec::new();
+    let mut builder = Builder::new(Detail::Stats);
     {
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(fks.iter()))?;
         while let Some(row) = rows.next()? {
             let session_fk: i64 = row.get(0)?;
-            let raw_json: Option<String> = row.get(1)?;
-            let timestamp: Option<String> = row.get(2)?;
-
-            // `sid = fk_to_sid.get(r["session_fk"], "")` — a `messages` row
-            // whose `session_fk` is not in the map takes the EMPTY session id
-            // rather than being dropped. Unreachable through this statement;
-            // ported anyway.
-            let sid = fk_to_sid.get(&session_fk).copied().unwrap_or("");
-            // DIV: `_json.loads` has no `try` on the Python side. See the module
-            // docs — skipping matches `routes/data.rs` and DIV-064.
-            let Some(mut payload) = raw_json
-                .as_deref()
-                .and_then(|text| serde_json::from_str::<Value>(text).ok())
-            else {
-                continue;
+            let stored = dataset::Row {
+                id: row.get(3)?,
+                session_id: fk_to_sid.get(&session_fk).copied().unwrap_or(""),
+                provider: fk_to_provider.get(&session_fk).copied(),
+                timestamp: row.get(2)?,
+                raw_json: row.get(1)?,
             };
-            // The authoritative clean timestamp lives in the column; `raw_json`
-            // may hold epoch-millis ints from non-Claude adapters.
-            // `if r["timestamp"]:` is a truthiness check, so an empty string
-            // leaves the payload alone.
-            if let Some(ts) = timestamp.filter(|ts| !ts.is_empty())
-                && let Some(obj) = payload.as_object_mut()
-            {
-                obj.insert("timestamp".to_owned(), Value::String(ts));
+            if let Some(entry) = stored.entry(conn)? {
+                builder.push(entry);
             }
-            raw_entries.push(RawEntry {
-                payload,
-                session_id: sid.to_owned(),
-                provider: fk_to_provider
-                    .get(&session_fk)
-                    .copied()
-                    .unwrap_or("anthropic")
-                    .to_owned(),
-            });
         }
     }
 
     // `if not raw_entries: return []`.
-    if raw_entries.is_empty() {
+    let dataset = builder.finish();
+    if dataset.records.is_empty() {
         return Ok(Value::Array(Vec::new()));
     }
-    let dataset = build_detailed(tag(raw_entries));
     Ok(summarise_session_costs(&dataset, engine))
 }
 

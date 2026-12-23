@@ -10,6 +10,27 @@ name: Release
 #
 # Trigger: pushing a `v*` tag. Also runnable by hand (workflow_dispatch) so the
 # artifacts for an ALREADY-published release can be built without re-tagging.
+#
+# Rehearsal: a pull request that changes this file runs `build` alone. Every
+# archive is built and smoke-tested on its own runner and can be downloaded from
+# the run; `publish` and `tap` do not run.
+#
+# Security shape (H3 of the 2026-11-13 review):
+# - `build` runs every crate build script, so it holds NO write token: it is
+#   `contents: read`, checks out without persisting credentials, uses no cache
+#   (a poisoned cache entry would be restored into the release), and only
+#   uploads workflow artifacts.
+# - `publish` runs no repo code. It downloads those artifacts (the download
+#   action errors on a digest mismatch), computes the .sha256 files itself,
+#   signs SLSA build provenance for each archive, and only then attaches them.
+#   So a compromised build step can no longer rewrite this or any past release,
+#   and cannot mint an attestation for a binary it swapped in.
+# - Every action is pinned to a full commit SHA (the tag is in the comment);
+#   the toolchain comes from rustup and rust/rust-toolchain.toml, not an action.
+# - The tag reaches shell only through `env:`, never by `${{ }}` in a script.
+#
+# Users verify an archive with:
+#   gh attestation verify staxtrace-<tag>-<target>.tar.gz --repo 0bserver07/staxtrace
 
 on:
   push:
@@ -20,146 +41,262 @@ on:
         description: 'Existing tag to build and upload assets for (e.g. v1.0.0)'
         required: true
         type: string
+  pull_request:
+    paths: ['.github/workflows/release.yml']
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   build:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: aarch64-apple-darwin
             os: macos-14
+          # Cross-built on Apple silicon: the macos-13 (Intel) runner is
+          # retired, and waiting for it hung the v1.0.0 run for 24 h. `publish`
+          # needs every leg, so a leg that never starts would block the release.
           - target: x86_64-apple-darwin
-            os: macos-13
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
-          # Static musl builds run on ANY Linux — the gnu builds above need
-          # glibc >= the build runner's (2.39 on ubuntu-24.04), which killed
-          # v1.0.0 on Ubuntu <= 23.10 and Debian 12. install.sh prefers musl
-          # and falls back to gnu for old releases; the gnu pair stays for
-          # link-compat until the tap and binstall templates flip over.
+            os: macos-14
+          # Static, so they run on any Linux. The v1.0.0 archives were linked
+          # against the runner's glibc (2.39) and failed on Debian 12 and on
+          # Ubuntu 23.10 and older.
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
+    env:
+      TARGET: ${{ matrix.target }}
+      TAG: ${{ inputs.tag || (github.event_name == 'pull_request' && 'rehearsal') || github.ref_name }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      - name: toolchain (rust/rust-toolchain.toml)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain none --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          cd rust
+          CHANNEL="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          test -n "$CHANNEL"
+          rustup toolchain install "$CHANNEL" --profile minimal --target "$TARGET"
 
+      # SQLite is C, so a musl target needs a musl C compiler.
       - name: musl toolchain
         if: contains(matrix.target, 'musl')
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
-          key: ${{ matrix.target }}
+        run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
 
       # The React bundle is embedded into stax-server at compile time by its
       # build.rs. A checkout builds from the committed dist under
       # rust/assets/static, so no Node step is needed here — but if that ever
       # stops being committed, this is where `npm ci && npm run build` goes.
       - name: build
+        shell: bash
         run: |
+          set -euo pipefail
           cd rust
-          cargo build --release --locked --target ${{ matrix.target }} \
+          cargo build --release --locked --target "$TARGET" \
             --bin stax --bin stax-server --bin stax-hooks
 
       - name: package
-        id: package
         shell: bash
         run: |
+          set -euo pipefail
           cd rust
-          TAG="${{ inputs.tag || github.ref_name }}"
-          NAME="staxtrace-${TAG}-${{ matrix.target }}"
+          NAME="staxtrace-${TAG}-${TARGET}"
           STAGE="$(mktemp -d)/${NAME}"
           mkdir -p "$STAGE"
-          cp target/${{ matrix.target }}/release/stax \
-             target/${{ matrix.target }}/release/stax-server \
-             target/${{ matrix.target }}/release/stax-hooks "$STAGE/"
+          cp "target/${TARGET}/release/stax" \
+             "target/${TARGET}/release/stax-server" \
+             "target/${TARGET}/release/stax-hooks" "$STAGE/"
           cp ../LICENSE ../README.md "$STAGE/" 2>/dev/null || true
-          tar -czf "${NAME}.tar.gz" -C "$(dirname "$STAGE")" "$NAME"
-          # Checksums are generated next to the archive, one line per file, so
-          # `shasum -c` works against the downloaded pair without editing.
-          if command -v shasum >/dev/null; then
-            shasum -a 256 "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256"
-          else
-            sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256"
-          fi
-          echo "archive=rust/${NAME}.tar.gz" >> "$GITHUB_OUTPUT"
-          echo "checksum=rust/${NAME}.tar.gz.sha256" >> "$GITHUB_OUTPUT"
+          mkdir -p ../dist
+          tar -czf "../dist/${NAME}.tar.gz" -C "$(dirname "$STAGE")" "$NAME"
 
-      # Smoke-test only what this runner can execute. A cross-built arm64 Linux
-      # binary cannot run on an x86 runner, so the check is conditional rather
-      # than skipped everywhere — proving the archive is not empty or unlinkable
-      # on the three natively-built triples.
+      # What a user does first, from the archive itself, on an empty machine: unpack
+      # it, start the dashboard, ask it for the page. The Intel build runs under
+      # Rosetta where the runner has it.
       - name: smoke
-        if: matrix.target != 'aarch64-unknown-linux-gnu' || runner.arch == 'ARM64'
+        shell: bash
         run: |
-          cd rust
-          ./target/${{ matrix.target }}/release/stax --version
-          ./target/${{ matrix.target }}/release/stax-hooks 2>&1 | grep -q usage
+          set -euo pipefail
+          RUN=()
+          if [ "$TARGET" = x86_64-apple-darwin ]; then
+            if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+              echo "::notice::no Rosetta on this runner, the Intel build was not run"; exit 0
+            fi
+            RUN=(arch -x86_64)
+          fi
+          W="$(mktemp -d)"; tar -xzf "dist/staxtrace-${TAG}-${TARGET}.tar.gz" -C "$W"
+          BIN="$W/staxtrace-${TAG}-${TARGET}"; export HOME="$W/home"; mkdir -p "$HOME"
+          case "$TARGET" in *musl)
+            if ldd "$BIN/stax" 2>&1 | grep -q 'libc\.'; then echo "::error::not static"; exit 1; fi ;;
+          esac
+          ${RUN[@]+"${RUN[@]}"} "$BIN/stax" --version
+          ${RUN[@]+"${RUN[@]}"} "$BIN/stax-hooks" 2>&1 | grep -q usage
+          ${RUN[@]+"${RUN[@]}"} "$BIN/stax" start --headless --port 8099 > "$W/log" 2>&1 & PID=$!
+          for _ in $(seq 1 30); do
+            curl -fs -o "$W/page" http://127.0.0.1:8099/ && break; sleep 1
+          done
+          grep -qi '<title' "$W/page" || { cat "$W/log"; exit 1; }
+          curl -fs http://127.0.0.1:8099/api/projects > /dev/null
+          kill "$PID"
 
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          files: |
-            ${{ steps.package.outputs.archive }}
-            ${{ steps.package.outputs.checksum }}
+          name: archive-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
 
-  # Bump Formula/staxtrace.rb in 0bserver07/homebrew-tap to this release.
-  # Needs a TAP_PUSH_TOKEN secret (fine-grained PAT, contents:write on the tap
-  # repo). Absent secret = loud skip, never a broken half-push. The formula's
-  # Linux URLs still point at the gnu triples; flipping them to musl is a
-  # one-time formula edit once a musl-carrying release exists.
-  tap-bump:
+  publish:
+    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write          # attach assets to the release
+      id-token: write          # sign the provenance (Sigstore OIDC)
+      attestations: write      # store the attestation
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - name: bump tap formula
-        env:
-          TAP_PUSH_TOKEN: ${{ secrets.TAP_PUSH_TOKEN }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+
+      # Checksums are made HERE, from the bytes being published, not by the
+      # job that ran the build scripts. One line per file, so `shasum -c`
+      # works against the downloaded pair without editing.
+      - name: checksums
+        shell: bash
         run: |
+          set -euo pipefail
+          cd dist
+          shopt -s nullglob
+          archives=(*.tar.gz)
+          test "${#archives[@]}" -gt 0
+          for f in "${archives[@]}"; do
+            sha256sum "$f" > "$f.sha256"
+          done
+          ls -l
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+
+      # The gh CLI on the runner image, not a third-party release action:
+      # create the release for a fresh tag, then attach (replacing on a re-run).
+      - name: attach to the release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            # The notes are this version's CHANGELOG section, as tagged.
+            gh api "repos/${GH_REPO}/contents/CHANGELOG.md?ref=${TAG}" \
+              -H 'Accept: application/vnd.github.raw' > changelog.md
+            awk -v v="## [${TAG#v}]" 'index($0, v) == 1 {on=1; next} on && /^## \[/ {exit} on' \
+              changelog.md > notes.md
+            test -s notes.md || echo "See CHANGELOG.md." > notes.md
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md
+          fi
+          gh release upload "$TAG" dist/*.tar.gz dist/*.tar.gz.sha256 --clobber
+
+  # Point the Homebrew formula at this release. The whole formula is written, so
+  # it cannot drift from what was published. Needs a TAP_PUSH_TOKEN secret (a
+  # fine-grained token with contents:write on the tap and nothing else). Without
+  # it the formula is printed in the run summary, to be committed by hand.
+  tap:
+    if: github.event_name != 'pull_request'
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions: {}
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      TAP_PUSH_TOKEN: ${{ secrets.TAP_PUSH_TOKEN }}
+    steps:
+      - name: formula
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          sha() { curl -fsSL "$BASE/staxtrace-${TAG}-$1.tar.gz.sha256" | awk '{print $1}'; }
+          block() {
+            printf '      url "%s/releases/download/v#{version}/staxtrace-v#{version}-%s.tar.gz"\n' \
+              "https://github.com/${GITHUB_REPOSITORY}" "$1"
+            printf '      sha256 "%s"\n' "$(sha "$1")"
+          }
+          {
+            cat <<EOF
+          class Staxtrace < Formula
+            desc "Local memory and usage history for AI coding agents"
+            homepage "https://github.com/${GITHUB_REPOSITORY}"
+            version "${TAG#v}"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+          $(block aarch64-apple-darwin)
+              end
+              on_intel do
+          $(block x86_64-apple-darwin)
+              end
+            end
+
+            on_linux do
+              on_arm do
+          $(block aarch64-unknown-linux-musl)
+              end
+              on_intel do
+          $(block x86_64-unknown-linux-musl)
+              end
+            end
+
+            livecheck do
+              url :homepage
+              strategy :github_latest
+            end
+
+            def install
+              bin.install "stax", "stax-server", "stax-hooks"
+            end
+
+            def caveats
+              "Get started:  stax init"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/stax --version")
+            end
+          end
+          EOF
+          } > staxtrace.rb
+          ruby -c staxtrace.rb
+          grep -cE 'sha256 "[0-9a-f]{64}"' staxtrace.rb | grep -qx 4
+          { echo '```ruby'; cat staxtrace.rb; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           if [ -z "$TAP_PUSH_TOKEN" ]; then
-            echo "::notice::TAP_PUSH_TOKEN not set — tap not bumped; update Formula/staxtrace.rb by hand for $TAG"
+            echo "::notice::TAP_PUSH_TOKEN is not set; commit the formula in the run summary to homebrew-tap"
             exit 0
           fi
-          set -euo pipefail
-          VERSION="${TAG#v}"
-          git clone "https://x-access-token:${TAP_PUSH_TOKEN}@github.com/0bserver07/homebrew-tap.git" tap
+          git clone -q "https://x-access-token:${TAP_PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY_OWNER}/homebrew-tap.git" tap
+          cp staxtrace.rb tap/Formula/staxtrace.rb
           cd tap
-          sha_for() {
-            curl -fsSL "https://github.com/0bserver07/staxtrace/releases/download/${TAG}/staxtrace-${TAG}-$1.tar.gz.sha256" | awk '{print $1}'
-          }
-          # Rewrite version, then each triple's sha256 on the line after its url.
-          sed -i "s/^  version \".*\"/  version \"${VERSION}\"/" Formula/staxtrace.rb
-          for triple in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
-            SHA="$(sha_for "$triple")"
-            python3 - "$triple" "$SHA" <<'PY'
-          import re, sys
-          triple, sha = sys.argv[1], sys.argv[2]
-          path = "Formula/staxtrace.rb"
-          text = open(path).read()
-          pattern = re.compile(r'(-%s\.tar\.gz"\n\s+sha256 ")[0-9a-f]{64}(")' % re.escape(triple))
-          text, count = pattern.subn(lambda m: m.group(1) + sha + m.group(2), text)
-          assert count == 1, f"{triple}: expected exactly one sha line, found {count}"
-          open(path, "w").write(text)
-          PY
-          done
-          git config user.name "staxtrace-release"
-          git config user.email "release@users.noreply.github.com"
-          git commit -am "staxtrace ${VERSION}"
-          git push
+          git config user.name staxtrace-release
+          git config user.email release@users.noreply.github.com
+          git commit -qam "staxtrace ${TAG#v}" && git push -q || echo "formula already current"

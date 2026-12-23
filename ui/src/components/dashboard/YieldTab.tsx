@@ -9,11 +9,12 @@ import {
   IconTrendingUp,
 } from '@tabler/icons-react'
 import { getYield, type YieldPeriod } from '../../services/api'
-import { useFilters } from '../../services/filters'
 import type { YieldClassification, YieldEntry, YieldSummary } from '../../types/api'
 import LoadingSpinner from '../common/LoadingSpinner'
 import EmptyState from '../common/EmptyState'
 import Badge from '../common/Badge'
+import ScopeToggle, { type Scope } from '../common/ScopeToggle'
+import { formatProjectName, getNameMode } from '../../services/nameMode'
 import { formatCost } from '../../services/format'
 import { useCurrency } from '../../services/currency'
 
@@ -104,7 +105,7 @@ function YieldRow({ entry, currency }: YieldRowProps) {
         {formatStarted(entry.started_at)}
       </td>
       <td className="px-3 py-2 text-xs font-mono text-gray-800 dark:text-gray-200 break-all max-w-[220px]">
-        {entry.project_slug || '—'}
+        {entry.project_slug ? formatProjectName(entry.project_slug, undefined, getNameMode()) : '—'}
       </td>
       <td className="px-3 py-2">
         <Badge color={meta.color} size="sm">
@@ -133,14 +134,15 @@ function HeuristicBanner({ warning }: { warning: string }) {
   )
 }
 
-export default function YieldTab() {
+export default function YieldTab({ projectName }: { projectName: string }) {
   const { currency } = useCurrency()
-  const { filters } = useFilters()
   const [period, setPeriod] = useState<YieldPeriod>('week')
+  const [scope, setScope] = useState<Scope>('project')
+  const project = scope === 'project' ? projectName : undefined
 
   const { data, isLoading, error } = useQuery({
-    queryKey: ['yield', period, filters.providers, filters.models],
-    queryFn: () => getYield(period, { providers: filters.providers, models: filters.models }),
+    queryKey: ['yield', period, project],
+    queryFn: () => getYield(period, project),
     staleTime: 60_000,
   })
 
@@ -158,25 +160,28 @@ export default function YieldTab() {
             productive vs reverted vs abandoned, by git follow-up
           </span>
         </div>
-        <div
-          className="inline-flex rounded-md border border-gray-200 dark:border-gray-700 overflow-hidden"
-          role="group"
-          aria-label="Yield period"
-        >
-          {PERIODS.map(p => (
-            <button
-              key={p.id}
-              type="button"
-              onClick={() => setPeriod(p.id)}
-              className={`px-3 py-1.5 text-xs font-medium transition-colors ${
-                p.id === period
-                  ? 'bg-indigo-500/10 text-indigo-600 dark:text-indigo-400'
-                  : 'bg-white dark:bg-gray-900 text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200'
-              }`}
-            >
-              {p.label}
-            </button>
-          ))}
+        <div className="flex items-center gap-2 flex-wrap">
+          <ScopeToggle scope={scope} onChange={setScope} />
+          <div
+            className="inline-flex rounded-md border border-gray-200 dark:border-gray-700 overflow-hidden"
+            role="group"
+            aria-label="Yield period"
+          >
+            {PERIODS.map(p => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => setPeriod(p.id)}
+                className={`px-3 py-1.5 text-xs font-medium transition-colors ${
+                  p.id === period
+                    ? 'bg-indigo-500/10 text-indigo-600 dark:text-indigo-400'
+                    : 'bg-white dark:bg-gray-900 text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200'
+                }`}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 

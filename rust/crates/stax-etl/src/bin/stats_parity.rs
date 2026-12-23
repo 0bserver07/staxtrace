@@ -155,10 +155,19 @@ fn dump(args: &[String]) -> Result<()> {
 
     let conn = open_ro(path)?;
     let ids = resolve_ids(&conn, selector)?;
-    let engine = dataset::default_engine()?;
+    let engine = stax_etl::pricing::PricingEngine::embedded();
 
     let started = std::time::Instant::now();
-    let (messages, stats) = dataset::get_project_stats_with(&conn, &ids, tz_offset, &engine)?;
+    // The two halves as the server asks for them, each checked against the pair.
+    let stats = dataset::project_stats(&conn, &ids, tz_offset, &engine)?;
+    let messages = dataset::project_messages(&conn, &ids)?;
+    if want_messages {
+        let pair = dataset::get_project_stats_with(&conn, &ids, tz_offset, &engine)?;
+        anyhow::ensure!(
+            pair == (messages.clone(), stats.clone()),
+            "the halves differ from the pair"
+        );
+    }
     let elapsed = started.elapsed().as_secs_f64();
 
     let dir = Path::new(outdir);
@@ -189,11 +198,6 @@ fn dump(args: &[String]) -> Result<()> {
         meta,
         "div_062_non_dict_tool_input\t{}",
         stax_etl::stats::aggregator::div_062_count()
-    )?;
-    writeln!(
-        meta,
-        "div_064_unparseable_raw_json\t{}",
-        dataset::unparseable_raw_json_count()
     )?;
     let (deep, skipped) = stax_etl::marts::json::deep_counters();
     writeln!(meta, "deep_json_parses\t{deep}")?;

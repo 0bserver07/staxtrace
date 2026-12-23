@@ -31,10 +31,9 @@
 //!
 //! # Injection, not module state
 //!
-//! Python reaches `infra.costs.compute_cost` through module globals. Here the
-//! [`PricingEngine`] is a parameter, per the campaign's `set_var` ban and
-//! findings ledger #5. `provider` is still resolved exactly as Python resolves
-//! it — `ds.records[0].provider`, once, for the whole dataset.
+//! The [`PricingEngine`] is a parameter. Every reply is priced on its own
+//! ([`Record::cost`]): by its model, whichever agent logged it, at the price of
+//! its day.
 //!
 //! # `_safe` and the exceptions this port cannot raise
 //!
@@ -64,12 +63,13 @@
 //!   `command`. Same shape, same counter.
 
 use serde_json::{Map, Value};
+use stax_core::prompt::as_typed;
+use stax_core::title::Title;
 
-use super::classifier::{INTERRUPT_API, INTERRUPT_PREFIX};
 use super::enricher::{EnrichedDataset, Interaction, Record, TokenBag, ToolRef};
 use super::pydatetime::{local_day, local_hour, parse_ts};
 use super::pytext::{py_char_prefix, py_strip, py_truthy};
-use crate::pricing::{PricingEngine, RawTokens};
+use crate::pricing::{CostBreakdown, PricingEngine, Tokens};
 
 // ── small Python-shaped primitives ──────────────────────────────────────────
 
@@ -296,77 +296,14 @@ pub fn div_062_count() -> u64 {
 
 // ── cost helpers ────────────────────────────────────────────────────────────
 
-/// One `(model, speed)` bucket of accumulated tokens — the shape every cost
-/// collector groups on so the priority/fast multiplier applies only to the
-/// records that used it.
-#[derive(Debug, Clone)]
-struct ModelBucket {
-    model: Value,
-    speed: String,
-    tokens: TokenBag,
-}
-
-impl ModelBucket {
-    fn of(rec: &Record) -> Self {
-        Self {
-            model: rec.model.clone(),
-            speed: rec.speed.clone(),
-            tokens: TokenBag::default(),
-        }
-    }
-}
-
-/// `compute_cost(dict(tokens), model, provider=…, speed=…)["total_cost"]`.
-fn total_cost(engine: &PricingEngine, bucket: &ModelBucket, provider: &str) -> f64 {
-    engine
-        .compute_cost(
-            &bucket.tokens.raw(),
-            &py_dict_key(&bucket.model),
-            provider,
-            &bucket.speed,
-            None,
-        )
-        .total_cost
-}
-
-/// `sum(compute_cost(...)["total_cost"] for (model, speed), tokens in d.items())`
-/// — an `int` `0` when the map is empty, a `float` otherwise, summed in
-/// insertion order.
-fn sum_bucket_costs(
-    engine: &PricingEngine,
-    buckets: &OrderMap<ModelBucket>,
-    provider: &str,
-) -> PyNum {
+/// What `records` cost together: an `int` `0` without a reply among them, a
+/// `float` otherwise.
+fn cost_of<'a>(records: impl IntoIterator<Item = &'a Record>, engine: &PricingEngine) -> PyNum {
     let mut acc = Neumaier::default();
-    for (_, bucket) in buckets.iter() {
-        acc.add(total_cost(engine, bucket, provider));
+    for r in records.into_iter().filter(|r| r.is_reply()) {
+        acc.add(r.cost(engine).total_cost);
     }
     acc.finish_pynum()
-}
-
-/// `compute_cost({"input": 0, "output": tokens, …}, model, …)["total_cost"]` —
-/// the output-only charge `_RetryCollector` and `_ErrorCostCollector` apply.
-fn output_only_cost(
-    engine: &PricingEngine,
-    tokens: i64,
-    model: &Value,
-    provider: &str,
-    speed: &str,
-) -> f64 {
-    engine
-        .compute_cost(
-            &RawTokens::canonical(0, tokens, 0, 0),
-            &py_dict_key(model),
-            provider,
-            speed,
-            None,
-        )
-        .total_cost
-}
-
-/// `rec.model and rec.model != "N/A"` for an [`Interaction`]'s rolled-up model.
-fn model_named(model: &Value) -> bool {
-    py_truthy(model) && model.as_str() != Some("N/A")
 }
 
 // ── public entry ────────────────────────────────────────────────────────────
@@ -382,13 +319,6 @@ pub fn summarise(
     tz_offset: i64,
     engine: &PricingEngine,
 ) -> Value {
-    // All records in a single dataset come from one project, so they share a
-    // provider. Resolved once, exactly as Python resolves it.
-    let provider: &str = ds
-        .records
-        .first()
-        .map_or("anthropic", |r| r.provider.as_str());
-
     let mut tools_c = ToolsCollector::default();
     let mut models_c = ModelsCollector::default();
     let mut sessions_c = SessionsCollector::default();
@@ -405,9 +335,9 @@ pub fn summarise(
         models_c.ingest(rec);
         sessions_c.ingest(rec);
         errors_c.ingest(rec);
-        cache_c.ingest(rec);
-        sess_cost_c.ingest(rec);
-        tool_cost_c.ingest(rec, engine, provider);
+        cache_c.ingest(rec, engine);
+        sess_cost_c.ingest(rec, engine);
+        tool_cost_c.ingest(rec, engine);
         token_comp_c.ingest(rec);
         sess_eff_c.ingest(rec);
         err_cost_c.ingest(rec);
@@ -417,40 +347,31 @@ pub fn summarise(
     let mut outlier_c = OutlierCollector::default();
     let mut retry_c = RetryCollector::default();
     for ix in &ds.interactions {
-        cmd_cost_c.ingest(ix, ds, engine, provider);
-        outlier_c.ingest(ix, ds, engine, provider);
-        retry_c.ingest(ix, ds, engine, provider);
+        cmd_cost_c.ingest(ix, ds, engine);
+        outlier_c.ingest(ix, ds, engine);
+        retry_c.ingest(ix, ds, engine);
     }
 
     let mut out = Map::new();
-    out.insert(
-        "overview".into(),
-        build_overview(ds, log_dir, engine, provider),
-    );
+    out.insert("overview".into(), build_overview(ds, log_dir, engine));
     out.insert("tools".into(), tools_c.result());
     out.insert("sessions".into(), sessions_c.result());
-    out.insert(
-        "daily_stats".into(),
-        daily(&ds.records, tz_offset, engine, provider),
-    );
+    out.insert("daily_stats".into(), daily(&ds.records, tz_offset, engine));
     out.insert("hourly_pattern".into(), hourly(&ds.records, tz_offset));
     out.insert("errors".into(), errors_c.result(&ds.records));
     out.insert("models".into(), models_c.result());
     out.insert("user_interactions".into(), command_analysis(ds));
-    out.insert("cache".into(), cache_c.result(engine, provider));
+    out.insert("cache".into(), cache_c.result());
     // ── analytics expansion (docs/specs/analytics-expansion.md §1) ──────
-    out.insert(
-        "session_costs".into(),
-        sess_cost_c.result(ds, engine, provider),
-    );
+    out.insert("session_costs".into(), sess_cost_c.result(ds));
     out.insert("command_costs".into(), cmd_cost_c.result());
     out.insert("tool_costs".into(), tool_cost_c.result());
     out.insert("token_composition".into(), token_comp_c.result());
     out.insert("outliers".into(), outlier_c.result());
     out.insert("retry_signals".into(), retry_c.result());
     out.insert("session_efficiency".into(), sess_eff_c.result());
-    out.insert("error_cost".into(), err_cost_c.result(ds, engine, provider));
-    out.insert("trends".into(), trends(ds, engine, provider));
+    out.insert("error_cost".into(), err_cost_c.result(ds, engine));
+    out.insert("trends".into(), trends(ds, engine));
     Value::Object(out)
 }
 
@@ -460,9 +381,9 @@ pub fn summarise(
 /// sections. Reaching it through the full sweep means feeding nine other record
 /// collectors, three interaction collectors and building overview / daily /
 /// hourly / trends, all of it discarded. This runs ONLY
-/// [`SessionCostCollector`], over the same records and interactions and with the
-/// same provider resolution, so the rows it returns are element-for-element what
-/// `summarise(ds, …)["session_costs"]` returns.
+/// [`SessionCostCollector`], over the same records and interactions, so the rows
+/// it returns are element-for-element what `summarise(ds, …)["session_costs"]`
+/// returns.
 ///
 /// # Why this exists now
 ///
@@ -480,28 +401,16 @@ pub fn summarise(
 /// raise here, and an empty dataset already returns an empty array.
 #[must_use]
 pub fn summarise_session_costs(ds: &EnrichedDataset, engine: &PricingEngine) -> Value {
-    // `ds.records[0].provider if ds.records else "anthropic"` — resolved once
-    // for the whole dataset, exactly as `summarise` resolves it.
-    let provider: &str = ds
-        .records
-        .first()
-        .map_or("anthropic", |r| r.provider.as_str());
-
     let mut sess_cost_c = SessionCostCollector::default();
     for rec in &ds.records {
-        sess_cost_c.ingest(rec);
+        sess_cost_c.ingest(rec, engine);
     }
-    sess_cost_c.result(ds, engine, provider)
+    sess_cost_c.result(ds)
 }
 
 // ── overview ────────────────────────────────────────────────────────────────
 
-fn build_overview(
-    ds: &EnrichedDataset,
-    log_dir: &str,
-    engine: &PricingEngine,
-    provider: &str,
-) -> Value {
+fn build_overview(ds: &EnrichedDataset, log_dir: &str, engine: &PricingEngine) -> Value {
     let recs = &ds.records;
     let mut tok = TokenBag::default();
     for r in recs {
@@ -523,12 +432,12 @@ fn build_overview(
 
     let mut kind_counts: OrderMap<i64> = OrderMap::new();
     for r in recs {
-        kind_counts.incr(&r.kind, 1);
+        kind_counts.incr(r.kind, 1);
     }
 
     let mut sessions: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for r in recs {
-        sessions.insert(r.session_id.as_str());
+        sessions.insert(&*r.session_id);
     }
 
     let mut map = Map::new();
@@ -540,10 +449,7 @@ fn build_overview(
     map.insert("sessions".into(), jz(sessions.len()));
     map.insert("message_types".into(), kind_counts.to_json());
     map.insert("total_tokens".into(), tok.to_json());
-    map.insert(
-        "total_cost".into(),
-        aggregate_cost(recs, engine, provider).to_json(),
-    );
+    map.insert("total_cost".into(), cost_of(recs, engine).to_json());
     Value::Object(map)
 }
 
@@ -569,20 +475,6 @@ fn time_bounds(recs: &[Record]) -> Value {
         );
     }
     Value::Object(map)
-}
-
-/// `aggregator._aggregate_cost`.
-fn aggregate_cost(recs: &[Record], engine: &PricingEngine, provider: &str) -> PyNum {
-    let mut by_model: OrderMap<ModelBucket> = OrderMap::new();
-    for r in recs {
-        if r.kind == "assistant" && r.model_named {
-            by_model
-                .entry(&r.model_speed_key(), || ModelBucket::of(r))
-                .tokens
-                .add(&r.tokens);
-        }
-    }
-    sum_bucket_costs(engine, &by_model, provider)
 }
 
 // ── collectors ──────────────────────────────────────────────────────────────
@@ -692,8 +584,8 @@ impl SessionsCollector {
             if s.t0.is_empty() || r.timestamp < s.t0 {
                 s.t0.clone_from(&r.timestamp);
             }
-            if s.t1.is_empty() || r.timestamp > s.t1 {
-                s.t1.clone_from(&r.timestamp);
+            if *r.ended() > *s.t1 {
+                r.ended().clone_into(&mut s.t1);
             }
         }
         if r.is_error {
@@ -834,11 +726,11 @@ impl ErrorsCollector {
             return;
         }
         self.total += 1;
-        self.by_kind.incr(&r.kind, 1);
+        self.by_kind.incr(r.kind, 1);
         if !r.timestamp.is_empty() {
             let mut d = Map::new();
             d.insert("timestamp".into(), Value::String(r.timestamp.clone()));
-            d.insert("session_id".into(), Value::String(r.session_id.clone()));
+            d.insert("session_id".into(), Value::String(r.session_id.to_string()));
             d.insert("model".into(), r.model.clone());
             self.details.push(Value::Object(d));
         }
@@ -852,15 +744,18 @@ impl ErrorsCollector {
 
     fn result(&self, all_records: &[Record]) -> Value {
         let mut asst_details: Vec<Value> = Vec::new();
-        for (i, r) in all_records.iter().enumerate() {
+        // Whether what the same agent of the same session did next failed.
+        let mut next = std::collections::HashMap::new();
+        for r in all_records.iter().rev() {
+            let failed = next.insert((&r.session_id, &r.agent), r.is_error);
             if r.kind == "assistant" && !r.timestamp.is_empty() {
-                let nxt_err = all_records.get(i + 1).is_some_and(|n| n.is_error);
                 let mut d = Map::new();
                 d.insert("timestamp".into(), Value::String(r.timestamp.clone()));
-                d.insert("is_error".into(), Value::Bool(nxt_err));
+                d.insert("is_error".into(), Value::Bool(failed.unwrap_or(false)));
                 asst_details.push(Value::Object(d));
             }
         }
+        asst_details.reverse();
         let rate = if all_records.is_empty() {
             PyNum::Int(0)
         } else {
@@ -887,7 +782,7 @@ struct SessionCost {
     msgs: i64,
     errs: i64,
     tokens: TokenBag,
-    by_model: OrderMap<ModelBucket>,
+    cost: f64,
     models: std::collections::BTreeSet<String>,
 }
 
@@ -898,7 +793,7 @@ struct SessionCostCollector {
 }
 
 impl SessionCostCollector {
-    fn ingest(&mut self, r: &Record) {
+    fn ingest(&mut self, r: &Record, engine: &PricingEngine) {
         let s = self.s.entry(&r.session_id, SessionCost::default);
         s.msgs += 1;
         if r.is_error {
@@ -908,21 +803,18 @@ impl SessionCostCollector {
             if s.t0.is_empty() || r.timestamp < s.t0 {
                 s.t0.clone_from(&r.timestamp);
             }
-            if s.t1.is_empty() || r.timestamp > s.t1 {
-                s.t1.clone_from(&r.timestamp);
+            if *r.ended() > *s.t1 {
+                r.ended().clone_into(&mut s.t1);
             }
         }
         s.tokens.add(&r.tokens);
-        if r.kind == "assistant" && r.model_named {
+        if r.is_reply() {
             s.models.insert(py_dict_key(&r.model));
-            s.by_model
-                .entry(&r.model_speed_key(), || ModelBucket::of(r))
-                .tokens
-                .add(&r.tokens);
+            s.cost += r.cost(engine).total_cost;
         }
     }
 
-    fn result(&self, ds: &EnrichedDataset, engine: &PricingEngine, provider: &str) -> Value {
+    fn result(&self, ds: &EnrichedDataset) -> Value {
         // `sorted(interactions, key=lambda ix: ix.start_time or "")`, stable.
         let mut order: Vec<usize> = (0..ds.interactions.len()).collect();
         order.sort_by(|&a, &b| {
@@ -931,14 +823,13 @@ impl SessionCostCollector {
                 .cmp(&ds.interactions[b].start_time)
         });
         let mut cmds_by_session: OrderMap<i64> = OrderMap::new();
-        let mut first_prompt: OrderMap<String> = OrderMap::new();
+        let mut titles: OrderMap<Title> = OrderMap::new();
         for &i in &order {
             let ix = &ds.interactions[i];
             cmds_by_session.incr(&ix.session_id, 1);
-            if first_prompt.get(&ix.session_id).is_none() {
-                let content = ds.records[ix.command].content.clone();
-                first_prompt.entry(&ix.session_id, || content);
-            }
+            titles
+                .entry(&ix.session_id, Title::default)
+                .read(&ds.records[ix.command].content);
         }
 
         let mut rows: Vec<(PyNum, Value)> = Vec::with_capacity(self.s.len());
@@ -947,26 +838,21 @@ impl SessionCostCollector {
             if !s.t0.is_empty() && !s.t1.is_empty() {
                 duration = span_seconds(&s.t0, &s.t1).map_or(0.0, |d| d.max(0.0));
             }
-            // `cost = 0.0` then `+=` — a float even with no priced model.
-            let mut cost = 0.0_f64;
-            for (_, bucket) in s.by_model.iter() {
-                cost += total_cost(engine, bucket, provider);
-            }
-            let first = first_prompt.get(sid).cloned().unwrap_or_default();
+            let title = std::mem::take(titles.entry(sid, Title::default)).found();
 
             let mut row = Map::new();
             row.insert("session_id".into(), Value::String(sid.to_string()));
             row.insert("started_at".into(), Value::String(s.t0.clone()));
             row.insert("ended_at".into(), Value::String(s.t1.clone()));
             row.insert("duration_s".into(), jf(duration));
-            row.insert("cost".into(), jf(cost));
+            row.insert("cost".into(), jf(s.cost));
             row.insert("tokens".into(), s.tokens.to_json());
             row.insert("messages".into(), ji(s.msgs));
             row.insert("commands".into(), ji(cmds_by_session.count(sid)));
             row.insert("errors".into(), ji(s.errs));
             row.insert(
                 "first_prompt_preview".into(),
-                Value::String(preview(&first, 140)),
+                Value::String(preview(&title.unwrap_or_default(), 140)),
             );
             row.insert(
                 "models_used".into(),
@@ -977,7 +863,7 @@ impl SessionCostCollector {
                         .collect::<Vec<_>>(),
                 ),
             );
-            rows.push((PyNum::Float(cost), Value::Object(row)));
+            rows.push((PyNum::Float(s.cost), Value::Object(row)));
         }
         sort_desc_by_num(&mut rows);
         Value::Array(rows.into_iter().map(|(_, v)| v).collect())
@@ -1001,15 +887,8 @@ struct CommandCostCollector {
 }
 
 impl CommandCostCollector {
-    fn ingest(
-        &mut self,
-        ix: &Interaction,
-        ds: &EnrichedDataset,
-        engine: &PricingEngine,
-        provider: &str,
-    ) {
+    fn ingest(&mut self, ix: &Interaction, ds: &EnrichedDataset, engine: &PricingEngine) {
         let mut tokens = TokenBag::default();
-        let mut by_model: OrderMap<ModelBucket> = OrderMap::new();
         let mut had_error = false;
         let mut models_used: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for r in chain_records(ix, ds) {
@@ -1017,27 +896,25 @@ impl CommandCostCollector {
                 had_error = true;
             }
             tokens.add(&r.tokens);
-            if r.kind == "assistant" && r.model_named {
+            if r.is_reply() {
                 models_used.insert(py_dict_key(&r.model));
-                by_model
-                    .entry(&r.model_speed_key(), || ModelBucket::of(r))
-                    .tokens
-                    .add(&r.tokens);
             }
         }
-        // `sum(...)` — an `int` 0 when nothing was priced.
-        let cost = sum_bucket_costs(engine, &by_model, provider);
+        let cost = cost_of(chain_records(ix, ds), engine);
 
         let mut row = Map::new();
         row.insert(
             "interaction_id".into(),
             Value::String(ix.interaction_id.clone()),
         );
-        row.insert("session_id".into(), Value::String(ix.session_id.clone()));
+        row.insert(
+            "session_id".into(),
+            Value::String(ix.session_id.to_string()),
+        );
         row.insert("timestamp".into(), Value::String(ix.start_time.clone()));
         row.insert(
             "prompt_preview".into(),
-            Value::String(preview(&ds.records[ix.command].content, 200)),
+            Value::String(preview(&as_typed(&ds.records[ix.command].content), 200)),
         );
         row.insert("cost".into(), cost.to_json());
         row.insert("tokens".into(), tokens.to_json());
@@ -1092,7 +969,7 @@ struct ToolCostCollector {
 }
 
 impl ToolCostCollector {
-    fn ingest(&mut self, r: &Record, engine: &PricingEngine, provider: &str) {
+    fn ingest(&mut self, r: &Record, engine: &PricingEngine) {
         if r.kind != "assistant" || r.tools.is_empty() {
             return;
         }
@@ -1105,18 +982,7 @@ impl ToolCostCollector {
         }
         #[allow(clippy::cast_precision_loss)]
         let share = 1.0 / name_counts.len() as f64;
-        let mut msg_cost = 0.0_f64;
-        if r.model_named {
-            msg_cost = engine
-                .compute_cost(
-                    &r.tokens.raw(),
-                    &py_dict_key(&r.model),
-                    provider,
-                    &r.speed,
-                    None,
-                )
-                .total_cost;
-        }
+        let msg_cost = r.cost(engine).total_cost;
         let names: Vec<(String, i64)> = name_counts
             .iter()
             .map(|(n, c)| (n.to_string(), *c))
@@ -1218,19 +1084,13 @@ struct OutlierCollector {
 }
 
 impl OutlierCollector {
-    fn ingest(
-        &mut self,
-        ix: &Interaction,
-        ds: &EnrichedDataset,
-        engine: &PricingEngine,
-        provider: &str,
-    ) {
+    fn ingest(&mut self, ix: &Interaction, ds: &EnrichedDataset, engine: &PricingEngine) {
         let tc = ix.tool_count;
         let steps = ix.assistant_steps;
         if tc <= 20 && steps <= 15 {
             return;
         }
-        let entry = interaction_to_outlier_command(ix, ds, engine, provider);
+        let entry = interaction_to_outlier_command(ix, ds, engine);
         if tc > 20 {
             self.high_tool.push((jz_num(tc), entry.clone()));
         }
@@ -1267,28 +1127,21 @@ fn interaction_to_outlier_command(
     ix: &Interaction,
     ds: &EnrichedDataset,
     engine: &PricingEngine,
-    provider: &str,
 ) -> Value {
-    let mut by_model: OrderMap<ModelBucket> = OrderMap::new();
-    for r in chain_records(ix, ds) {
-        if r.kind == "assistant" && r.model_named {
-            by_model
-                .entry(&r.model_speed_key(), || ModelBucket::of(r))
-                .tokens
-                .add(&r.tokens);
-        }
-    }
-    let cost = sum_bucket_costs(engine, &by_model, provider);
+    let cost = cost_of(chain_records(ix, ds), engine);
     let mut row = Map::new();
     row.insert(
         "interaction_id".into(),
         Value::String(ix.interaction_id.clone()),
     );
-    row.insert("session_id".into(), Value::String(ix.session_id.clone()));
+    row.insert(
+        "session_id".into(),
+        Value::String(ix.session_id.to_string()),
+    );
     row.insert("timestamp".into(), Value::String(ix.start_time.clone()));
     row.insert(
         "prompt_preview".into(),
-        Value::String(preview(&ds.records[ix.command].content, 200)),
+        Value::String(preview(&as_typed(&ds.records[ix.command].content), 200)),
     );
     row.insert("tool_count".into(), jz(ix.tool_count));
     row.insert("step_count".into(), jz(ix.assistant_steps));
@@ -1303,37 +1156,46 @@ struct RetryCollector {
 }
 
 impl RetryCollector {
-    fn ingest(
-        &mut self,
-        ix: &Interaction,
-        ds: &EnrichedDataset,
-        engine: &PricingEngine,
-        provider: &str,
-    ) {
+    fn ingest(&mut self, ix: &Interaction, ds: &EnrichedDataset, engine: &PricingEngine) {
         // `sorted(list(responses) + list(tool_results), key=lambda r: r.timestamp or "")`
         let mut events: Vec<&Record> = chain_records(ix, ds).collect();
-        events.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+        events.sort_by(|a, b| a.by_agent(b));
         if events.is_empty() {
             return;
         }
 
         let mut per_tool_flags: OrderMap<Vec<bool>> = OrderMap::new();
-        let mut per_tool_wasted: OrderMap<OrderMap<i64>> = OrderMap::new();
+        // The output tokens of the replies with a failed call of the tool, what
+        // they cost, and the last of them, which is counted once.
+        let mut per_tool_wasted: OrderMap<(i64, f64, Option<usize>)> = OrderMap::new();
 
         for i in 0..events.len() {
             let r = events[i];
             if r.kind != "assistant" || r.tools.is_empty() {
                 continue;
             }
-            let failed = next_record_signals_error(&events, i);
-            let out_tok = r.tokens.output;
+            let one_failed = next_record_signals_error(&events, i);
+            // Which one, if the results say. Otherwise it stands for all.
+            let named: std::collections::HashSet<&str> = events[i + 1..]
+                .iter()
+                .take_while(|later| later.kind != "assistant")
+                .flat_map(|result| &result.failed_tool_ids)
+                .map(String::as_str)
+                .collect();
             for t in &r.tools {
+                let failed = one_failed
+                    && (named.is_empty()
+                        || (t.block.as_ref())
+                            .is_some_and(|call| named.contains(&*py_dict_key(&call.id))));
                 let name = t.name_key();
                 per_tool_flags.entry(&name, Vec::new).push(failed);
                 if failed {
-                    per_tool_wasted
-                        .entry(&name, OrderMap::new)
-                        .incr(&r.speed, out_tok);
+                    let (tokens, cost, last) = per_tool_wasted.entry(&name, Default::default);
+                    if *last != Some(i) {
+                        *last = Some(i);
+                        *tokens += r.tokens.output;
+                        *cost += r.cost(engine).output_cost;
+                    }
                 }
             }
         }
@@ -1358,24 +1220,16 @@ impl RetryCollector {
                     run = 0;
                 }
             }
-            let empty = OrderMap::new();
-            let wasted = per_tool_wasted.get(name).unwrap_or(&empty);
-            let wt: i64 = wasted.iter().map(|(_, v)| *v).sum();
-            let mut wc = 0.0_f64;
-            if model_named(&ix.model) && wt != 0 {
-                for (speed, tokens) in wasted.iter() {
-                    if *tokens == 0 {
-                        continue;
-                    }
-                    wc += output_only_cost(engine, *tokens, &ix.model, provider, speed);
-                }
-            }
+            let (wt, wc, _) = per_tool_wasted.get(name).copied().unwrap_or_default();
             let mut row = Map::new();
             row.insert(
                 "interaction_id".into(),
                 Value::String(ix.interaction_id.clone()),
             );
-            row.insert("session_id".into(), Value::String(ix.session_id.clone()));
+            row.insert(
+                "session_id".into(),
+                Value::String(ix.session_id.to_string()),
+            );
             row.insert("timestamp".into(), Value::String(ix.start_time.clone()));
             row.insert("tool".into(), Value::String(name.to_string()));
             row.insert("consecutive_failures".into(), ji(max_run));
@@ -1395,13 +1249,12 @@ impl RetryCollector {
 fn next_record_signals_error(events: &[&Record], idx: usize) -> bool {
     for r in &events[idx + 1..] {
         if r.kind == "assistant" {
-            return r.content.starts_with(INTERRUPT_API) || r.content.starts_with(INTERRUPT_PREFIX);
+            return r.content_is_interrupt;
         }
         if r.is_error {
             return true;
         }
-        let stripped = super::pytext::py_lstrip(&r.content);
-        if stripped.starts_with("Error") || stripped.starts_with("failed") {
+        if r.content_opens_with_error {
             return true;
         }
     }
@@ -1436,6 +1289,9 @@ impl SessionEfficiencyCollector {
         let s = self.s.entry(&r.session_id, SessionEfficiency::default);
         if !r.timestamp.is_empty() {
             s.timestamps.push(r.timestamp.clone());
+            if *r.ended() != *r.timestamp {
+                s.timestamps.push(r.ended().to_owned());
+            }
         }
         for t in &r.tools {
             s.tools.incr(&t.name_key(), 1);
@@ -1538,7 +1394,7 @@ impl ErrorCostCollector {
         }
     }
 
-    fn result(&self, ds: &EnrichedDataset, engine: &PricingEngine, provider: &str) -> Value {
+    fn result(&self, ds: &EnrichedDataset, engine: &PricingEngine) -> Value {
         let mut errors_by_tool: OrderMap<i64> = OrderMap::new();
         let mut est_retry_tokens = 0_i64;
         let mut est_retry_cost = 0.0_f64;
@@ -1546,7 +1402,7 @@ impl ErrorCostCollector {
 
         for (ix_idx, ix) in ds.interactions.iter().enumerate() {
             let mut timeline: Vec<&Record> = chain_records(ix, ds).collect();
-            timeline.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+            timeline.sort_by(|a, b| a.by_agent(b));
             let mut err_count = 0_i64;
             for idx in 0..timeline.len() {
                 let rec = timeline[idx];
@@ -1565,10 +1421,9 @@ impl ErrorCostCollector {
                         }
                     }
                 }
-                let (tokens, model, speed) = retry_tokens_and_model(rec, &timeline, idx);
-                if tokens != 0 && model_named(&model) {
-                    est_retry_tokens += tokens;
-                    est_retry_cost += output_only_cost(engine, tokens, &model, provider, &speed);
+                if let Some(reply) = retried_reply(rec, &timeline[idx + 1..]) {
+                    est_retry_tokens += reply.tokens.output;
+                    est_retry_cost += reply.cost(engine).output_cost;
                 }
             }
             if err_count > 0 {
@@ -1580,8 +1435,10 @@ impl ErrorCostCollector {
         let top: Vec<Value> = ranked
             .iter()
             .take(10)
-            .map(|&(_, i)| {
-                interaction_to_outlier_command(&ds.interactions[i], ds, engine, provider)
+            .map(|&(errors, i)| {
+                let mut row = interaction_to_outlier_command(&ds.interactions[i], ds, engine);
+                row["error_count"] = ji(errors);
+                row
             })
             .collect();
 
@@ -1596,53 +1453,21 @@ impl ErrorCostCollector {
 
     /// `_ErrorCostCollector._tool_names_for_error`.
     fn tool_names_for_error(&self, r: &Record) -> Vec<String> {
-        let Some(content) = r
-            .raw_data
-            .get("message")
-            .filter(|m| m.is_object())
-            .and_then(|m| m.get("content"))
-            .and_then(Value::as_array)
-        else {
-            return Vec::new();
-        };
-        let mut names = Vec::new();
-        for block in content {
-            let Some(b) = block.as_object() else { continue };
-            if b.get("type").and_then(Value::as_str) != Some("tool_result") {
-                continue;
-            }
-            if !b.get("is_error").is_some_and(py_truthy) {
-                continue;
-            }
-            if let Some(tid) = b.get("tool_use_id")
-                && py_truthy(tid)
-                && let Some(name) = self.tool_id_to_name.get(&py_dict_key(tid))
-            {
-                names.push(name.clone());
-            }
-        }
-        names
+        r.failed_tool_ids
+            .iter()
+            .filter_map(|id| self.tool_id_to_name.get(id))
+            .cloned()
+            .collect()
     }
 }
 
-/// `_ErrorCostCollector._retry_tokens_and_model`.
-fn retry_tokens_and_model(
-    error_rec: &Record,
-    timeline: &[&Record],
-    idx: usize,
-) -> (i64, Value, String) {
-    if error_rec.kind == "assistant" {
-        let out = error_rec.tokens.output;
-        if out != 0 && error_rec.model_named {
-            return (out, error_rec.model.clone(), error_rec.speed.clone());
-        }
+/// The reply an error made worthless: the failed one itself if it said anything,
+/// else the one that came after it.
+fn retried_reply<'a>(failed: &'a Record, later: &[&'a Record]) -> Option<&'a Record> {
+    if failed.is_reply() && failed.tokens.output != 0 {
+        return Some(failed);
     }
-    for cand in &timeline[idx + 1..] {
-        if cand.kind == "assistant" && cand.model_named {
-            return (cand.tokens.output, cand.model.clone(), cand.speed.clone());
-        }
-    }
-    (0, Value::String(String::new()), "standard".to_string())
+    later.iter().copied().find(|r| r.is_reply())
 }
 
 // ── cache ───────────────────────────────────────────────────────────────────
@@ -1652,120 +1477,57 @@ fn retry_tokens_and_model(
 const CACHE_COST_BASE_UNIT_SCALE: f64 = 1_000_000.0;
 
 #[derive(Default)]
-struct CacheByModel {
-    model: Value,
-    speed: String,
-    read: i64,
-    created: i64,
-}
-
-#[derive(Default)]
 struct CacheCollector {
-    created: i64,
-    read: i64,
-    w_created: i64,
-    w_read: i64,
-    asst: i64,
-    cache_by_ms: OrderMap<CacheByModel>,
+    tokens: Tokens,
+    saved_usd: f64,
 }
 
 impl CacheCollector {
-    fn ingest(&mut self, r: &Record) {
+    fn ingest(&mut self, r: &Record, engine: &PricingEngine) {
         if r.kind != "assistant" {
             return;
         }
-        self.asst += 1;
-        let cc = r.tokens.cache_creation;
-        let cr = r.tokens.cache_read;
-        if cc != 0 {
-            self.w_created += 1;
-            self.created += cc;
-        }
-        if cr != 0 {
-            self.w_read += 1;
-            self.read += cr;
-        }
-        if (cc != 0 || cr != 0) && r.model_named {
-            let b = self
-                .cache_by_ms
-                .entry(&r.model_speed_key(), || CacheByModel {
-                    model: r.model.clone(),
-                    speed: r.speed.clone(),
-                    read: 0,
-                    created: 0,
-                });
-            b.read += cr;
-            b.created += cc;
+        let tokens = r.tokens.billed();
+        self.tokens.input += tokens.input;
+        self.tokens.cache_creation += tokens.cache_creation;
+        self.tokens.cache_read += tokens.cache_read;
+        if tokens.cache_creation != 0 || tokens.cache_read != 0 {
+            let cost = r.cost(engine);
+            let uncached = r.cost_of(engine, &Tokens::new(tokens.sent(), 0, 0, 0));
+            self.saved_usd += uncached.input_cost
+                - (cost.input_cost + cost.cache_read_cost + cost.cache_creation_cost);
         }
     }
 
-    fn result(&self, engine: &PricingEngine, provider: &str) -> Value {
+    fn result(&self) -> Value {
+        let (created, read) = (self.tokens.cache_creation, self.tokens.cache_read);
         #[allow(clippy::cast_precision_loss)]
-        let hr = if self.asst == 0 {
+        let eff = if created == 0 {
             PyNum::Int(0)
         } else {
-            PyNum::Float(self.w_read as f64 / self.asst as f64 * 100.0)
+            PyNum::Float(read as f64 / created as f64 * 100.0)
         };
         #[allow(clippy::cast_precision_loss)]
-        let eff = if self.created == 0 {
+        let roi = if created == 0 {
             PyNum::Int(0)
         } else {
-            PyNum::Float(self.read as f64 / self.created as f64 * 100.0)
+            PyNum::Float((read as f64 / created as f64 - 1.0) * 100.0)
         };
-        #[allow(clippy::cast_precision_loss)]
-        let roi = if self.created == 0 {
-            PyNum::Int(0)
-        } else {
-            PyNum::Float((self.read as f64 / self.created as f64 - 1.0) * 100.0)
-        };
-        let saved = self.read - self.created;
-        let cost_saved = self.cost_saved_base_units(engine, provider);
+        let cost_saved = round_py(self.saved_usd * CACHE_COST_BASE_UNIT_SCALE, 2);
 
         let mut map = Map::new();
-        map.insert("total_created".into(), ji(self.created));
-        map.insert("total_read".into(), ji(self.read));
-        map.insert("messages_with_cache_read".into(), ji(self.w_read));
-        map.insert("messages_with_cache_created".into(), ji(self.w_created));
-        map.insert("assistant_messages".into(), ji(self.asst));
-        map.insert("hit_rate".into(), round_pynum(hr, 1).to_json());
-        map.insert("efficiency".into(), round_pynum(min_100(eff), 1).to_json());
-        map.insert("tokens_saved".into(), ji(saved));
-        map.insert("cost_saved_base_units".into(), jf(cost_saved));
+        map.insert("total_created".into(), ji(created));
+        map.insert("total_read".into(), ji(read));
         map.insert(
-            "break_even_achieved".into(),
-            Value::Bool(self.read > self.created),
+            "hit_rate".into(),
+            jf(round_py(self.tokens.cache_hit_rate() * 100.0, 1)),
         );
+        map.insert("efficiency".into(), round_pynum(min_100(eff), 1).to_json());
+        map.insert("tokens_saved".into(), ji(read - created));
+        map.insert("cost_saved_base_units".into(), jf(cost_saved));
+        map.insert("break_even_achieved".into(), Value::Bool(read > created));
         map.insert("cache_roi".into(), round_pynum(roi, 1).to_json());
         Value::Object(map)
-    }
-
-    /// `aggregator.cache_cost_saved_base_units`, over this collector's buckets.
-    fn cost_saved_base_units(&self, engine: &PricingEngine, provider: &str) -> f64 {
-        let mut total_usd = 0.0_f64;
-        for (_, b) in self.cache_by_ms.iter() {
-            if (b.read == 0 && b.created == 0) || !model_named(&b.model) {
-                continue;
-            }
-            let cb = engine.compute_cost(
-                &RawTokens::canonical(b.read + b.created, 0, b.created, b.read),
-                &py_dict_key(&b.model),
-                // `provider or "anthropic"` — the collector always passes the
-                // dataset provider, which is never empty.
-                if provider.is_empty() {
-                    "anthropic"
-                } else {
-                    provider
-                },
-                if b.speed.is_empty() {
-                    "standard"
-                } else {
-                    &b.speed
-                },
-                None,
-            );
-            total_usd += cb.input_cost - cb.cache_read_cost - cb.cache_creation_cost;
-        }
-        round_py(total_usd * CACHE_COST_BASE_UNIT_SCALE, 2)
     }
 }
 
@@ -1785,14 +1547,14 @@ struct DayBucket {
     msgs: i64,
     tokens: TokenBag,
     session_ids: std::collections::HashSet<String>,
-    model_tokens: OrderMap<ModelBucket>,
+    by_model: OrderMap<CostBreakdown>,
     user_cmds: i64,
     int_cmds: i64,
     errs: i64,
     asst: i64,
 }
 
-fn daily(records: &[Record], tz_offset: i64, engine: &PricingEngine, provider: &str) -> Value {
+fn daily(records: &[Record], tz_offset: i64, engine: &PricingEngine) -> Value {
     let mut buckets: OrderMap<DayBucket> = OrderMap::new();
 
     for r in records {
@@ -1801,17 +1563,15 @@ fn daily(records: &[Record], tz_offset: i64, engine: &PricingEngine, provider: &
         };
         let b = buckets.entry(&day, DayBucket::default);
         b.msgs += 1;
-        b.session_ids.insert(r.session_id.clone());
+        b.session_ids.insert(r.session_id.to_string());
         if r.is_error {
             b.errs += 1;
         }
         if r.kind == "assistant" {
             b.asst += 1;
             if r.model_named {
-                b.model_tokens
-                    .entry(&r.model_speed_key(), || ModelBucket::of(r))
-                    .tokens
-                    .add(&r.tokens);
+                *b.by_model
+                    .entry(&py_dict_key(&r.model), CostBreakdown::default) += r.cost(engine);
             }
         }
         b.tokens.add(&r.tokens);
@@ -1821,11 +1581,8 @@ fn daily(records: &[Record], tz_offset: i64, engine: &PricingEngine, provider: &
     let mut order: Vec<usize> = (0..records.len()).collect();
     order.sort_by(|&a, &b| records[a].timestamp.cmp(&records[b].timestamp));
     let ordered: Vec<&Record> = order.into_iter().map(|i| &records[i]).collect();
-    for (i, r) in ordered.iter().enumerate() {
-        if r.kind != "user" || r.has_tool_result || r.timestamp.is_empty() {
-            continue;
-        }
-        if is_interrupt_text(&r.content) {
+    for (r, cut_short) in ordered.iter().zip(cut_short(&ordered)) {
+        if !r.is_prompt() || r.timestamp.is_empty() {
             continue;
         }
         let Some(day) = local_day(&r.timestamp, tz_offset) else {
@@ -1833,20 +1590,13 @@ fn daily(records: &[Record], tz_offset: i64, engine: &PricingEngine, provider: &
         };
         let b = buckets.entry(&day, DayBucket::default);
         b.user_cmds += 1;
-        if next_is_interrupt(&ordered, i) {
+        if cut_short {
             b.int_cmds += 1;
         }
     }
 
     let mut out = Map::new();
     for (day, b) in buckets.iter() {
-        // Two-stage merge: price each (model, speed) bucket separately, adding
-        // its total to `day_cost` as it goes (a plain running `+=`, not a
-        // `sum()`), then collapse by model NAME for the public `by_model`
-        // payload. One pass, because Python does both in one loop and the
-        // pricing call is the expensive part.
-        let (day_cost, model_costs) = merge_model_costs(&b.model_tokens, engine, provider);
-
         #[allow(clippy::cast_precision_loss)]
         let ir = if b.user_cmds == 0 {
             PyNum::Int(0)
@@ -1861,8 +1611,9 @@ fn daily(records: &[Record], tz_offset: i64, engine: &PricingEngine, provider: &
         };
 
         let mut cost = Map::new();
-        cost.insert("total".into(), jf(day_cost));
-        cost.insert("by_model".into(), model_costs);
+        let total = b.by_model.iter().map(|(_, cost)| cost.total_cost).sum();
+        cost.insert("total".into(), jf(total));
+        cost.insert("by_model".into(), by_model_json(&b.by_model));
 
         let mut entry = Map::new();
         entry.insert("messages".into(), ji(b.msgs));
@@ -1880,67 +1631,23 @@ fn daily(records: &[Record], tz_offset: i64, engine: &PricingEngine, provider: &
     Value::Object(out)
 }
 
-/// The `by_model` roll-up: price each `(model, speed)` bucket, then sum the
-/// five cost fields per model NAME, in first-appearance order.
-///
-/// Returns `(day_cost, by_model)` — `day_cost` is Python's `day_cost +=
-/// cb["total_cost"]`, accumulated in the same loop and in the same order.
-fn merge_model_costs(
-    model_tokens: &OrderMap<ModelBucket>,
-    engine: &PricingEngine,
-    provider: &str,
-) -> (f64, Value) {
-    let mut day_cost = 0.0_f64;
-    let mut order: Vec<String> = Vec::new();
-    let mut acc: std::collections::HashMap<String, [f64; 5]> = std::collections::HashMap::new();
-    for (_, bucket) in model_tokens.iter() {
-        let cb = engine.compute_cost(
-            &bucket.tokens.raw(),
-            &py_dict_key(&bucket.model),
-            provider,
-            &bucket.speed,
-            None,
-        );
-        day_cost += cb.total_cost;
-        let key = py_dict_key(&bucket.model);
-        let values = [
-            cb.input_cost,
-            cb.output_cost,
-            cb.cache_creation_cost,
-            cb.cache_read_cost,
-            cb.total_cost,
-        ];
-        match acc.get_mut(&key) {
-            None => {
-                order.push(key.clone());
-                acc.insert(key, values);
-            }
-            Some(slot) => {
-                for (s, v) in slot.iter_mut().zip(values) {
-                    *s += v;
-                }
-            }
-        }
-    }
+/// A day's cost per model, in order of first appearance.
+fn by_model_json(costs: &OrderMap<CostBreakdown>) -> Value {
     let mut out = Map::new();
-    for key in order {
-        let values = acc.remove(&key).unwrap_or([0.0; 5]);
+    for (model, cost) in costs.iter() {
         let mut entry = Map::new();
         for (name, value) in [
-            "input_cost",
-            "output_cost",
-            "cache_creation_cost",
-            "cache_read_cost",
-            "total_cost",
-        ]
-        .iter()
-        .zip(values)
-        {
-            entry.insert((*name).to_string(), jf(value));
+            ("input_cost", cost.input_cost),
+            ("output_cost", cost.output_cost),
+            ("cache_creation_cost", cost.cache_creation_cost),
+            ("cache_read_cost", cost.cache_read_cost),
+            ("total_cost", cost.total_cost),
+        ] {
+            entry.insert(name.to_owned(), jf(value));
         }
-        out.insert(key, Value::Object(entry));
+        out.insert(model.to_owned(), Value::Object(entry));
     }
-    (day_cost, Value::Object(out))
+    Value::Object(out)
 }
 
 fn hourly(records: &[Record], tz_offset: i64) -> Value {
@@ -2021,10 +1728,17 @@ fn cmd_has_search_verb(cmd: &str) -> bool {
 
 /// `aggregator._is_search_invocation`.
 fn is_search_invocation(tool: &ToolRef) -> bool {
-    let Some(block) = &tool.block else {
-        return false;
-    };
-    let name = py_dict_key(&block.name);
+    tool.block.as_ref().is_some_and(|block| {
+        block
+            .searched
+            .unwrap_or_else(|| searches_files(&block.name, &block.input))
+    })
+}
+
+/// Whether a tool call looks through files: a search tool, or a shell command
+/// with a search verb in it.
+pub(super) fn searches_files(name: &Value, input: &Value) -> bool {
+    let name = py_dict_key(name);
     if FILE_SEARCH_TOOLS.contains(&name.as_str()) {
         return true;
     }
@@ -2033,7 +1747,7 @@ fn is_search_invocation(tool: &ToolRef) -> bool {
     }
     // DIV-062 / DIV-063: Python calls `.get(...)` on a non-dict `input` and
     // `.lower()` on a non-str `command`, both `AttributeError`.
-    let Some(input) = block.input.as_object() else {
+    let Some(input) = input.as_object() else {
         DIV_062.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return false;
     };
@@ -2053,23 +1767,50 @@ fn count_search_tools(tools: &[ToolRef]) -> i64 {
     tools.iter().filter(|t| is_search_invocation(t)).count() as i64
 }
 
-/// `aggregator._is_interrupt_text`.
-#[must_use]
-pub fn is_interrupt_text(text: &str) -> bool {
-    text.starts_with(INTERRUPT_PREFIX) || text.starts_with(INTERRUPT_API)
-}
-
-/// `aggregator._next_is_interrupt`.
-fn next_is_interrupt(ordered: &[&Record], idx: usize) -> bool {
-    for nxt in &ordered[idx + 1..] {
-        if nxt.kind == "assistant" && py_strip(&nxt.content) == INTERRUPT_API {
-            return true;
-        }
-        if nxt.kind == "user" && !nxt.has_tool_result {
-            return is_interrupt_text(&nxt.content);
+/// For each of `ordered`, which are in time order: whether it is a prompt whose
+/// reply was cut short. What comes before the session's next prompt says so.
+fn cut_short(ordered: &[&Record]) -> Vec<bool> {
+    let mut next: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+    let mut flags = vec![false; ordered.len()];
+    for (flag, r) in flags.iter_mut().zip(ordered).rev() {
+        if r.is_prompt() {
+            *flag = next.insert(&r.session_id, false).unwrap_or(false);
+        } else if r.cuts_short() {
+            next.insert(&r.session_id, true);
         }
     }
-    false
+    flags
+}
+
+/// A prompt and the tools its replies called.
+pub struct Prompt<'a> {
+    /// What the user typed.
+    pub text: &'a str,
+    /// The tools' names, a call each, in order.
+    pub tools: Vec<String>,
+}
+
+/// Every prompt of the dataset in time order: `_command_analysis`'s
+/// `command_details`, reduced to what a count of them needs.
+#[must_use]
+pub fn prompts(ds: &EnrichedDataset) -> Vec<Prompt<'_>> {
+    let by_key: std::collections::HashMap<&str, &Interaction> = ds
+        .interactions
+        .iter()
+        .map(|ix| (ix.key.as_str(), ix))
+        .collect();
+    let mut asked: Vec<&Record> = ds.records.iter().filter(|r| r.is_prompt()).collect();
+    asked.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+    asked
+        .into_iter()
+        .map(|r| Prompt {
+            text: &r.content,
+            tools: by_key
+                .get(super::enricher::interaction_key(r).as_str())
+                .map(|ix| ix.tools_used.iter().map(ToolRef::name_key).collect())
+                .unwrap_or_default(),
+        })
+        .collect()
 }
 
 /// `aggregator._command_analysis` — the whole 21-key section.
@@ -2086,10 +1827,8 @@ fn command_analysis(ds: &EnrichedDataset) -> Value {
     }
 
     struct Detail {
-        is_interruption: bool,
         followed: bool,
         tools_used: i64,
-        has_tools: bool,
         model: Value,
         estimated_tokens: f64,
     }
@@ -2103,27 +1842,17 @@ fn command_analysis(ds: &EnrichedDataset) -> Value {
     let mut total_steps = 0_i64;
     let mut dist: OrderMap<i64> = OrderMap::new();
 
-    for (i, r) in ordered.iter().enumerate() {
-        if r.kind != "user" || r.has_tool_result {
+    for (r, followed) in ordered.iter().zip(cut_short(&ordered)) {
+        if !r.is_prompt() {
             continue;
         }
-        let is_int = is_interrupt_text(&r.content);
         let key = super::enricher::interaction_key(r);
-        let (tc, model, steps, tnames, search_n) = match ix_lut.get(key.as_str()) {
-            Some(ix) => {
-                let tc = ix.tool_count;
-                let slice = &ix.tools_used[..tc.min(ix.tools_used.len())];
-                (
-                    tc as i64,
-                    ix.model.clone(),
-                    ix.assistant_steps as i64,
-                    slice.iter().map(|t| t.name_key()).collect::<Vec<_>>(),
-                    count_search_tools(slice),
-                )
-            }
-            None => scan_forward(&ordered, i),
+        let Some(ix) = ix_lut.get(key.as_str()) else {
+            continue;
         };
-        let followed = next_is_interrupt(&ordered, i);
+        let tc = ix.tool_count as i64;
+        let steps = ix.assistant_steps as i64;
+        let search_n = count_search_tools(&ix.tools_used);
         #[allow(clippy::cast_precision_loss)]
         let est_tok = (r.content.chars().count() as f64 / 4.0).max(1.0);
 
@@ -2139,60 +1868,45 @@ fn command_analysis(ds: &EnrichedDataset) -> Value {
             }),
         );
         d.insert("timestamp".into(), Value::String(r.timestamp.clone()));
-        d.insert("session_id".into(), Value::String(r.session_id.clone()));
+        d.insert("session_id".into(), Value::String(r.session_id.to_string()));
         d.insert("tools_used".into(), ji(tc));
         d.insert(
             "tool_names".into(),
-            Value::Array(tnames.into_iter().map(Value::String).collect()),
+            (ix.tools_used.iter())
+                .map(|tool| Value::String(tool.name_key()))
+                .collect(),
         );
         d.insert("has_tools".into(), Value::Bool(tc > 0));
         d.insert("assistant_steps".into(), ji(steps));
-        d.insert("model".into(), model.clone());
-        d.insert("is_interruption".into(), Value::Bool(is_int));
+        d.insert("model".into(), ix.model.clone());
         d.insert("followed_by_interruption".into(), Value::Bool(followed));
         d.insert("estimated_tokens".into(), jf(est_tok));
         d.insert("search_tools_used".into(), ji(search_n));
         details.push(Value::Object(d));
         flat.push(Detail {
-            is_interruption: is_int,
             followed,
             tools_used: tc,
-            has_tools: tc > 0,
-            model,
+            model: ix.model.clone(),
             estimated_tokens: est_tok,
         });
 
-        if !is_int {
-            n_cmds += 1;
-            total_steps += steps;
-            total_search += search_n;
-            if tc != 0 {
-                n_tooled += 1;
-                total_tools += tc;
-            }
-            dist.incr(&tc.to_string(), 1);
+        n_cmds += 1;
+        total_steps += steps;
+        total_search += search_n;
+        if tc != 0 {
+            n_tooled += 1;
+            total_tools += tc;
         }
+        dist.incr(&tc.to_string(), 1);
     }
 
-    let non_int = flat.iter().filter(|d| !d.is_interruption).count() as i64;
-    let int_followed = flat
-        .iter()
-        .filter(|d| !d.is_interruption && d.followed)
-        .count() as i64;
-    #[allow(clippy::cast_precision_loss)]
-    let ir = if non_int == 0 {
-        PyNum::Int(0)
-    } else {
-        PyNum::Float(int_followed as f64 / non_int as f64 * 100.0)
-    };
+    let int_followed = flat.iter().filter(|d| d.followed).count() as i64;
 
     let mut tc_buckets: OrderMap<Vec<bool>> = OrderMap::new();
     for d in &flat {
-        if !d.is_interruption {
-            tc_buckets
-                .entry(&d.tools_used.to_string(), Vec::new)
-                .push(d.followed);
-        }
+        tc_buckets
+            .entry(&d.tools_used.to_string(), Vec::new)
+            .push(d.followed);
     }
     let mut by_tc = Map::new();
     for (tc_val, flags) in tc_buckets.iter() {
@@ -2212,19 +1926,17 @@ fn command_analysis(ds: &EnrichedDataset) -> Value {
 
     let mut mdist: OrderMap<i64> = OrderMap::new();
     for d in &flat {
-        if !d.is_interruption && d.model.as_str() != Some("N/A") {
+        if d.model.as_str() != Some("N/A") {
             mdist.incr(&py_dict_key(&d.model), 1);
         }
     }
 
-    // `sum(d["estimated_tokens"] for d in details if not d["is_interruption"])`
-    // — floats, so the compensated path.
+    // `sum(d["estimated_tokens"] for d in details)`: floats, so the compensated
+    // path.
     let tok_sum: f64 = {
         let mut acc = Neumaier::default();
         for d in &flat {
-            if !d.is_interruption {
-                acc.add(d.estimated_tokens);
-            }
+            acc.add(d.estimated_tokens);
         }
         acc.finish()
     };
@@ -2245,19 +1957,12 @@ fn command_analysis(ds: &EnrichedDataset) -> Value {
     #[allow(clippy::cast_precision_loss)]
     let avg_s = ratio(total_steps as f64, n_cmds);
     let avg_tok = ratio(tok_sum, n_cmds);
-    let ni_with_tools = flat
-        .iter()
-        .filter(|d| d.has_tools && !d.is_interruption)
-        .count() as i64;
     #[allow(clippy::cast_precision_loss)]
-    let pct_st = ratio(ni_with_tools as f64 * 100.0, n_cmds);
+    let ir = ratio(int_followed as f64 * 100.0, n_cmds);
     #[allow(clippy::cast_precision_loss)]
     let srch_pct = ratio(total_search as f64 * 100.0, total_tools);
 
-    let real_user_messages = records
-        .iter()
-        .filter(|r| r.kind == "user" && !r.has_tool_result)
-        .count() as i64;
+    let real_user_messages = records.iter().filter(|r| r.is_prompt()).count() as i64;
 
     let mut map = Map::new();
     map.insert("real_user_messages".into(), ji(real_user_messages));
@@ -2293,44 +1998,16 @@ fn command_analysis(ds: &EnrichedDataset) -> Value {
     );
     map.insert(
         "percentage_steps_with_tools".into(),
-        round_pynum(pct_st, 1).to_json(),
+        round_pynum(pct_t, 1).to_json(),
     );
     map.insert("tool_count_distribution".into(), dist.to_json());
     map.insert("command_details".into(), Value::Array(details));
     map.insert("interruption_rate".into(), round_pynum(ir, 1).to_json());
-    map.insert("non_interruption_commands".into(), ji(non_int));
+    map.insert("non_interruption_commands".into(), ji(n_cmds));
     map.insert("commands_followed_by_interruption".into(), ji(int_followed));
     map.insert("tool_interruption_rates".into(), Value::Object(by_tc));
     map.insert("model_distribution".into(), mdist.to_json());
     Value::Object(map)
-}
-
-/// `aggregator._scan_forward`.
-fn scan_forward(ordered: &[&Record], idx: usize) -> (i64, Value, i64, Vec<String>, i64) {
-    let mut tc = 0_i64;
-    let mut model = Value::String("N/A".to_string());
-    let mut steps = 0_i64;
-    let mut names: Vec<String> = Vec::new();
-    let mut search = 0_i64;
-    for nxt in &ordered[idx + 1..] {
-        if nxt.kind == "user" && !nxt.has_tool_result {
-            break;
-        }
-        if nxt.kind == "assistant" {
-            steps += 1;
-            if nxt.model_named {
-                model = nxt.model.clone();
-            }
-            for t in &nxt.tools {
-                tc += 1;
-                names.push(t.name_key());
-                if is_search_invocation(t) {
-                    search += 1;
-                }
-            }
-        }
-    }
-    (tc, model, steps, names, search)
 }
 
 // ── trends (§1.9) ───────────────────────────────────────────────────────────
@@ -2359,7 +2036,7 @@ fn empty_trends() -> Value {
 ///
 /// `tz_offset` is a parameter in Python and unused there (`noqa: ARG001`), so
 /// it is not taken here.
-fn trends(ds: &EnrichedDataset, engine: &PricingEngine, provider: &str) -> Value {
+fn trends(ds: &EnrichedDataset, engine: &PricingEngine) -> Value {
     let interactions = &ds.interactions;
     let Some(max_stamp) = ds
         .records
@@ -2405,8 +2082,8 @@ fn trends(ds: &EnrichedDataset, engine: &PricingEngine, provider: &str) -> Value
         }
     }
 
-    let cur_m = trend_metrics(&current, ds, engine, provider);
-    let prior_m = trend_metrics(&prior, ds, engine, provider);
+    let cur_m = trend_metrics(&current, ds, engine);
+    let prior_m = trend_metrics(&prior, ds, engine);
 
     let mut delta = Map::new();
     for (k, cur_v) in &cur_m {
@@ -2450,7 +2127,6 @@ fn trend_metrics(
     ixs: &[&Interaction],
     ds: &EnrichedDataset,
     engine: &PricingEngine,
-    provider: &str,
 ) -> Vec<(String, PyNum)> {
     if ixs.is_empty() {
         return vec![
@@ -2467,7 +2143,6 @@ fn trend_metrics(
     let mut total_tools = 0_i64;
     let mut total_tokens = 0_i64;
     for ix in ixs {
-        let mut by_model: OrderMap<ModelBucket> = OrderMap::new();
         for r in chain_records(ix, ds) {
             if r.is_error {
                 total_errors += 1;
@@ -2479,17 +2154,9 @@ fn trend_metrics(
                 + r.tokens.cache_creation
                 + r.tokens.cache_read
                 + r.tokens.reasoning.unwrap_or(0);
-            if r.kind == "assistant" && r.model_named {
-                by_model
-                    .entry(&r.model_speed_key(), || ModelBucket::of(r))
-                    .tokens
-                    .add(&r.tokens);
-            }
+            total_cost_acc += r.cost(engine).total_cost;
         }
         total_tools += ix.tool_count as i64;
-        // `total_cost += sum(...)` — the inner `sum` is an `int` 0 when empty,
-        // and adding it to a float leaves a float.
-        total_cost_acc += sum_bucket_costs(engine, &by_model, provider).as_f64();
     }
     #[allow(clippy::cast_precision_loss)]
     let n = ixs.len() as f64;
@@ -2537,7 +2204,7 @@ mod tests {
     ];
 
     fn engine() -> PricingEngine {
-        PricingEngine::from_manifest(crate::pricing::test_support::sample_manifest())
+        PricingEngine::embedded()
     }
 
     fn dataset(payloads: Vec<Value>) -> EnrichedDataset {
@@ -2602,7 +2269,7 @@ mod tests {
         );
         assert_eq!(stats["sessions"]["average_messages"].to_string(), "0");
         assert_eq!(stats["errors"]["rate"].to_string(), "0");
-        assert_eq!(stats["cache"]["hit_rate"].to_string(), "0");
+        assert_eq!(stats["cache"]["hit_rate"].to_string(), "0.0");
         assert_eq!(stats["cache"]["efficiency"].to_string(), "0");
         assert_eq!(stats["cache"]["cache_roi"].to_string(), "0");
         // …while `cost_saved_base_units` is `round(0.0 * 1e6, 2)` — a float.
@@ -2683,9 +2350,9 @@ mod tests {
         // The error's tool is attributed through `tool_use_id`, which only
         // works because `raw_data` survives a `Detail::Full` build.
         assert_eq!(stats["error_cost"]["errors_by_tool"], json!({"Read": 1}));
-        // Cache: one message wrote and one read, out of two assistant turns.
-        assert_eq!(stats["cache"]["assistant_messages"], json!(2));
-        assert_eq!(stats["cache"]["hit_rate"], json!(50.0));
+        let worst = &stats["error_cost"]["top_error_commands"][0];
+        assert_eq!(worst["error_count"], json!(1));
+        assert_eq!(stats["cache"]["hit_rate"], json!(49.4));
         assert_eq!(stats["cache"]["tokens_saved"], json!(100));
         assert_eq!(stats["cache"]["break_even_achieved"], json!(true));
     }
@@ -2857,21 +2524,69 @@ mod tests {
     }
 
     #[test]
-    fn the_shortcut_resolves_the_provider_from_the_first_record() {
-        // Not a parameter and not per-record: `ds.records[0].provider`, once.
-        // An unknown provider prices to nothing, which is the observable proof
-        // that the resolution happened at all.
-        let ds = build_detailed(tag(vec![RawEntry {
+    fn a_reply_costs_what_its_model_does_whichever_agent_logged_it() {
+        let reply = |provider: &str, model: &str| RawEntry {
             payload: json!({"type": "assistant", "timestamp": "2026-03-04T10:00:00+00:00",
-                            "message": {"model": "claude-opus-4-8",
-                                        "usage": {"input_tokens": 1000, "output_tokens": 1000}}}),
+                            "message": {"model": model,
+                                        "usage": {"input_tokens": 1_000_000}}}),
             session_id: "sess-1".into(),
-            provider: "no-such-provider".into(),
-        }]));
-        assert_eq!(
-            summarise_session_costs(&ds, &engine()),
-            summarise(&ds, "", 0, &engine())["session_costs"]
-        );
+            provider: provider.into(),
+        };
+        let cost = |entries| {
+            let ds = build_detailed(tag(entries));
+            let costs = summarise_session_costs(&ds, &engine());
+            assert_eq!(costs, summarise(&ds, "", 0, &engine())["session_costs"]);
+            costs[0]["cost"].as_f64().expect("a cost")
+        };
+        assert!((cost(vec![reply("codex", "claude-opus-4-8")]) - 5.0).abs() < 1e-9);
+        assert!((cost(vec![reply("no-such-agent", "gpt-5")]) - 1.25).abs() < 1e-9);
+        let both = vec![reply("codex", "gpt-5"), reply("claude", "claude-opus-4-8")];
+        assert!((cost(both) - 6.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn of_the_calls_of_a_reply_only_the_failed_one_failed() {
+        let call = |reply: &str, second: u32, output: i64, ids: &[&str]| {
+            let calls: Vec<Value> = ids
+                .iter()
+                .map(|id| json!({"type": "tool_use", "id": id, "name": "Bash", "input": {}}))
+                .collect();
+            json!({"type": "assistant", "timestamp": format!("2026-03-04T10:00:{second:02}+00:00"),
+                   "message": {"id": reply, "model": "claude-opus-4-8", "content": calls,
+                               "usage": {"output_tokens": output}}})
+        };
+        let result = |second: u32, id: &str, failed: bool| {
+            json!({"type": "human", "timestamp": format!("2026-03-04T10:00:{second:02}+00:00"),
+                   "message": {"content": [{"type": "tool_result", "tool_use_id": id,
+                                            "is_error": failed, "content": "x"}]}})
+        };
+        let ask = json!({"type": "human", "timestamp": "2026-03-04T10:00:00+00:00",
+                         "message": {"content": "go"}});
+        let stats =
+            |payloads| summarise(&dataset(payloads), "", 0, &engine())["retry_signals"].clone();
+        let signals = stats(vec![
+            ask.clone(),
+            call("m1", 1, 100, &["a", "b", "c"]),
+            result(2, "a", false),
+            result(3, "b", true),
+            result(4, "c", false),
+            call("m2", 5, 7, &["d"]),
+            result(6, "d", false),
+        ]);
+        assert_eq!(signals[0]["total_invocations"], 4);
+        assert_eq!(signals[0]["consecutive_failures"], 1);
+        assert_eq!(signals[0]["estimated_wasted_tokens"], 100);
+
+        // Two of them failed: their reply is wasted once.
+        let signals = stats(vec![
+            ask,
+            call("m1", 1, 100, &["a", "b"]),
+            result(2, "a", true),
+            result(3, "b", true),
+            call("m2", 5, 7, &["d"]),
+        ]);
+        assert_eq!(signals[0]["consecutive_failures"], 2);
+        assert_eq!(signals[0]["estimated_wasted_tokens"], 100);
     }
 
     #[test]

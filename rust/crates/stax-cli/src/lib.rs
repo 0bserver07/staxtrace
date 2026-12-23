@@ -34,7 +34,6 @@ mod hooks;
 mod ingest;
 mod init;
 mod memory;
-pub mod mode_rec;
 /// `stax msg` — the agent telephone (`cli.py`'s `msg` group).
 ///
 /// Appended rather than filed alphabetically: three agents edit this file
@@ -43,14 +42,13 @@ pub mod mode_rec;
 mod msg;
 mod optimize;
 mod plan;
+mod project_name;
 mod pyclock;
 mod recommend;
 mod reports;
 mod resume;
 mod risk;
 pub mod settings;
-pub mod skill_rec;
-pub mod skill_synth;
 mod skills;
 mod spend;
 mod start;
@@ -75,6 +73,9 @@ mod remote;
 // ── track1-reposition — appended at the tail, per the lib.rs law ─────────────
 mod audit_transcripts;
 mod doctor_install;
+
+/// The recommenders, shared with the dashboard's chat.
+pub use stax_reports::{mode_recommender as mode_rec, skill_rec, skill_synth};
 
 use std::process::ExitCode;
 
@@ -157,7 +158,7 @@ pub use etl::{
 };
 pub use memory_embed::{EmbedArgs, embed_new_messages, pack_vector, run_memory_embed};
 pub use pricing::{DoctorArgs, PricingArgs, PricingVerb, render_pricing_doctor_text, run_pricing};
-pub use reindex::{ReindexArgs, render_counts, run_reindex};
+pub use reindex::{ReindexArgs, run_reindex};
 // ── RS-8-101 (the import leg) ────────────────────────────────────────────────
 pub use import_history::{
     HISTORY_PLUGIN_DIRNAME, ImportArgs, render_text as render_import_text, result_payload,
@@ -186,11 +187,11 @@ pub struct Cli {
 /// Every command `stax` understands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Keyed, append-only campaign state that survives a context rotation.
+    /// Notes under a key, for an agent that is going to lose its context.
     #[command(hide = true)]
     Anchor(AnchorArgs),
     /// Which coding agents can send your code or telemetry off-box — and the
-    /// exact line that stops each one (Spec 28, config audit).
+    /// exact line that stops each one.
     Audit(crate::audit::AuditArgs),
     /// What your coding agents cost you — dashboard-style summary over a date range.
     Cost(ReportArgs),
@@ -203,31 +204,26 @@ pub enum Command {
     ///
     /// An observational benchmark over your own history — a natural experiment you
     /// already ran, not live replay. Every verdict carries n, coverage, confidence
-    /// intervals and a ``confidence`` label, and says "insufficient evidence"
-    /// rather than guess. Run any subcommand with ``--json`` for the stable,
+    /// intervals and a `confidence` label, and says "insufficient evidence"
+    /// rather than guess. Run any subcommand with `--json` for the stable,
     /// token-bounded agent-output envelope.
     #[command(hide = true)]
     Benchmark(BenchmarkArgs),
     /// View or change persistent settings.
     #[command(hide = true)]
     Cfg(CfgArgs),
-    /// Clear cached data.  Use ``start --fresh`` for a clean boot.
+    /// Clear cached data.  Use `start --fresh` for a clean boot.
     #[command(name = "clear-cache")]
     #[command(hide = true)]
     ClearCache(ClearCacheArgs),
     /// Compare per-model metrics side-by-side over a window.
     ///
-    /// Renders one row per model with sessions, calls, one-shot %, retry
-    /// rate, cache hit %, $/call, $/session, and total $.
+    /// One row per model: sessions, calls, sessions answered in one go, calls
+    /// per session, cache hits, and what a call and a session cost.
     #[command(hide = true)]
     Compare(CompareArgs),
-    /// The pre-`cfg` spelling, kept working and kept out of every listing.
-    ///
-    /// `about = ""` is deliberate and is a parity fact, not an oversight:
-    /// `config_compat` and its three subcommands have **no docstring** in
-    /// `cli.py`, so Click prints no summary at all. A helpful Rust summary here
-    /// would be the only text in the tree the reference does not have.
-    #[command(hide = true, about = "", long_about = None)]
+    /// The older spelling of `cfg`: show, set, unset.
+    #[command(hide = true)]
     Config(ConfigArgs),
     /// Read staxtrace's own docs, offline from the installed package.
     #[command(hide = true)]
@@ -240,11 +236,11 @@ pub enum Command {
     /// Delivery: the per-provider scoreboard (disk sessions → base messages →
     /// usage_events → marts) that catches data loading but never reaching the
     /// dashboard. Exit is non-zero on health findings always, and on delivery
-    /// gaps only with ``--fail-on-gap``.
+    /// gaps only with `--fail-on-gap`.
     Doctor(StoreDoctorArgs),
     /// Export aggregated usage data to a CSV or JSON file.
     ///
-    /// With ``--period`` set, exports a single window. Without it, exports
+    /// With `--period` set, exports a single window. Without it, exports
     /// a multi-period rollup (today / last 7 days / last 30 days) so a JSON
     /// consumer never has to make three CLI calls. CSV always lays out
     /// one section per period in the same file, separated by a blank line.
@@ -253,12 +249,12 @@ pub enum Command {
     /// List sessions where editing FILE led to a follow-up correction.
     ///
     /// Surfaces the sessions where a past edit to FILE was followed by the
-    /// user reporting it broke, the agent reverting it (``git revert`` /
-    /// ``git reset --hard`` / ``git checkout --``), or a complaint — each
+    /// user reporting it broke, the agent reverting it (`git revert` /
+    /// `git reset --hard` / `git checkout --`), or a complaint — each
     /// with the evidence (the triggering message) plus an
-    /// ``outcome_confidence`` in [0.0, 1.0]. Rows below ``--min-confidence``
+    /// `outcome_confidence` in [0.0, 1.0]. Rows below `--min-confidence`
     /// (default 0.5) are filtered out. The companion of
-    /// ``find-sessions-where-action-worked``: use this to learn why an edit
+    /// `find-sessions-where-action-worked`: use this to learn why an edit
     /// went wrong, that one to learn how a successful change was done.
     #[command(hide = true)]
     FindFailureModesForFile(FailureModesArgs),
@@ -280,9 +276,9 @@ pub enum Command {
     /// *last* matching message is the anchor; the outcome is inferred from
     /// the following user turns (an explicit "thanks"/"that worked", an
     /// agent revert command, or — at lower confidence — no signal at all
-    /// before the session ended). Each row carries an ``outcome_confidence``
-    /// in [0.0, 1.0]; rows below ``--min-confidence`` (default 0.5) are
-    /// filtered out. Pair with ``find-failure-modes-for-file`` to see where
+    /// before the session ended). Each row carries an `outcome_confidence`
+    /// in [0.0, 1.0]; rows below `--min-confidence` (default 0.5) are
+    /// filtered out. Pair with `find-failure-modes-for-file` to see where
     /// an edit went wrong.
     #[command(hide = true)]
     FindSessionsWhereActionWorked(ActionWorkedArgs),
@@ -292,22 +288,22 @@ pub enum Command {
     /// Manage opt-in Claude Code lifecycle hooks (hybrid capture).
     #[command(hide = true)]
     Hooks(HooksArgs),
-    /// Start the dashboard (alias for ``start``).
+    /// Start the dashboard (alias for `start`).
     ///
-    /// With ``--install-skills``, copies the three shipped Claude Code
-    /// ``SKILL.md`` files into ``~/.claude/skills/`` (or ``--skills-dest``)
-    /// before starting the dashboard. See ``docs/skills.md``.
+    /// With `--install-skills`, copies the shipped Claude Code
+    /// `SKILL.md` files into `~/.claude/skills/` (or `--skills-dest`)
+    /// before starting the dashboard. See `docs/skills.md`.
     #[command(hide = true)]
     Init(InitArgs),
     /// Ask the local store what past sessions already know.
     ///
-    /// ``memory`` is the agent-facing namespace: one set of commands, one
-    /// output contract. Run any subcommand with ``--json`` to get the stable,
+    /// `memory` is the agent-facing namespace: one set of commands, one
+    /// output contract. Run any subcommand with `--json` to get the stable,
     /// token-bounded agent-output envelope an agent can splice straight into
     /// its context window; without it you get a human-readable summary.
     ///
-    /// Every subcommand shares ``--format`` / ``--json``, ``--project``,
-    /// ``--since``, ``--limit`` and ``--context-budget``. ``--project``
+    /// Every subcommand shares `--format` / `--json`, `--project`,
+    /// `--since`, `--limit` and `--context-budget`. `--project`
     /// defaults to the current directory's project when staxtrace
     /// recognises it, so these commands Just Work when run inside a repo.
     #[command(hide = true)]
@@ -320,9 +316,8 @@ pub enum Command {
     ///
     /// Returns the ordered message sequence (role, preview, tool calls, per-turn
     /// token estimate) with a running token total, so you can watch the context
-    /// grow. Read-only and advisory: an unknown session yields an empty result,
-    /// never an error. MVP semantics = the session's message sequence up to --at
-    /// (harness-side context eviction is a future refinement).
+    /// grow. What the agent had already dropped from its context by then is not
+    /// known. An unknown session yields an empty result, not an error.
     #[command(name = "context-replay")]
     #[command(hide = true)]
     ContextReplay(ContextReplayArgs),
@@ -331,8 +326,8 @@ pub enum Command {
     Month(PeriodArgs),
     /// Find wasted spend: looped Q&A pairs plus seven structural waste patterns.
     ///
-    /// The legacy ``waste`` block lists projects where the assistant had to
-    /// retry repeatedly. The ``patterns`` block surfaces structural waste
+    /// The `waste` block lists projects where the assistant had to
+    /// retry repeatedly. The `patterns` block surfaces structural waste
     /// detected from filesystem state and tool-call history (bloated
     /// CLAUDE.md, unused MCP servers, ghost agents, junk reads, cache
     /// thrash, oversized bash output, exploration-only sessions).
@@ -344,7 +339,7 @@ pub enum Command {
     /// Proactive recommendations mined from your local session store.
     ///
     /// Recommendations are read-only — accepting one is always a separate
-    /// explicit step (e.g. ``stax skills generate --pattern <id>``).
+    /// explicit step (e.g. `stax skills generate --pattern <id>`).
     #[command(hide = true)]
     Recommend(RecommendArgs),
     /// Dashboard-style summary over a date range.
@@ -353,9 +348,8 @@ pub enum Command {
     /// Session/resume ids for every coding agent under PATH (default: cwd).
     ///
     /// Groups recent sessions by provider and renders each agent's real resume
-    /// invocation (templates are data in ``adapters/capabilities.json``, verified
-    /// against the actual CLIs — e.g. ``claude --resume <id>``, ``codex resume
-    /// <id>``). Matching is bidirectional: standing inside a project finds it,
+    /// invocation, e.g. `claude --resume <id>` or `codex resume <id>`.
+    /// Matching is bidirectional: standing inside a project finds it,
     /// and giving a workspace folder lists every project underneath. Read-only;
     /// agents whose CLI has no known resume command still list their session
     /// ids.
@@ -363,19 +357,18 @@ pub enum Command {
     Resume(ResumeArgs),
     /// Surface "this file has caused N reverts in M days" before editing it.
     ///
-    /// Read-only aggregator over the v0.7.2 outcome heuristic. No new
-    /// schema; counts are computed from existing ``messages`` / ``sessions``
-    /// rows on each call.
+    /// Read-only: counted from the stored sessions on each call.
     #[command(hide = true)]
     Risk(RiskArgs),
     /// Substring-search QUERY across past message content; return matching
     /// sessions.
     #[command(hide = true)]
     SearchPastDecisions(PastDecisionsArgs),
-    /// Generate / list / clean project-specific Claude Code skills.
+    /// Install the shipped skills, or generate a project's own from its history.
     ///
-    /// These are mined from your local session store — never from CLAUDE.md
-    /// or memory — and are always project-scoped unless you ask otherwise.
+    /// Generated skills are mined from your local session store — never from
+    /// CLAUDE.md or memory — and are always project-scoped unless you ask
+    /// otherwise.
     #[command(hide = true)]
     Skills(SkillsArgs),
     /// Launch the staxtrace dashboard.
@@ -401,46 +394,31 @@ pub enum Command {
     #[command(hide = true)]
     Worktrees(WorktreesArgs),
     // ── T2v3 (this leg) — appended at the tail, never interleaved ────────────
-    /// Inspect / maintain the discovery citation-feedback telemetry.
+    /// Which search results agents were given, and which of them they used.
     #[command(hide = true)]
     Discovery(DiscoveryArgs),
-    /// Run the ETL pipeline (raw messages → events → marts).
+    /// Whether new sessions are being read, and what the store holds.
     #[command(hide = true)]
     Etl(EtlArgs),
     /// Inspect model pricing health (read-only).
     #[command(hide = true)]
     Pricing(PricingArgs),
-    /// Rebuild the session store from scratch.
+    /// Read new sessions into the store.
+    ///
+    /// The dashboard does this while it runs, and a report does it when the
+    /// store is over six hours old. Nothing is read twice, and nothing is
+    /// removed.
     #[command(hide = true)]
     Reindex(ReindexArgs),
     // ── TELEPHONE (this leg) — appended at the tail, never interleaved ───────
-    /// Agent telephone — leave word for another machine's agents (and read
-    /// yours).
+    /// Leave a message for the agents on another machine, and read yours.
     ///
-    /// Store-and-forward, not chat: `msg send` writes one small JSON file into
-    /// the RECIPIENT's data dir over ssh (same transport as `sync`); the
-    /// recipient's injection hooks surface unseen messages into the next live
-    /// agent turn (UserPromptSubmit / PreToolUse), exactly once. No broker, no
-    /// daemon.
+    /// `msg send` writes one small file into the other machine's data folder
+    /// over ssh. If the hooks are installed there (`stax hooks install
+    /// --inject`), the next agent that gets a prompt or uses a tool is given
+    /// it, once.
     #[command(hide = true)]
     Msg(MsgArgs),
-    /// Pull PR / CI data into the local store (REST backfill + webhook
-    /// receiver).
-    ///
-    /// The `about` attribute below WINS over this doc comment for clap, and
-    /// that is the point: this text is for `cargo doc`, the attribute is for
-    /// `--help`. Same split the `Config` variant uses.
-    ///
-    // Only `webhook serve` is registered. `ingest github` needs a TLS client
-    // (DIV-199, an open architect manifest decision) and this campaign's brief
-    // forbids live network, so it is ABSENT rather than stubbed — see
-    // `ingest.rs`'s module docs for what of it is ported and differed.
-    //
-    // `about` is set explicitly, and the note above is a `//` comment rather
-    // than a doc one, for the reason the root `Cli` gives: Click prints the
-    // FIRST LINE of the docstring as the group summary and `help-tree.sh`
-    // compares it. A doc comment explaining the port's own gap would put text
-    // in the tree the reference does not have — measured, on the first run.
     /// Per-session static-analysis pass.
     #[command(
         about = "Per-session static-analysis pass — complexity / lint / type-completeness deltas.",
@@ -450,27 +428,20 @@ pub enum Command {
     Analyze(crate::analyze::AnalyzeArgs),
     /// PR / CI ingest group.
     #[command(
-        about = "Pull PR / CI data into the local store (REST backfill + webhook receiver).",
+        about = "Fetch a repository's pull requests and CI runs into the store.",
         long_about = None
     )]
     #[command(hide = true)]
     Ingest(IngestArgs),
     // ── RS-8-101 (the import leg) — appended at the tail ────────────────────
-    /// Import external agent history via a user-supplied export command.
+    /// Import the sessions of a tool staxtrace can't read, from a command of
+    /// yours that prints them.
     ///
-    /// For sources with no local transcript (cloud-gated tools), you supply an
-    /// export command in a ``stackunderflow-history-plugin.json`` manifest; we own
-    /// only the ``stackunderflow-history-jsonl-v1`` stream format. The command is
-    /// run with **no shell**, a cleared + allowlisted environment, and byte + time
-    /// caps; its stream is validated whole and upserted under the ``custom``
-    /// provider (namespaced by the manifest's ``source_id``). Resumption uses an
-    /// opaque cursor we store and replay but never interpret.
-    ///
-    /// Fail-closed: a non-zero exit, a timeout, or a malformed line aborts the
-    /// whole import and leaves the stored cursor un-advanced. Re-running an
-    /// unchanged export is an idempotent no-op (content-addressed ids).
-    ///
-    /// Also available as ``stax import``.
+    /// The command is named in a `staxtrace-history-plugin.json` manifest and
+    /// prints one JSON object per line. It runs without a shell, with a nearly
+    /// empty environment, and with limits on time and output. If it fails or a
+    /// line is malformed, nothing is imported. Importing the same again changes
+    /// nothing. The format is described in docs/history-source-format.md.
     #[command(hide = true)]
     Import(ImportArgs),
     // ── agent-remotes Phases 1+2 — appended at the tail ─────────────────────

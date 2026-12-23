@@ -1,5 +1,5 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useState, useEffect, useRef } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   IconSearch,
   IconRefresh,
@@ -131,7 +131,7 @@ function SearchResultItem({ result }: { result: SearchResult }) {
 export default function SearchTab({ projectName, initialQuery = '' }: SearchTabProps) {
   const [query, setQuery] = useState(initialQuery)
   const [page, setPage] = useState(1)
-  const [reindexing, setReindexing] = useState(false)
+  const queryClient = useQueryClient()
   const inputRef = useRef<HTMLInputElement>(null)
 
   const debouncedQuery = useDebounce(query, 300)
@@ -158,14 +158,10 @@ export default function SearchTab({ projectName, initialQuery = '' }: SearchTabP
     enabled: debouncedQuery.length > 0,
   })
 
-  const handleReindex = useCallback(async () => {
-    setReindexing(true)
-    try {
-      await reindexSearch()
-    } finally {
-      setReindexing(false)
-    }
-  }, [])
+  const reindex = useMutation({
+    mutationFn: reindexSearch,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['search'] }),
+  })
 
   const totalPages = data ? Math.ceil(data.total / PER_PAGE) : 0
 
@@ -189,15 +185,18 @@ export default function SearchTab({ projectName, initialQuery = '' }: SearchTabP
             />
           </div>
           <button
-            onClick={handleReindex}
-            disabled={reindexing}
+            onClick={() => reindex.mutate()}
+            disabled={reindex.isPending}
             className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-gray-600 dark:text-gray-400 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-md hover:text-gray-800 dark:hover:text-gray-200 hover:border-gray-300 dark:hover:border-gray-600 disabled:opacity-50 transition-colors"
-            title="Reindex search"
+            title="Build the search index again. New messages are added to it by themselves."
           >
-            <IconRefresh size={14} className={reindexing ? 'animate-spin' : ''} />
-            Reindex
+            <IconRefresh size={14} className={reindex.isPending ? 'animate-spin' : ''} />
+            {reindex.isPending ? 'Reindexing...' : 'Reindex'}
           </button>
         </div>
+        {reindex.isError && (
+          <p className="mt-2 text-xs text-red-500">{reindex.error.message}</p>
+        )}
 
         {/* Results count */}
         {data && debouncedQuery && (

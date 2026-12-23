@@ -20,16 +20,6 @@
 //! [`stax_etl::backfill`] now and this module re-exports its three public
 //! names. `routes/etl.rs` was not edited; that is the point of the re-export.
 //!
-//! # The price book is PRIMED on the HTTP path (DIV-016, read the other way)
-//!
-//! `stax etl backfill` (the CLI) runs unprimed — `use_price_book_store`
-//! is only ever called by `server.py`'s lifespan. But this code path *is* the
-//! server, and Python's seam is module-global, so a backfill triggered over HTTP
-//! prices from the `price_book` table. The route therefore builds its context
-//! from [`crate::pricing::engine`] and never from `NormalizeContext::unprimed` —
-//! law 2, and here the law and the reference agree for a reason worth writing
-//! down rather than inheriting. The CLI verb does the opposite, on purpose.
-//!
 //! # The job slot is a process global, because Python's is
 //!
 //! `backfill_jobs` is a module with a `threading.Lock` and two module-level

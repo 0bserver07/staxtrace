@@ -8,16 +8,8 @@
 //! the `_Tier` enum, which is dead weight in Python too — it labels the
 //! taxonomy rows and is never consulted.
 //!
-//! # DIV-002 lives here, and it is load-bearing
-//!
-//! [`determine_kind`] falls through to `"assistant"` for any entry it cannot
-//! place (`classifier.py:174`). On the maintainer's store that misfiles **5,656
-//! legacy-history user turns as assistant messages** in `project_mart`, and 57
-//! of 243 events-backed rows carry `total_commands = 0` from the same path
-//! (`docs/specs/rust-port.md` §6b divergence 2). Cent-exact mart parity means
-//! *reproducing* those numbers, so the fall-through is ported verbatim and
-//! pinned by a test named for it. Fixing it is a maintainer decision recorded
-//! against DIV-002, not something a port does quietly.
+//! It knows Claude's lines. What other agents log, and Claude's own history file,
+//! is put into that form before it gets here ([`super::line`]).
 //!
 //! # Regexes without a regex engine
 //!
@@ -31,10 +23,12 @@
 
 use serde_json::Value;
 
-use super::pytext::{contains_ci, find_ci, is_py_space, py_str, starts_with_ci};
+use super::enricher::has_result_block_of;
+use super::pytext::{contains_ci, find_ci, is_py_space, py_str, py_truthy, starts_with_ci};
 
-/// `_CANCEL_MARKER` / `INTERRUPT_PREFIX` — exported by Python for the aggregator.
-pub const INTERRUPT_PREFIX: &str = "[Request interrupted by user for tool use]";
+/// How Claude Code's note begins that the user stopped a reply. It goes on with
+/// ` for tool use]` if a tool was running.
+pub const INTERRUPT_PREFIX: &str = "[Request interrupted by user";
 
 /// `_ABORT_SIGNAL` / `INTERRUPT_API`.
 pub const INTERRUPT_API: &str = "API Error: Request was aborted.";
@@ -78,6 +72,13 @@ pub fn tag(entries: Vec<RawEntry>) -> Vec<TaggedEntry> {
     entries.into_iter().map(classify).collect()
 }
 
+/// One entry of [`tag`], for callers that stream rows rather than batch them
+/// — the mart path, which must not hold a project's payloads all at once.
+#[must_use]
+pub fn tag_one(entry: RawEntry) -> TaggedEntry {
+    classify(entry)
+}
+
 fn classify(entry: RawEntry) -> TaggedEntry {
     let kind = determine_kind(&entry.payload);
     let text = surface_text(&entry.payload);
@@ -96,14 +97,13 @@ fn classify(entry: RawEntry) -> TaggedEntry {
     }
 }
 
-/// `classifier._determine_kind` — **DIV-002**: unmatched entries fall through
-/// to `"assistant"`.
-///
-/// Ported line for line, including the final `return "assistant"` that makes a
-/// legacy-history user turn (no `type`, no `message.role`) count as an
-/// assistant message in `project_mart`.
+/// Whose words a line has. One that doesn't say counts as the assistant's, never
+/// as a prompt.
 #[must_use]
 pub fn determine_kind(data: &Value) -> String {
+    if is_errand(data) {
+        return "task".to_string();
+    }
     let raw = data.get("type").and_then(Value::as_str).unwrap_or("");
     match raw {
         "human" => return "user".to_string(),
@@ -118,8 +118,15 @@ pub fn determine_kind(data: &Value) -> String {
             return role.to_string();
         }
     }
-    // DIV-002. Do not "fix" this without moving the ledger row first.
     "assistant".to_string()
+}
+
+/// What a sub-agent is told. It has the role of the user, whose words it isn't:
+/// the agent that sent it off wrote it.
+fn is_errand(line: &Value) -> bool {
+    line.get("isSidechain").is_some_and(py_truthy)
+        && line.pointer("/message/role").and_then(Value::as_str) == Some("user")
+        && !has_result_block_of(line)
 }
 
 /// `classifier._surface_text` — a quick text representation for the
@@ -178,7 +185,7 @@ pub fn detect_error(data: &Value, kind: &str, text: &str) -> (bool, Option<Strin
             if b.get("type").and_then(Value::as_str) != Some("tool_result") {
                 continue;
             }
-            if !b.get("is_error").is_some_and(super::pytext::py_truthy) {
+            if !b.get("is_error").is_some_and(py_truthy) {
                 continue;
             }
             // `block.get("content", "")`
@@ -227,6 +234,12 @@ const TAXONOMY: &[Rule] = &[
         label: "User Interruption",
         keyword: "interrupted",
         confirm: m_request_interrupted,
+    },
+    // What Codex says of a call that was cut off, or not begun any more.
+    Rule {
+        label: "User Interruption",
+        keyword: "aborted",
+        confirm: m_call_aborted,
     },
     Rule {
         label: "Command Timeout",
@@ -341,6 +354,12 @@ const TAXONOMY: &[Rule] = &[
         keyword: "[details] error",
         confirm: m_details_error,
     },
+    // Most errors are this: a test that fails, a search that finds nothing.
+    Rule {
+        label: "Command Failed",
+        keyword: "exit code",
+        confirm: m_exit_code,
+    },
 ];
 
 /// `classifier._categorise` — two-tier match: keyword screen, then confirm.
@@ -393,6 +412,14 @@ fn m_user_doesnt_want(text: &str) -> bool {
 /// `r"\[Request interrupted"`
 fn m_request_interrupted(text: &str) -> bool {
     contains_ci(text, "[Request interrupted")
+}
+
+fn m_call_aborted(text: &str) -> bool {
+    starts_with_ci(text, "aborted by user") || starts_with_ci(text, "aborted before dispatch")
+}
+
+fn m_exit_code(text: &str) -> bool {
+    starts_with_ci(text, "exit code ")
 }
 
 /// `r"command timed out"`
@@ -572,10 +599,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn div_002_unmatched_entries_fall_through_to_assistant() {
-        // The bug the wave-3 gate must reproduce: a legacy-history user turn
-        // with no `type` and no `message.role` is counted as an assistant
-        // message. 5,656 of these on the maintainer's store (§6b divergence 2).
+    fn a_line_that_says_of_no_one_that_it_is_theirs_is_the_assistants() {
         assert_eq!(
             determine_kind(&json!({"message": {"content": "hi"}})),
             "assistant"
@@ -709,6 +733,27 @@ mod tests {
             categorise("SyntaxError: a syntax  error here"),
             "Syntax Error"
         );
+    }
+
+    #[test]
+    fn a_failed_command_is_called_that_unless_its_output_says_more() {
+        for (text, category) in [
+            ("Exit code 1\n3 tests failed", "Command Failed"),
+            (
+                "Exit code 1\nTraceback (most recent call last)",
+                "Code Runtime Error",
+            ),
+            (
+                "Exit code 127\nzsh: command not found: rg",
+                "Tool Not Found",
+            ),
+            ("it ended with exit code 1", "Other"),
+            ("aborted by user after 3.2s", "User Interruption"),
+            ("aborted before dispatch", "User Interruption"),
+            ("the build was aborted", "Other"),
+        ] {
+            assert_eq!(categorise(text), category, "{text}");
+        }
     }
 
     #[test]

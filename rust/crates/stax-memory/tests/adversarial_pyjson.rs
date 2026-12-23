@@ -9,7 +9,7 @@
 //! reading the Rust source:
 //!
 //! ```sh
-//! /media/tmos-bumblebe/dev_dev/year26/jul26/StackUnderflow/.venv/bin/python \
+//! /media/user-datadisk/dev_dev/year26/jul26/StackUnderflow/.venv/bin/python \
 //!   -c 'import json,struct
 //! s="-1352070300110077.2"
 //! f=json.loads(s)

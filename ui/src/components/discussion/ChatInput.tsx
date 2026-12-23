@@ -44,7 +44,7 @@ export default function ChatInput({ onSend, isGenerating, onStop, disabled }: Ch
           value={input}
           onChange={handleInput}
           onKeyDown={handleKeyDown}
-          placeholder={disabled ? 'Select a model to start chatting...' : 'Ask a question...'}
+          placeholder={disabled ? 'The chat needs a model' : 'Ask a question...'}
           disabled={disabled || isGenerating}
           rows={1}
           className="flex-1 bg-white dark:bg-gray-800 text-sm text-gray-800 dark:text-gray-200 border border-gray-200 dark:border-gray-700 rounded-lg px-3 py-2 resize-none focus:outline-none focus:border-blue-500 placeholder-gray-500 dark:placeholder-gray-600 disabled:opacity-50"

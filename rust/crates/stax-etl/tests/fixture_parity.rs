@@ -1,6 +1,6 @@
 //! Fixture pack → adapter → normalizer → events, diffed against the reference.
 //!
-//! The same fourteen packs under `tests/fixtures/beta_normalizers/` that
+//! The packs under `tests/fixtures/beta_normalizers/` that
 //! `tests/python-legacy: etl/normalize/test_beta_normalizers.py` uses, run
 //! through the identical pipeline on both sides. Two properties make this a
 //! statement about the code rather than about two copies of a fixture:
@@ -27,6 +27,7 @@ use std::process::Command;
 use stax_adapters::base::{Record, SourceAdapter};
 use stax_core::queries::pyjson::Value as PyValue;
 use stax_etl::normalize::{MsgRow, NormalizeContext, UsageEvent};
+use stax_etl::pricing::PricingEngine;
 
 // ── scaffolding ─────────────────────────────────────────────────────────────
 
@@ -104,14 +105,6 @@ fn run_reference(args: &[&str], home: &Path) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).expect("reference stdout is UTF-8")
-}
-
-fn manifest_path() -> PathBuf {
-    repo_root()
-        .join("rust")
-        .join("assets")
-        .join("data")
-        .join("models.toml")
 }
 
 // ── the pipeline, mirroring `_record_to_msg_row` + `_events_via_pipeline` ────
@@ -235,11 +228,10 @@ fn py_scalar(value: &PyValue) -> String {
 /// laid-out tree.
 fn build_adapter(provider: &str, root: &Path) -> Box<dyn SourceAdapter> {
     use stax_adapters::{
-        cline, codeium, codex, continue_ext, copilot, cursor_agent, droid, gemini, kiro, openclaw,
+        cline, codeium, continue_ext, copilot, cursor_agent, droid, gemini, kiro, openclaw,
         opencode, pi, qwen,
     };
     match provider {
-        "codex" => Box::new(codex::CodexAdapter::with_sessions_root(root.join("codex"))),
         "cursor-agent" => Box::new(cursor_agent::CursorAgentAdapter::with_roots(
             root.join("projects"),
             root.join("missing.db"),
@@ -290,7 +282,7 @@ fn build_adapter(provider: &str, root: &Path) -> Box<dyn SourceAdapter> {
 
 /// Every event the Rust pipeline produces for one laid-out pack.
 fn rust_events(provider: &str, root: &Path) -> String {
-    let ctx = NormalizeContext::unprimed(&manifest_path()).expect("manifest parses");
+    let ctx = NormalizeContext::new(PricingEngine::embedded());
     let normalizer = stax_etl::normalize::get(provider)
         .unwrap_or_else(|| panic!("no normalizer registered for {provider}"));
     let adapter = build_adapter(provider, root);
@@ -315,10 +307,10 @@ fn rust_events(provider: &str, root: &Path) -> String {
     out
 }
 
-/// The fourteen packs, with the Python registry key each one drives.
-const PACKS: [&str; 14] = [
+/// The packs, with the Python registry key each one drives. Not Codex's, which is
+/// read by other rules now.
+const PACKS: [&str; 13] = [
     "codeium",
-    "codex",
     "continue",
     "copilot",
     "cursor-agent",
@@ -349,18 +341,20 @@ const EMPTY_BY_DESIGN: [&str; 1] = ["codeium"];
 /// conclusion independently).
 const CLOCK_DEPENDENT: [&str; 1] = ["cursor-agent"];
 
-/// Column indices of `ts` and `day` in the event line.
-const TS_COLUMN: usize = 5;
-const DAY_COLUMN: usize = 6;
+/// `ts` and `day` in the event line.
+const CLOCK_COLUMNS: [usize; 2] = [5, 6];
+/// `cost_usd`, twice, and `cost_source`. Prices have changed since the reference.
+const PRICE_COLUMNS: [usize; 3] = [14, 15, 16];
 
-/// Blank the two clock-derived columns.
-fn mask_clock(dump: &str) -> String {
+/// Blank `columns` in every line.
+fn mask(dump: &str, columns: &[usize]) -> String {
     dump.lines()
         .map(|line| {
             let mut fields: Vec<&str> = line.split('\t').collect();
-            if fields.len() > DAY_COLUMN {
-                fields[TS_COLUMN] = "<clock>";
-                fields[DAY_COLUMN] = "<clock>";
+            for &column in columns {
+                if let Some(field) = fields.get_mut(column) {
+                    *field = "<masked>";
+                }
             }
             fields.join("\t") + "\n"
         })
@@ -372,7 +366,7 @@ fn every_fixture_pack_normalizes_identically_on_both_sides() {
     if reference_python().is_none() {
         eprintln!(
             "SKIPPED: no reference interpreter (set STAX_PARITY_PYTHON or put \
-             the Python tree beside this worktree). The fourteen fixture packs \
+             the Python tree beside this worktree). The fixture packs \
              are UNVERIFIED in this run."
         );
         return;
@@ -387,12 +381,12 @@ fn every_fixture_pack_normalizes_identically_on_both_sides() {
         // The reference builds the tree; both sides then read it.
         run_reference(&["layout", provider, &root.to_string_lossy()], home.path());
 
-        let mut python =
-            run_reference(&["fixture", provider, &root.to_string_lossy()], home.path());
-        let mut rust = rust_events(provider, &root);
+        let python = run_reference(&["fixture", provider, &root.to_string_lossy()], home.path());
+        let mut python = mask(&python, &PRICE_COLUMNS);
+        let mut rust = mask(&rust_events(provider, &root), &PRICE_COLUMNS);
         if CLOCK_DEPENDENT.contains(&provider) {
-            python = mask_clock(&python);
-            rust = mask_clock(&rust);
+            python = mask(&python, &CLOCK_COLUMNS);
+            rust = mask(&rust, &CLOCK_COLUMNS);
         }
 
         if python != rust {

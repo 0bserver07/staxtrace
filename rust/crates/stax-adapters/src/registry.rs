@@ -14,12 +14,11 @@
 //! second registration mechanism only adds a way for the two to disagree. What
 //! replaces Python's loudness is a test:
 //! `every_registered_adapter_has_a_capabilities_row` fails the build if a
-//! provider is registered without a curated row, and — now that all 20 have
-//! landed — `the_table_and_the_registry_cover_the_same_twenty_providers` fails
-//! it if the table carries a row no adapter answers for.
+//! provider is registered without a curated row, and
+//! `the_table_and_the_registry_cover_the_same_providers` fails it if the table
+//! carries a row no adapter answers for.
 //!
-//! **Adding a provider is two lines:** `mod <name>;` in `lib.rs` and one entry
-//! in [`registered`].
+//! `docs/adapters.md` lists what adding a provider takes.
 
 use crate::base::SourceAdapter;
 use crate::cline::{ClineFamilyAdapter, Variant};
@@ -61,13 +60,8 @@ pub fn registered() -> Vec<Box<dyn SourceAdapter>> {
     ]
 }
 
-/// The full twenty, in the order Python's module walk yields them.
-///
-/// The canonical order lives here as data. It carried the stamp-out batches —
-/// a partially-landed build could assert it was *in* order without hardcoding
-/// how many providers existed yet — and now that [`registered`] has reached
-/// 20/20 it is also the exact expected list.
-pub const PYTHON_WALK_ORDER: [&str; 20] = [
+/// The names of the providers, in the order of [`registered`].
+pub const PYTHON_WALK_ORDER: &[&str] = &[
     "antigravity",
     "claude",
     "cline",
@@ -105,28 +99,7 @@ mod tests {
 
     #[test]
     fn registration_order_matches_pythons_module_walk() {
-        // 20/20. The list is `PYTHON_WALK_ORDER` itself now that every provider
-        // has landed, which is the assertion that closes the wave: a registry
-        // that is a *prefix-free subsequence* of Python's could still be
-        // missing a provider, and this one cannot.
         assert_eq!(registered_names(), PYTHON_WALK_ORDER.to_vec());
-        assert_eq!(registered_names().len(), 20);
-    }
-
-    #[test]
-    fn registration_order_is_a_subsequence_of_pythons_module_walk() {
-        // The exact-list assertion above is a merge point every stamp-out batch
-        // edits. This one is not: it holds for any partially-landed build, and
-        // it is the assertion that actually encodes *why* the order is what it
-        // is (`sorted(pkgutil.iter_modules())`, then `sorted(vars(module))`).
-        let mut expected = PYTHON_WALK_ORDER.iter();
-        for name in registered_names() {
-            assert!(
-                expected.any(|candidate| *candidate == name),
-                "{name:?} is registered out of Python's module-walk order \
-                 (or is not in PYTHON_WALK_ORDER at all)"
-            );
-        }
     }
 
     #[test]

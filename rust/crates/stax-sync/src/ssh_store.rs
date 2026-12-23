@@ -122,7 +122,21 @@ pub fn parse_ssh_url(url: &str) -> Result<SSHTarget, String> {
     if parsed.path.is_empty() || parsed.path == "/" {
         return Err(format!(
             "ssh URL needs an absolute remote directory, e.g. \
-             ssh://host/srv/stackunderflow-sync (got {})",
+             ssh://host/srv/staxtrace-sync (got {})",
+            stax_core::queries::paths::py_repr(url)
+        ));
+    }
+    // L1 of the 2026-11-13 review: ssh takes the host as its last argument, so
+    // a host or user starting with `-` (`ssh://-oProxyCommand=…/x`) was read
+    // as an OPTION — ProxyCommand runs a program. Whitespace and control
+    // characters have no business in either.
+    let unsafe_part = |part: &str| {
+        part.starts_with('-') || part.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    };
+    if unsafe_part(&hostname) || parsed.username.as_deref().is_some_and(unsafe_part) {
+        return Err(format!(
+            "ssh URL has an unsafe host or user (leading '-', whitespace or a control \
+             character): {}",
             stax_core::queries::paths::py_repr(url)
         ));
     }
@@ -301,6 +315,10 @@ pub struct RemoteInvocation {
     pub argv: Vec<String>,
     /// Whether the caller pipes the object body to stdin.
     pub stdin: bool,
+    /// Seconds the whole exchange may take; the transport enforces it (L15 of
+    /// the 2026-11-13 review — it used to be carried for the error message
+    /// only, so a stalling remote hung `sync`/`observe`/`msg` forever).
+    pub timeout_secs: u64,
 }
 
 /// How a [`RemoteInvocation`] actually runs.
@@ -342,7 +360,12 @@ impl Transport for SshTransport {
         invocation: &RemoteInvocation,
         stdin: Option<&[u8]>,
     ) -> Result<(i32, Vec<u8>, Vec<u8>), TransportFailure> {
-        spawn(&invocation.argv, stdin)
+        spawn(
+            &invocation.argv,
+            stdin,
+            invocation.timeout_secs,
+            MAX_TRANSPORT_OUTPUT,
+        )
     }
 }
 
@@ -361,15 +384,56 @@ impl Transport for LocalShellTransport {
         stdin: Option<&[u8]>,
     ) -> Result<(i32, Vec<u8>, Vec<u8>), TransportFailure> {
         let remote = invocation.argv.last().cloned().unwrap_or_default();
-        spawn(&["sh".to_owned(), "-c".to_owned(), remote], stdin)
+        spawn(
+            &["sh".to_owned(), "-c".to_owned(), remote],
+            stdin,
+            invocation.timeout_secs,
+            MAX_TRANSPORT_OUTPUT,
+        )
     }
 }
 
+/// The most stdout one remote command may hand back (512 MiB): an endless or
+/// hostile remote is cut off instead of growing this process without bound
+/// (L15 of the 2026-11-13 review). stderr is capped at 1 MiB.
+pub const MAX_TRANSPORT_OUTPUT: usize = 512 << 20;
+const MAX_TRANSPORT_STDERR: usize = 1 << 20;
+
+/// Drain `pipe` on its own thread, keeping at most `cap` bytes; the flag says
+/// the stream went past the cap (reading stops there, which closes the pipe).
+fn capped_drain<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+    cap: usize,
+) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut kept = Vec::new();
+        let Some(pipe) = pipe else {
+            return (kept, false);
+        };
+        let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+        let _ = pipe.take(limit).read_to_end(&mut kept);
+        let over = kept.len() > cap;
+        kept.truncate(cap);
+        (kept, over)
+    })
+}
+
+/// Spawn `argv`, feed `stdin`, and wait at most `timeout_secs` (0 = no
+/// deadline), keeping at most `max_stdout` bytes of output.
+///
+/// stdin is written and both pipes are drained on their own threads, so a
+/// remote that neither reads its input nor stops writing cannot wedge this
+/// process; on the deadline, or when stdout passes the cap, the child is
+/// killed.
 fn spawn(
     argv: &[String],
     stdin: Option<&[u8]>,
+    timeout_secs: u64,
+    max_stdout: usize,
 ) -> Result<(i32, Vec<u8>, Vec<u8>), TransportFailure> {
     use std::io::Write as _;
+    use std::time::{Duration, Instant};
 
     let (program, args) = argv
         .split_first()
@@ -385,26 +449,77 @@ fn spawn(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| TransportFailure::Spawn(err.to_string()))?;
-    if let Some(body) = stdin {
-        let mut pipe = child
-            .stdin
-            .take()
-            .ok_or_else(|| TransportFailure::Spawn("stdin pipe unavailable".to_owned()))?;
-        pipe.write_all(body)
-            .map_err(|err| TransportFailure::Spawn(err.to_string()))?;
-        drop(pipe);
+    let writer = match stdin {
+        Some(body) => {
+            let mut pipe = child
+                .stdin
+                .take()
+                .ok_or_else(|| TransportFailure::Spawn("stdin pipe unavailable".to_owned()))?;
+            let body = body.to_vec();
+            Some(std::thread::spawn(move || pipe.write_all(&body)))
+        }
+        None => None,
+    };
+    let stdout = capped_drain(child.stdout.take(), max_stdout);
+    let stderr = capped_drain(child.stderr.take(), MAX_TRANSPORT_STDERR);
+
+    let deadline = (timeout_secs > 0).then(|| Instant::now() + Duration::from_secs(timeout_secs));
+    let over_cap = || TransportFailure::Spawn(format!("remote output exceeded {max_stdout} bytes"));
+    let mut stdout_handle = Some(stdout);
+    let mut stdout_done: Option<(Vec<u8>, bool)> = None;
+    let status = loop {
+        // The drain finishes early only at EOF or at the cap; at the cap the
+        // child is stopped at once rather than left writing into a closed pipe.
+        if let Some(handle) = stdout_handle.take_if(|handle| handle.is_finished()) {
+            let drained = handle
+                .join()
+                .map_err(|_| TransportFailure::Spawn("stdout reader panicked".to_owned()))?;
+            if drained.1 {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(over_cap());
+            }
+            stdout_done = Some(drained);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if deadline.is_some_and(|at| Instant::now() >= at) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(TransportFailure::Timeout);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(TransportFailure::Spawn(err.to_string())),
+        }
+    };
+    let (stdout, stdout_over) = match (stdout_done, stdout_handle) {
+        (Some(drained), _) => drained,
+        (None, Some(handle)) => handle
+            .join()
+            .map_err(|_| TransportFailure::Spawn("stdout reader panicked".to_owned()))?,
+        (None, None) => (Vec::new(), false),
+    };
+    let (stderr, _) = stderr
+        .join()
+        .map_err(|_| TransportFailure::Spawn("stderr reader panicked".to_owned()))?;
+    if let Some(writer) = writer {
+        match writer.join() {
+            Ok(Ok(())) => {}
+            // The remote may exit without reading all of stdin; its exit code
+            // is the verdict, as with `subprocess.run(input=…)`.
+            Ok(Err(_)) => {}
+            Err(_) => return Err(TransportFailure::Spawn("stdin writer panicked".to_owned())),
+        }
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|err| TransportFailure::Spawn(err.to_string()))?;
+    if stdout_over {
+        return Err(over_cap());
+    }
     // `CompletedProcess.returncode` is negative for a signal; `code()` is
     // `None` there and the reference would see the negative number. Neither
     // side branches on it beyond `!= 0`, so -1 stands in.
-    Ok((
-        output.status.code().unwrap_or(-1),
-        output.stdout,
-        output.stderr,
-    ))
+    Ok((status.code().unwrap_or(-1), stdout, stderr))
 }
 
 /// `SSHObjectStore` — key/value objects as files under a remote directory.
@@ -524,7 +639,11 @@ impl<T: Transport> SSHObjectStore<T> {
     fn invocation(&self, remote: String, stdin: bool) -> RemoteInvocation {
         let mut argv = self.target.ssh_argv();
         argv.push(remote);
-        RemoteInvocation { argv, stdin }
+        RemoteInvocation {
+            argv,
+            stdin,
+            timeout_secs: self.timeout,
+        }
     }
 
     fn run(
@@ -675,6 +794,67 @@ mod tests {
         SSHObjectStore::with_transport(target(), DEFAULT_TIMEOUT, SshTransport)
     }
 
+    /// L1 of the 2026-11-13 review: `ssh` reads a leading `-` in its host
+    /// argument as an option (`-oProxyCommand=…` runs a program).
+    #[test]
+    fn an_option_like_host_or_user_is_refused() {
+        for url in [
+            "ssh://-oProxyCommand=touch%20pwned/srv/x",
+            "ssh://-x/srv/x",
+            "ssh://-user@host/srv/x",
+        ] {
+            let err = parse_ssh_url(url).expect_err(url);
+            assert!(err.contains("unsafe host or user"), "{url}: {err}");
+        }
+        let fine = parse_ssh_url("ssh://me@box.local:2222/srv/x").expect("a normal URL");
+        assert_eq!(fine.host, "me@box.local");
+    }
+
+    /// L15 of the 2026-11-13 review: a stalling remote is cut off at the
+    /// deadline and an endless one at the output cap, instead of hanging or
+    /// growing this process forever.
+    #[test]
+    fn a_stalling_or_endless_remote_is_cut_off() {
+        let started = std::time::Instant::now();
+        let stall = spawn(
+            &["sh".to_owned(), "-c".to_owned(), "sleep 30".to_owned()],
+            None,
+            1,
+            MAX_TRANSPORT_OUTPUT,
+        );
+        assert!(
+            matches!(stall, Err(TransportFailure::Timeout)),
+            "no timeout"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+
+        match spawn(
+            &["sh".to_owned(), "-c".to_owned(), "yes".to_owned()],
+            None,
+            30,
+            4096,
+        ) {
+            Err(TransportFailure::Spawn(message)) => {
+                assert!(message.contains("exceeded 4096 bytes"), "{message}");
+            }
+            _ => panic!("an endless remote must hit the output cap"),
+        }
+
+        let ok = spawn(
+            &[
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "cat; printf hi".to_owned(),
+            ],
+            Some(b"in-"),
+            30,
+            4096,
+        )
+        .unwrap_or_else(|_| panic!("a normal command runs"));
+        assert_eq!(ok.0, 0);
+        assert_eq!(ok.1, b"in-hi");
+    }
+
     #[test]
     fn the_base_argv_is_options_then_optional_port_then_host() {
         assert_eq!(
@@ -736,12 +916,12 @@ mod tests {
         assert_eq!(
             parse_ssh_url("ssh://box").expect_err("path"),
             "ssh URL needs an absolute remote directory, e.g. \
-             ssh://host/srv/stackunderflow-sync (got 'ssh://box')"
+             ssh://host/srv/staxtrace-sync (got 'ssh://box')"
         );
         assert_eq!(
             parse_ssh_url("ssh://box/").expect_err("root path"),
             "ssh URL needs an absolute remote directory, e.g. \
-             ssh://host/srv/stackunderflow-sync (got 'ssh://box/')"
+             ssh://host/srv/staxtrace-sync (got 'ssh://box/')"
         );
     }
 

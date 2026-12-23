@@ -40,10 +40,10 @@ use serde_json::Value;
 use crate::pyval;
 
 /// The envelope schema `services/support_matrix.py` publishes.
-pub const SCHEMA: &str = "stackunderflow.support-matrix/1";
+pub const SCHEMA: &str = "staxtrace.support-matrix/1";
 
 /// The schema string the data file itself carries.
-pub const FILE_SCHEMA: &str = "stackunderflow.adapter-capabilities/1";
+pub const FILE_SCHEMA: &str = "staxtrace.adapter-capabilities/1";
 
 /// The environment variable that re-points the loader at another copy of the
 /// table. Named for the Python package, not the port, because it points at a

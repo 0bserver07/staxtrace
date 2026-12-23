@@ -19,7 +19,7 @@
 //!    `len` there is Python's — **code points, not bytes** — which is why this
 //!    port counts `chars()`.
 //! 2. **Model ids are dot-separated** (`claude.3.5.sonnet`) and are rewritten to
-//!    the dash form so the Anthropic pricer's family heuristic matches.
+//!    the dash form the price table uses.
 //! 3. **Tool names are scraped out of the bot text** as `<tool_use><name>X</name>`
 //!    fragments — a permissive split, never an XML parse, so a truncated
 //!    fragment yields no tools instead of an error.

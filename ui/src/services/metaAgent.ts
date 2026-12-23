@@ -3,11 +3,8 @@
 //
 // The route returns an NDJSON stream (one event per line); we read it
 // progressively and dispatch each parsed event via the ``onEvent``
-// callback. Aborting the controller cancels the upstream fetch — the
-// backend's Ollama stream is closed too because httpx's connection
-// pool ties the upstream lifetime to the response context.
-//
-// The matching backend module is ``python-legacy: routes/meta_agent.py``.
+// callback. Aborting the controller closes the connection, and the server
+// then stops the model's work too.
 
 import type {
   MetaAgentEvent,
@@ -92,30 +89,4 @@ export const metaAgentApi = {
       return null
     }
   },
-}
-
-// Heuristic: which locally-pulled Ollama models honour the ``tools``
-// array on ``/api/chat``. The frontend uses this as a fallback when
-// the Ollama tags endpoint doesn't surface the ``capabilities`` field
-// (older Ollama versions). The list is intentionally short — names the
-// docs recommend — and substring-matched case-insensitively. If a model
-// the user has isn't on the list, we still send the tools array and let
-// Ollama / the model decide; the worst case is the model ignores it.
-const KNOWN_TOOL_MODEL_FRAGMENTS = [
-  'qwen2.5-coder',
-  'qwen2.5',
-  'llama3.2',
-  'llama3.1',
-  'firefunction',
-  'command-r',
-  'mistral-nemo',
-  'mistral-large',
-  'mixtral',
-  'deepseek',
-]
-
-export function modelLikelySupportsTools(name: string | undefined | null): boolean {
-  if (!name) return false
-  const lower = name.toLowerCase()
-  return KNOWN_TOOL_MODEL_FRAGMENTS.some((frag) => lower.includes(frag))
 }

@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::base::{
-    Record, SessionRef, SourceAdapter, Speed, child_dirs, file_name, file_stem, home_dir,
+    Record, SessionRef, SourceAdapter, Speed, Tokens, child_dirs, file_name, file_stem, home_dir,
     read_dir_sorted, stat_ref_fields,
 };
 use crate::jsonl::{JsonlLines, parse_json, py_bytes_strip, stat_or_skip};
@@ -401,20 +401,15 @@ pub fn tools_from_message(message: &Map<String, Value>) -> Vec<String> {
 /// Flatten Gemini's `tokens` block into the canonical four slots
 /// (`_normalize_tokens`).
 #[must_use]
-pub fn normalize_tokens(tokens: Option<&Value>) -> crate::codex::CanonicalTokens {
+pub fn normalize_tokens(tokens: Option<&Value>) -> Tokens {
     let Some(tokens) = tokens.and_then(Value::as_object) else {
-        return crate::codex::CanonicalTokens {
-            input: 0,
-            output: 0,
-            cache_creation: 0,
-            cache_read: 0,
-        };
+        return Tokens::default();
     };
     let raw_in = pyval::safe_int(tokens.get("input"));
     let raw_out = pyval::safe_int(tokens.get("output"));
     let cached = pyval::safe_int(tokens.get("cached"));
     let thoughts = pyval::safe_int(tokens.get("thoughts"));
-    crate::codex::CanonicalTokens {
+    Tokens {
         input: (raw_in - cached).max(0),
         output: raw_out.saturating_add(thoughts),
         cache_creation: 0,

@@ -27,6 +27,7 @@
 use anyhow::Result;
 use clap::Args;
 use serde_json::{Map, Value};
+use stax_core::queries::paths;
 use stax_reports::context_budget::{
     ContextBudget, estimate_context_budget, estimate_global_budget,
 };
@@ -37,8 +38,7 @@ use stax_reports::yield_tracker::{
 };
 
 use crate::click::Output;
-use crate::reports::open_store;
-use crate::status::{engine_for_cli, package_dir};
+use crate::reports::{called, open_store};
 
 // ── context-budget ───────────────────────────────────────────────────────────
 
@@ -169,8 +169,7 @@ pub struct YieldArgs {
     #[arg(short = 'p', long = "period", value_name = "PERIOD", default_value = "month",
           value_parser = ["today", "week", "month", "all", "7days", "30days"])]
     pub period: String,
-    /// Filter by project slug (repeatable). Slugs start with `-`, hence
-    /// `allow_hyphen_values`.
+    /// Include only this project, by the name shown or its folder (repeatable).
     #[arg(long = "project", value_name = "PROJECT", allow_hyphen_values = true)]
     pub include: Vec<String>,
     /// Output format.
@@ -191,17 +190,15 @@ pub struct YieldArgs {
 pub fn run_yield(args: &YieldArgs) -> Result<Output> {
     let conn = open_store()?;
     crate::reports::guard_refresh(&conn, &args.ingest)?;
-    let engine = engine_for_cli(package_dir().as_deref())?;
-    let project_filter = (!args.include.is_empty()).then_some(args.include.as_slice());
-    let cap = yield_tracker::max_sessions_per_project(&|key| std::env::var(key).ok());
+    let project_filter = called(&args.include);
+    let cap = yield_tracker::max_sessions_per_project(&stax_core::settings::env_named);
     let entries = compute_yield(
         &conn,
         &args.period,
-        project_filter,
+        project_filter.as_deref(),
         cap,
         Instant::now_utc(),
         &SystemGit,
-        &engine,
     )
     .map_err(|err| anyhow::anyhow!("{err:?}"))?;
     Ok(render_yield(&entries, &args.period, &args.format))
@@ -267,10 +264,10 @@ pub fn render_yield(entries: &[YieldEntry], period: &str, format: &str) -> Outpu
         "  {:<11}  {:>8}  {:<28}  SESSION\n",
         "CLASS", "COST", "PROJECT"
     ));
+    let home = paths::home_dir();
     for entry in sorted.iter().take(20) {
-        // `{(e.project_slug or '')[:28]:<28}` — sliced FIRST, then padded, so a
-        // 40-character slug becomes exactly 28 and a 3-character one becomes 28.
-        let project: String = entry.project_slug.chars().take(28).collect();
+        let project = paths::short_name(&entry.project_slug, home.as_deref());
+        let project = render::rich::keep_end(project, 28);
         let session: String = entry.session_id.chars().take(36).collect();
         out.push_str(&format!(
             "  {:<11}  ${:>7.2}  {}  {}\n",
@@ -461,8 +458,8 @@ mod tests {
     }
 
     #[test]
-    fn the_rows_are_cost_descending_and_the_project_column_is_sliced_then_padded() {
-        let long = "-".repeat(40);
+    fn the_rows_are_cost_descending_and_a_long_project_keeps_its_end() {
+        let long = format!("{}shop", "-".repeat(36));
         let out = render_yield(
             &[
                 entry("cheap", "-a", 1.0, Classification::Abandoned),
@@ -475,9 +472,10 @@ mod tests {
         let dear = out.find("dear").expect("dear row");
         let cheap = out.find("cheap").expect("cheap row");
         assert!(dear < cheap, "cost descending");
-        // 40 characters in, exactly 28 out — sliced, not padded to 40.
-        assert!(out.contains(&"-".repeat(28)), "{out}");
-        assert!(!out.contains(&"-".repeat(29)), "the slice caps at 28");
+        assert!(
+            out.contains(&format!("  …{}shop  dear", "-".repeat(23))),
+            "{out}"
+        );
     }
 
     #[test]

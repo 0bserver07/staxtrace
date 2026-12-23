@@ -8,12 +8,10 @@
 //!
 //! # `/api/jsonl-files`
 //!
-//! The Sessions tab's index. Its shape is two grouped queries, not an N+1: the
-//! July campaign replaced `2 queries + a compute_cost` *per session* (~3.7 K
-//! statements for ~1.8 K sessions) with one `GROUP BY session_fk` aggregate and
-//! one `ROW_NUMBER()` window for titles. Both drive off
-//! `session_fk IN (SELECT id FROM sessions WHERE project_id IN (…))` — §6b's
-//! list-subquery shape, transliterated rather than "simplified", because
+//! The Sessions tab's index: one query counts the messages of every session, one
+//! adds up the tokens and cost of its `usage_events`, and a title is looked up
+//! for each. The first drives off
+//! `session_fk IN (SELECT id FROM sessions WHERE project_id IN (…))`, because
 //! `messages` is a UNION-ALL view over monthly partitions and only that shape
 //! lets each arm seek its `(session_fk, seq)` index.
 //!
@@ -55,8 +53,11 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use rusqlite::Connection;
 use serde_json::{Map, Value};
-use stax_etl::pricing::RawTokens;
+use stax_core::prompt::is_typed_row;
+use stax_core::subagent::{LISTED, ROLE, WORK_OF};
+use stax_core::title::session_title;
 use stax_etl::stats::aggregator::round_py;
+use stax_etl::stats::line::line;
 use stax_etl::stats::pydatetime::{PyDateTime, parse_ts};
 
 use crate::currency::active_currency_payload;
@@ -133,7 +134,7 @@ fn list_sessions(conn: &Connection, project_ids: &[i64]) -> rusqlite::Result<Vec
     }
     let sql = format!(
         "SELECT id, project_id, session_id, first_ts, last_ts, message_count \
-         FROM sessions WHERE project_id IN ({}) ORDER BY last_ts DESC",
+         FROM sessions s WHERE project_id IN ({}) AND {LISTED} ORDER BY last_ts DESC",
         placeholders(project_ids.len())
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -166,125 +167,107 @@ fn placeholders(count: usize) -> String {
     out
 }
 
-/// `_session_fk_subquery` — §6b's list subquery, not a join predicate.
-///
-/// Measured on the July campaign: joining `sessions` to the partitioned
-/// `messages` view forces the planner to materialise the whole UNION-ALL;
-/// constraining `session_fk` to a subquery lets each monthly arm seek its
-/// `(session_fk, seq)` index. Port the shape.
-fn session_fk_subquery(project_count: usize) -> String {
-    format!(
-        "session_fk IN (SELECT id FROM sessions WHERE project_id IN ({}))",
-        placeholders(project_count)
-    )
-}
-
 // ── GET /api/jsonl-files ─────────────────────────────────────────────────────
 
-/// `_bulk_session_aggregates`' row.
+/// What was said and called in a session.
 #[derive(Debug, Clone, Default)]
 struct SessionAggregate {
-    user_messages: i64,
-    assistant_messages: i64,
-    input_tokens: i64,
-    output_tokens: i64,
+    /// What the user typed.
+    prompts: i64,
     model: Option<String>,
     tool_calls: i64,
 }
 
-/// `_bulk_session_aggregates` — one grouped pass over the project's messages.
+/// What was said and called in each session of the projects, by project and
+/// session id. The calls of its sub-agents are the session's.
 fn bulk_session_aggregates(
     conn: &Connection,
     project_ids: &[i64],
-) -> rusqlite::Result<HashMap<i64, SessionAggregate>> {
+) -> rusqlite::Result<HashMap<(i64, String), SessionAggregate>> {
     if project_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let sql = format!(
-        "SELECT session_fk, \
-         SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS user_messages, \
-         SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) AS assistant_messages, \
-         COALESCE(SUM(input_tokens), 0) AS input_tokens, \
-         COALESCE(SUM(output_tokens), 0) AS output_tokens, \
-         MAX(CASE WHEN model IS NOT NULL AND model != '' THEN model END) AS model, \
-         COALESCE(SUM(json_array_length(tools_json)), 0) AS tool_calls \
+    let projects = placeholders(project_ids.len());
+    let mut out: HashMap<(i64, String), SessionAggregate> = HashMap::new();
+    // The line itself is read only where a user speaks: it can be megabytes.
+    let mut stmt = conn.prepare(&format!(
+        "SELECT session_fk, NULLIF(model, ''), json_array_length(tools_json), \
+                CASE WHEN role = 'user' AND content_text != '' THEN content_text END, \
+                CASE WHEN role = 'user' AND content_text != '' THEN raw_json END \
          FROM messages \
-         WHERE {} \
-         GROUP BY session_fk",
-        session_fk_subquery(project_ids.len())
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let params: Vec<&dyn rusqlite::ToSql> = project_ids
-        .iter()
-        .map(|id| id as &dyn rusqlite::ToSql)
-        .collect();
-    let rows = stmt.query_map(params.as_slice(), |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            SessionAggregate {
-                // `SUM` over zero rows is NULL, and the handler's `or 0`
-                // catches it. A group always has rows here, but the shape is
-                // reproduced rather than assumed.
-                user_messages: row.get::<_, Option<i64>>(1)?.unwrap_or(0),
-                assistant_messages: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                input_tokens: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                output_tokens: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                model: row.get(5)?,
-                tool_calls: row.get::<_, Option<i64>>(6)?.unwrap_or(0),
-            },
-        ))
-    })?;
-    let mut out = HashMap::new();
-    for row in rows {
-        let (fk, aggregate) = row?;
-        out.insert(fk, aggregate);
+         WHERE session_fk IN (SELECT id FROM sessions WHERE project_id IN ({projects}))"
+    ))?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(project_ids))?;
+    let mut said: HashMap<i64, SessionAggregate> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let log = said.entry(row.get(0)?).or_default();
+        let model = row.get_ref(1)?.as_str_or_null()?;
+        if model > log.model.as_deref() {
+            log.model = model.map(str::to_owned);
+        }
+        log.tool_calls += row.get::<_, Option<i64>>(2)?.unwrap_or(0);
+        if let Some(text) = row.get_ref(3)?.as_str_or_null()?
+            && is_typed_row(text, row.get_ref(4)?.as_str_or_null()?)
+        {
+            log.prompts += 1;
+        }
+    }
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, project_id, {WORK_OF}, agent_role IS '{ROLE}' \
+         FROM sessions WHERE project_id IN ({projects})"
+    ))?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(project_ids))?;
+    while let Some(row) = rows.next()? {
+        let (id, helper): (i64, bool) = (row.get(0)?, row.get(3)?);
+        let (Some(said), Some(session)) = (said.get(&id), row.get::<_, Option<String>>(2)?) else {
+            continue;
+        };
+        let work = out.entry((row.get(1)?, session)).or_default();
+        work.tool_calls += said.tool_calls;
+        if !helper {
+            work.prompts = said.prompts;
+            work.model.clone_from(&said.model);
+        }
     }
     Ok(out)
 }
 
-/// `_bulk_session_titles` — the first non-empty user message per session.
-///
-/// The Codex-framing exclusions mirror the adapter's
-/// `INTERNAL_USER_PREFIXES`: newer ingests never store those rows, but a store
-/// carrying pre-fix history still has them, and a title reading
-/// `<codex_internal_context source="goal">Continue working toward…` on every
-/// fleet session is the bug this closes. Display-layer only — the rows stay.
-fn bulk_session_titles(
+/// What a session used and what that cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct SessionUsage {
+    /// Replies of the model.
+    replies: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cost_usd: f64,
+}
+
+/// What each session used, by project and session id. The estimated tokens of
+/// agents that log none are in the events only.
+fn bulk_session_usage(
     conn: &Connection,
     project_ids: &[i64],
-) -> rusqlite::Result<HashMap<i64, String>> {
+) -> rusqlite::Result<HashMap<(i64, String), SessionUsage>> {
     if project_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let sql = format!(
-        "SELECT session_fk, content_text FROM (\
-         SELECT session_fk, content_text, \
-         ROW_NUMBER() OVER (PARTITION BY session_fk ORDER BY seq) AS rn \
-         FROM messages \
-         WHERE {} \
-         AND role = 'user' AND content_text IS NOT NULL AND content_text != '' \
-         AND content_text NOT LIKE '<codex_internal_context%' \
-         AND content_text NOT LIKE '<environment_context>%' \
-         AND content_text NOT LIKE '<user_instructions>%' \
-         AND content_text NOT LIKE '<turn_context>%' \
-         AND content_text NOT LIKE '# AGENTS.md instructions%' \
-         ) WHERE rn = 1",
-        session_fk_subquery(project_ids.len())
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let params: Vec<&dyn rusqlite::ToSql> = project_ids
-        .iter()
-        .map(|id| id as &dyn rusqlite::ToSql)
-        .collect();
-    let rows = stmt.query_map(params.as_slice(), |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-    })?;
-    let mut out = HashMap::new();
-    for row in rows {
-        let (fk, title) = row?;
-        out.insert(fk, title);
-    }
-    Ok(out)
+    let mut stmt = conn.prepare(&format!(
+        "SELECT project_id, session_id, \
+                SUM(input_tokens), SUM(output_tokens), SUM(cost_usd), SUM(calls) \
+         FROM usage_events WHERE project_id IN ({}) \
+         GROUP BY project_id, session_id",
+        placeholders(project_ids.len())
+    ))?;
+    stmt.query_map(rusqlite::params_from_iter(project_ids), |row| {
+        let usage = SessionUsage {
+            input_tokens: row.get(2)?,
+            output_tokens: row.get(3)?,
+            cost_usd: row.get(4)?,
+            replies: row.get(5)?,
+        };
+        Ok(((row.get(0)?, row.get(1)?), usage))
+    })?
+    .collect()
 }
 
 async fn get_jsonl_files(State(state): State<AppState>, RawQuery(raw): RawQuery) -> HandlerResult {
@@ -356,8 +339,7 @@ fn jsonl_files_payload(
     if let Some(filter) = provider_filter {
         project_rows.retain(|row| filter.iter().any(|p| *p == row.provider.to_lowercase()));
     }
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| FilesError::Other(err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
     if project_rows.is_empty() {
         let mut obj = Map::new();
         obj.insert("files".to_owned(), Value::Array(Vec::new()));
@@ -383,39 +365,14 @@ fn jsonl_files_payload(
 
     let sessions = list_sessions(&conn, &project_ids)?;
     let aggregates = bulk_session_aggregates(&conn, &project_ids)?;
-    let titles = bulk_session_titles(&conn, &project_ids)?;
-
-    let engine = crate::pricing::engine(&conn, state.package_dir())
-        .map_err(|err| FilesError::Other(err.to_string()))?;
+    let usage = bulk_session_usage(&conn, &project_ids)?;
 
     let mut files: Vec<(f64, Value)> = Vec::with_capacity(sessions.len());
     for session in &sessions {
-        // A session row with zero message rows takes the all-zero shape the
-        // old per-session `get_session_stats` returned.
-        let aggregate = aggregates.get(&session.id).cloned().unwrap_or_default();
-        let title = titles
-            .get(&session.id)
-            // `title_text[:150] if title_text else None` — an empty title is
-            // falsy, so it becomes `null`, not `""`.
-            .filter(|text| !text.is_empty())
-            .map(|text| char_prefix(text, TITLE_CHARS));
-
-        // `if model and (input_tokens or output_tokens)` — an empty model
-        // string is falsy, and both token counts zero skips pricing entirely.
-        let mut estimated_cost = 0.0_f64;
-        if let Some(model) = aggregate.model.as_deref().filter(|m| !m.is_empty())
-            && (aggregate.input_tokens != 0 || aggregate.output_tokens != 0)
-        {
-            // `compute_cost({"input": …, "output": …}, model)` — a TWO-key
-            // token dict, so cache buckets are absent (not zero) and the
-            // provider defaults to `"anthropic"` regardless of the project's.
-            let mut tokens = RawTokens::empty();
-            tokens.set("input", aggregate.input_tokens);
-            tokens.set("output", aggregate.output_tokens);
-            estimated_cost = engine
-                .compute_cost(&tokens, model, "anthropic", "standard", None)
-                .total_cost;
-        }
+        let title = session_title(&conn, session.id)?.map(|text| char_prefix(&text, TITLE_CHARS));
+        let key = (session.project_id, session.session_id.clone());
+        let aggregate = aggregates.get(&key).cloned().unwrap_or_default();
+        let usage = usage.get(&key).copied().unwrap_or_default();
 
         let created = iso_to_ts(session.first_ts.as_deref());
         let mut obj = Map::new();
@@ -427,10 +384,6 @@ fn jsonl_files_payload(
             "path".to_owned(),
             Value::from(format!("{}.jsonl", session.session_id)),
         );
-        obj.insert(
-            "is_subagent".to_owned(),
-            Value::Bool(session.session_id.starts_with("agent-")),
-        );
         obj.insert("created".to_owned(), Value::from(created));
         obj.insert(
             "modified".to_owned(),
@@ -439,22 +392,10 @@ fn jsonl_files_payload(
         // "not tracked in the store" — a literal 0, not a file stat.
         obj.insert("size".to_owned(), Value::from(0));
         obj.insert("messages".to_owned(), Value::from(session.message_count));
-        obj.insert(
-            "user_messages".to_owned(),
-            Value::from(aggregate.user_messages),
-        );
-        obj.insert(
-            "assistant_messages".to_owned(),
-            Value::from(aggregate.assistant_messages),
-        );
-        obj.insert(
-            "input_tokens".to_owned(),
-            Value::from(aggregate.input_tokens),
-        );
-        obj.insert(
-            "output_tokens".to_owned(),
-            Value::from(aggregate.output_tokens),
-        );
+        obj.insert("prompts".to_owned(), Value::from(aggregate.prompts));
+        obj.insert("replies".to_owned(), Value::from(usage.replies));
+        obj.insert("input_tokens".to_owned(), Value::from(usage.input_tokens));
+        obj.insert("output_tokens".to_owned(), Value::from(usage.output_tokens));
         obj.insert(
             "model".to_owned(),
             aggregate.model.clone().map_or(Value::Null, Value::from),
@@ -463,7 +404,7 @@ fn jsonl_files_payload(
         obj.insert("tool_calls".to_owned(), Value::from(aggregate.tool_calls));
         obj.insert(
             "estimated_cost".to_owned(),
-            Value::from(round_py(estimated_cost, 4)),
+            Value::from(round_py(usage.cost_usd, 4)),
         );
         obj.insert(
             "provider".to_owned(),
@@ -600,8 +541,7 @@ async fn compare_sessions(State(state): State<AppState>, RawQuery(raw): RawQuery
 
     // `currency = active_currency_payload()` runs AFTER the try/except that
     // produces the 500, so a currency failure is not "Failed to load stats".
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
     // `if rate != 1.0:` rewrites `a.cost`, `b.cost` and `diff.cost` in place
     // (`{**sa, "cost": …}` keeps `cost` where it already was). DIV-052 makes
     // the non-USD leg unreachable, so — as in `routes/commands.rs` and
@@ -657,9 +597,6 @@ fn compare_payload(state: &AppState, slug: &str, a: &str, b: &str) -> Result<Val
         })
         .collect();
 
-    // LAW 2 / DIV-056: the engine comes from THIS store's `price_book`, which is
-    // what `server.py`'s lifespan primes `infra.costs` with. `default_engine()`
-    // would price off the manifest and be quietly ~2% wrong.
     let engine = crate::pricing::engine(&conn, state.package_dir())
         .map_err(|err| failed(err.to_string()))?;
 
@@ -732,8 +669,7 @@ async fn get_jsonl_content(
 /// One `messages` row, narrowed to the columns this endpoint reads.
 struct ContentRow {
     timestamp: Option<String>,
-    role: String,
-    raw_json: Option<String>,
+    line: Option<Value>,
 }
 
 fn jsonl_content_payload(
@@ -755,10 +691,10 @@ fn jsonl_content_payload(
     let project_ids: Vec<i64> = project_rows.iter().map(|row| row.id).collect();
 
     let sql = format!(
-        "SELECT id FROM sessions WHERE project_id IN ({}) AND session_id = ?",
+        "SELECT id, project_id FROM sessions WHERE project_id IN ({}) AND session_id = ?",
         placeholders(project_ids.len())
     );
-    let session_fk: Option<i64> = {
+    let session: Option<(i64, i64)> = {
         let mut stmt = conn.prepare(&sql)?;
         let mut params: Vec<&dyn rusqlite::ToSql> = project_ids
             .iter()
@@ -768,28 +704,29 @@ fn jsonl_content_payload(
         let mut rows = stmt.query(params.as_slice())?;
         // `.fetchone()` — the FIRST row, and `None` when there is none.
         match rows.next()? {
-            Some(row) => Some(row.get(0)?),
+            Some(row) => Some((row.get(0)?, row.get(1)?)),
             None => None,
         }
     };
-    let Some(session_fk) = session_fk else {
+    let Some((session_fk, project_id)) = session else {
         return Err(FilesError::Http(HttpError::not_found("File not found")));
     };
+    let provider = project_rows
+        .iter()
+        .find(|row| row.id == project_id)
+        .map(|row| row.provider.as_str());
 
     // `queries.get_session_messages` — every row, `ORDER BY seq`.
-    let messages: Vec<ContentRow> = {
+    let mut messages: Vec<ContentRow> = {
         let mut stmt = conn.prepare(
-            "SELECT id, session_fk, seq, timestamp, role, model, \
-             input_tokens, output_tokens, cache_create_tokens, cache_read_tokens, \
-             content_text, tools_json, raw_json, is_sidechain, uuid, parent_uuid, \
-             speed \
+            "SELECT seq, id, timestamp, raw_json \
              FROM messages WHERE session_fk = ? ORDER BY seq",
         )?;
         stmt.query_map([session_fk], |row| {
+            let raw: Option<String> = row.get(3)?;
             Ok(ContentRow {
-                timestamp: row.get(3)?,
-                role: row.get(4)?,
-                raw_json: row.get(12)?,
+                timestamp: row.get(2)?,
+                line: line(&conn, provider, row.get(1)?, raw.as_deref())?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
@@ -797,39 +734,27 @@ fn jsonl_content_payload(
     drop(conn);
 
     let mut lines: Vec<Value> = Vec::with_capacity(messages.len());
-    let mut user_count = 0_i64;
-    let mut assistant_count = 0_i64;
     let mut cwd = Value::Null;
 
-    for (index, message) in messages.iter().enumerate() {
+    for (index, message) in messages.iter_mut().enumerate() {
         let line_number = i64::try_from(index).unwrap_or(i64::MAX).saturating_add(1);
-        // `except (json.JSONDecodeError, TypeError)` — the `TypeError` leg is a
-        // NULL `raw_json`, which `json.loads` rejects by type, not by syntax.
-        let mut parsed = match message.raw_json.as_deref() {
-            Some(text) => serde_json::from_str::<Value>(text)
-                .unwrap_or_else(|_| parse_error_line(line_number)),
+        let mut parsed = match message.line.take() {
+            Some(line) => line,
             None => parse_error_line(line_number),
         };
+        // Only Claude Code's own lines have their time in them.
+        if let Some(time) = &message.timestamp
+            && !parsed["timestamp"].is_string()
+        {
+            parsed["timestamp"] = time.as_str().into();
+        }
         if !raw_media {
             elide_base64_media(&mut parsed);
         }
         if index == 0 {
-            // `raw.get("cwd", "")`. A non-object `raw` makes CPython raise
-            // `AttributeError`, which the handler's `except Exception` turns
-            // into a 500 with a message this port cannot reproduce verbatim —
-            // recorded as DIV-072 rather than guessed at; the default `""`
-            // is taken here so a scalar top-level record still answers.
-            cwd = match &parsed {
-                Value::Object(map) => map.get("cwd").cloned().unwrap_or_else(|| Value::from("")),
-                _ => Value::from(""),
-            };
+            cwd = parsed.get("cwd").cloned().unwrap_or_else(|| "".into());
         }
         lines.push(parsed);
-        if message.role == "user" {
-            user_count += 1;
-        } else if message.role == "assistant" {
-            assistant_count += 1;
-        }
     }
 
     let first_ts = messages.first().and_then(|row| row.timestamp.clone());
@@ -864,8 +789,6 @@ fn jsonl_content_payload(
     let mut obj = Map::new();
     obj.insert("lines".to_owned(), Value::Array(lines));
     obj.insert("total_lines".to_owned(), Value::from(total_lines));
-    obj.insert("user_count".to_owned(), Value::from(user_count));
-    obj.insert("assistant_count".to_owned(), Value::from(assistant_count));
     obj.insert("metadata".to_owned(), Value::Object(metadata));
     Ok(Value::Object(obj))
 }
@@ -927,7 +850,10 @@ fn elide_inner(node: &mut Value, parent_key: Option<&str>) {
             // short ASCII string, so re-walking it could not match anyway.
             let stub = match map.get("data") {
                 Some(Value::String(data))
-                    if !data.is_empty() && is_base64_media(map, parent_key) =>
+                    // Of a sub-agent's pictures only such a stub is stored.
+                    if !data.is_empty()
+                        && !data.starts_with("<elided: ")
+                        && is_base64_media(map, parent_key) =>
                 {
                     Some(media_stub(map, data.chars().count()))
                 }
@@ -1019,15 +945,6 @@ fn path_stem(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_list_subquery_shape_is_the_one_6b_pins() {
-        // Not a join predicate. §6b measured 912ms vs 9ms on the difference.
-        assert_eq!(
-            session_fk_subquery(2),
-            "session_fk IN (SELECT id FROM sessions WHERE project_id IN (?,?))"
-        );
-    }
 
     #[test]
     fn an_aware_timestamp_is_its_instant_and_a_missing_one_is_zero() {
@@ -1202,9 +1119,7 @@ mod compare_tests {
     /// with no messages at all, `-p-two` holds one the first project must not
     /// see.
     ///
-    /// `package_dir` is the REAL package tree, because `crate::pricing::engine`
-    /// reads `data/models.toml` out of it — LAW 2, and the reason the priced
-    /// row below is a real number rather than a fixture's.
+    /// `package_dir` is the real one, so the priced row below has a real price.
     fn seeded(tag: &str) -> (AppState, Scratch) {
         let dir = std::env::temp_dir().join(format!(
             "stax-sesscmp-{tag}-{}-{}",
@@ -1221,9 +1136,16 @@ mod compare_tests {
                  path TEXT, display_name TEXT, first_seen TEXT, last_modified TEXT);
              CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, \
                  session_id TEXT NOT NULL, first_ts TEXT, last_ts TEXT, \
-                 message_count INTEGER NOT NULL DEFAULT 0);
+                 message_count INTEGER NOT NULL DEFAULT 0, \
+                 agent_role TEXT, spawned_by_session_id TEXT);
              CREATE TABLE messages (id INTEGER PRIMARY KEY, session_fk INTEGER NOT NULL, \
                  seq INTEGER NOT NULL, timestamp TEXT, raw_json TEXT);
+             CREATE TABLE usage_events (source_message_fk INTEGER UNIQUE, model TEXT, \
+                 speed TEXT, input_tokens INTEGER, output_tokens INTEGER, \
+                 cache_create_tokens INTEGER, cache_read_tokens INTEGER, \
+                 cache_create_1h_tokens INTEGER);
+             INSERT INTO usage_events VALUES
+                 (3, 'claude-opus-4-8', 'standard', 100, 200, 300, 400, 0);
              INSERT INTO projects (id, provider, slug) VALUES
                  (1, 'claude', '-p-one'), (2, 'claude', '-p-two');
              INSERT INTO sessions (id, project_id, session_id) VALUES
@@ -1431,7 +1353,7 @@ mod compare_tests {
     #[tokio::test]
     async fn the_happy_path_is_the_whole_payload_byte_for_byte() {
         // `cost` is the reference's own answer, not this port's: the same token
-        // bag through the reference `infra.costs.compute_cost` for
+        // bag through the reference's `compute_cost` for
         // `claude-opus-4-8` gives `0.007574999999999999`, trailing bits and all
         // — which is what makes the float a parity assertion rather than a
         // snapshot. The `diff.tokens` key order here is the port's chosen one

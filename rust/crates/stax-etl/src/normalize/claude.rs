@@ -17,12 +17,16 @@
 //! ported exactly, and [`tests`] pins each one, because "the Rust port emits
 //! more rows than Python" is the shape a well-meaning fix takes.
 //!
-//! `raw_extras` stays `NULL` for Claude: `service_tier` is already encoded in
-//! `speed`, and the `message.usage` block is captured verbatim in `raw_json`
-//! upstream.
+//! `raw_extras` stays `NULL` for Claude: the `message.usage` block is captured
+//! verbatim in `raw_json` upstream.
+//!
+//! The event carries the id of its reply, because the same tokens are on every
+//! line of it, and how much of the cache writes was for an hour, which costs
+//! more ([`crate::replies`]).
 
 use super::base::{EventSpec, NormalizeContext, Normalizer, UsageEvent};
-use super::row::{MsgRow, PyRaise, int_or_zero, str_or_empty, truthy};
+use super::row::{MsgRow, PyRaise, as_nonempty_str, int_or_zero, str_or_empty, truthy};
+use crate::replies::Reply;
 
 /// The `claude` normalizer.
 #[derive(Debug, Clone, Copy, Default)]
@@ -54,10 +58,7 @@ impl Normalizer for ClaudeNormalizer {
             return Ok(Vec::new());
         }
 
-        // Exact rate-card membership, not "a rate resolves": the pricers fall
-        // back to a default family, so `get_model_pricing` would never say
-        // `None` and could not distinguish knowing from guessing.
-        let cost_source = ctx.rate_card_or_unknown(&model);
+        let cost_source = ctx.price_source(&model);
 
         // `reasoning_tokens` stays 0. Anthropic thinking blocks ARE billed as
         // output and are already inside `output_tokens`, but `message.usage`
@@ -74,7 +75,12 @@ impl Normalizer for ClaudeNormalizer {
                     cache_create,
                     cost_source,
                 )
-                .model(model),
+                .model(model)
+                .reply(
+                    as_nonempty_str(row.get("raw_json"))
+                        .map(Reply::of)
+                        .unwrap_or_default(),
+                ),
             ),
         ])
     }

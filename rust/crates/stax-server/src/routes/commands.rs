@@ -6,27 +6,17 @@
 //! | `RS-5-057` | `GET` | `/api/commands/daily`    | `/api/commands/daily`    | ported |
 //! | `RS-5-058` | `GET` | `/api/tool-distribution` | `/api/tool-distribution` | ported |
 //!
-//! # The three traps in `_interaction_to_command`
+//! # What a command costs
 //!
-//! 1. **`compute_cost` is called with no `provider`.** The signature defaults to
-//!    `"anthropic"`, so every command row in this endpoint is priced as
-//!    Anthropic regardless of which adapter produced it — a cursor or codex
-//!    interaction bills through the Anthropic pricer here while
-//!    `/api/cost-data`'s aggregator path passes the real provider. That is a
-//!    live divergence *inside Python* and it is inherited verbatim (DIV-067).
-//! 2. **`sum()` over the per-`(model, speed)` costs is Neumaier-compensated**
-//!    (gh-100425). A `+=` chain drifts 1-2 ULP past a few thousand buckets, and
-//!    `cost` is also the default sort key, so the drift can reorder the page.
-//! 3. **`tokens` is a `Counter`, and a `Counter` that never saw a record
-//!    serialises as `{}`** — not as four zeros. [`TokenBag::touched`] is exactly
-//!    that bit, and an interaction with no responses and no tool results hits it.
+//! The replies that answered it, each at its own model's price. A command nobody
+//! answered costs `0`, an integer, where every other cost is a float; and its
+//! `tokens` are `{}`, not four zeros.
 //!
-//! The `_STATS_CACHE` / `_DATASET_CACHE` memos are not ported, for the reason
-//! DIV-055 already records for `routes/data.py`: they are latency devices whose
-//! signature moves the instant ingest writes, so they cannot serve a different
-//! answer — only a faster one.
+//! The prompts of a project are read once and kept, so turning a page or
+//! sorting by another column does not read its messages again.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{RawQuery, State};
@@ -34,11 +24,13 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use rusqlite::Connection;
 use serde_json::{Map, Value};
+use stax_core::prompt::as_typed;
 use stax_etl::pricing::costs::PricingEngine;
 // CPython's `sum()` over floats — one home, in the crate that owns the
 // CPython-numeric ports. This file used to carry a private copy.
 use stax_etl::stats::aggregator::neumaier_sum;
-use stax_etl::stats::enricher::{EnrichedDataset, Interaction, Record, TokenBag};
+use stax_etl::stats::dataset::{Window, load};
+use stax_etl::stats::enricher::{Detail, EnrichedDataset, Interaction, TokenBag};
 
 use crate::currency::active_currency_payload;
 use crate::json::{HandlerResult, HttpError, JsonBody, join_failure, validation_422_field_only};
@@ -121,8 +113,9 @@ fn normalise_filter(raw: Option<&[String]>) -> Option<HashSet<String>> {
 
 // ── GET /api/commands ────────────────────────────────────────────────────────
 
-/// One assembled command row, pre-JSON.
-struct CommandRow {
+/// One prompt and what was done for it, pre-JSON.
+#[derive(Debug, Clone)]
+pub(crate) struct CommandRow {
     interaction_id: String,
     session_id: String,
     timestamp: String,
@@ -148,6 +141,8 @@ async fn get_commands(State(state): State<AppState>, RawQuery(raw): RawQuery) ->
         .map_err(unprocessable)?;
     let sort = query.str_or("sort", "cost").to_owned();
     let order = query.str_or("order", "desc").to_owned();
+    let provider_filter = normalise_filter(query.opt_list("provider").as_deref());
+    let model_filter = normalise_filter(query.opt_list("model").as_deref());
 
     // "Clamp pagination inputs defensively" — note the asymmetry: a too-small
     // limit becomes the DEFAULT (50), not 1.
@@ -164,20 +159,20 @@ async fn get_commands(State(state): State<AppState>, RawQuery(raw): RawQuery) ->
     let reverse = order != "asc";
 
     let worker = state.clone();
-    let built = tokio::task::spawn_blocking(move || build_command_rows(&worker, &path))
-        .await
-        .map_err(|err| join_failure(&err))??;
-
-    let Some(mut commands) = built else {
-        // `if dataset is None:` — the early return has NO `currency` key.
-        let mut obj = Map::new();
-        obj.insert("commands".to_owned(), Value::Array(Vec::new()));
-        obj.insert("total".to_owned(), Value::from(0));
-        obj.insert("offset".to_owned(), Value::from(offset));
-        obj.insert("limit".to_owned(), Value::from(limit));
-        return Ok(JsonBody::ok(Value::Object(obj)));
-    };
-
+    let rows =
+        tokio::task::spawn_blocking(move || command_rows(&worker, &path, provider_filter.as_ref()))
+            .await
+            .map_err(|err| join_failure(&err))??;
+    let mut commands: Vec<&CommandRow> = rows
+        .iter()
+        .filter(|row| {
+            model_filter.as_ref().is_none_or(|wanted| {
+                row.models_used
+                    .iter()
+                    .any(|model| wanted.contains(&model.to_lowercase()))
+            })
+        })
+        .collect();
     sort_commands(&mut commands, &sort, reverse);
 
     let total = commands.len();
@@ -191,15 +186,14 @@ async fn get_commands(State(state): State<AppState>, RawQuery(raw): RawQuery) ->
         .min(total);
     let page = &commands[start..end];
 
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
     // `if rate != 1.0:` — DIV-052 keeps the non-USD leg unreachable, so the
     // conversion loop is not ported rather than ported blind.
 
     let mut obj = Map::new();
     obj.insert(
         "commands".to_owned(),
-        Value::Array(page.iter().map(command_to_json).collect()),
+        Value::Array(page.iter().map(|row| command_to_json(row)).collect()),
     );
     obj.insert("total".to_owned(), Value::from(total));
     obj.insert("offset".to_owned(), Value::from(offset));
@@ -208,43 +202,55 @@ async fn get_commands(State(state): State<AppState>, RawQuery(raw): RawQuery) ->
     Ok(JsonBody::ok(Value::Object(obj)))
 }
 
-/// The blocking body: open, resolve, rebuild the dataset, flatten.
-///
-/// `Ok(None)` is Python's `dataset is None`.
-fn build_command_rows(state: &AppState, path: &str) -> Result<Option<Vec<CommandRow>>, HttpError> {
-    let conn = state
-        .connect()
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    let project_ids = project_ids_for(&conn, path)?;
-    let engine = crate::pricing::engine(&conn, state.package_dir())
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    let built = stax_etl::stats::dataset::build_enriched_dataset(&conn, &project_ids)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    let Some((dataset, _log_dir)) = built else {
-        return Ok(None);
+/// The prompts of a project, of the agents in `provider_filter` only.
+fn command_rows(
+    state: &AppState,
+    path: &str,
+    provider_filter: Option<&HashSet<String>>,
+) -> Result<Arc<Vec<CommandRow>>, HttpError> {
+    let failed = |err: &dyn std::fmt::Display| {
+        HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
     };
-    Ok(Some(
-        dataset
-            .interactions
-            .iter()
-            .map(|ix| interaction_to_command(&dataset, ix, &engine))
-            .collect(),
-    ))
+    let conn = state.connect().map_err(|err| failed(&err))?;
+    let slug = path_name(path);
+    let projects = projects_by_slug(&conn, &slug).map_err(|err| failed(&err))?;
+    if projects.is_empty() {
+        return Err(HttpError::not_found(format!(
+            "Project '{slug}' not found in store — try /api/refresh first"
+        )));
+    }
+    let project_ids: Vec<i64> = projects
+        .into_iter()
+        .filter(|(_, provider)| {
+            provider_filter.is_none_or(|wanted| wanted.contains(&provider.to_lowercase()))
+        })
+        .map(|(id, _)| id)
+        .collect();
+    let engine = crate::pricing::engine(&conn, state.package_dir()).map_err(|err| failed(&err))?;
+    state.stats_memo().prompts(
+        &conn,
+        &project_ids,
+        |err| failed(&err),
+        || {
+            let dataset = load(&conn, &project_ids, Detail::Stats, Window::default())
+                .map_err(|err| failed(&err))?;
+            Ok(dataset
+                .interactions
+                .iter()
+                .map(|ix| interaction_to_command(&dataset, ix, &engine))
+                .collect())
+        },
+    )
 }
 
-/// `_interaction_to_command` — see the module docs for the three traps.
+/// `_interaction_to_command`.
 fn interaction_to_command(
     dataset: &EnrichedDataset,
     ix: &Interaction,
     engine: &PricingEngine,
 ) -> CommandRow {
     let mut tokens = TokenBag::default();
-    // `by_model` is a plain dict keyed `(model, speed)`, so it is
-    // INSERTION-ordered and the compensated sum below walks it in that order.
-    // A `HashMap` would randomise the summation order, which changes the last
-    // ULP of `cost`, which is the default sort key.
-    let mut by_model_order: Vec<(String, String)> = Vec::new();
-    let mut by_model: Vec<TokenBag> = Vec::new();
+    let mut costs: Vec<f64> = Vec::new();
     let mut had_error = false;
     let mut models_used: HashSet<String> = HashSet::new();
 
@@ -258,46 +264,13 @@ fn interaction_to_command(
             had_error = true;
         }
         tokens.add(&record.tokens);
-        // `r.kind == "assistant" and r.model and r.model != "N/A"` — truthiness
-        // on a field that is `None` for every non-assistant record.
-        if record.kind == "assistant"
-            && let Some(model) = model_str(record)
-            && model != "N/A"
-        {
-            models_used.insert(model.clone());
-            let key = (model, record.speed.clone());
-            match by_model_order.iter().position(|existing| existing == &key) {
-                Some(idx) => by_model[idx].add(&record.tokens),
-                None => {
-                    by_model_order.push(key);
-                    let mut bag = TokenBag::default();
-                    bag.add(&record.tokens);
-                    by_model.push(bag);
-                }
-            }
+        if record.is_reply() {
+            models_used.extend(record.model.as_str().map(str::to_owned));
+            costs.push(record.cost(engine).total_cost);
         }
     }
 
-    // TRAP 1: no `provider` argument, so `compute_cost`'s default applies.
-    // TRAP 2: `sum()` over the generator is compensated.
-    // TRAP 4, which the differ found and reading did not: `sum()` over an EMPTY
-    // generator returns the **int** `0`, so a command with no priced assistant
-    // response ships `"cost":0` while every other command ships a float. An
-    // `f64` zero renders `0.0` and diverges on exactly those rows — 6 of the 14
-    // red cases in the first full run, on a project whose user turns are mostly
-    // tool-result-only. `None` here IS Python's int.
-    let cost = (!by_model_order.is_empty()).then(|| {
-        neumaier_sum(
-            by_model_order
-                .iter()
-                .zip(by_model.iter())
-                .map(|((model, speed), bag)| {
-                    engine
-                        .compute_cost(&bag.raw(), model, "anthropic", speed, None)
-                        .total_cost
-                }),
-        )
-    });
+    let cost = (!costs.is_empty()).then(|| neumaier_sum(costs));
 
     let mut models: Vec<String> = models_used.into_iter().collect();
     models.sort();
@@ -305,23 +278,15 @@ fn interaction_to_command(
     let command = dataset.records.get(ix.command);
     CommandRow {
         interaction_id: ix.interaction_id.clone(),
-        session_id: ix.session_id.clone(),
+        session_id: ix.session_id.to_string(),
         timestamp: ix.start_time.clone(),
-        prompt_preview: preview(command.map_or("", |rec| rec.content.as_str()), 200),
+        prompt_preview: preview(&as_typed(command.map_or("", |rec| &rec.content)), 200),
         cost,
         tokens,
         tools_used: i64::try_from(ix.tool_count).unwrap_or(i64::MAX),
         steps: i64::try_from(ix.assistant_steps).unwrap_or(i64::MAX),
         models_used: models,
         had_error,
-    }
-}
-
-/// `rec.model` as a string, or `None` for the falsy cases Python's `and` skips.
-fn model_str(record: &Record) -> Option<String> {
-    match &record.model {
-        Value::String(model) if !model.is_empty() => Some(model.clone()),
-        _ => None,
     }
 }
 
@@ -376,7 +341,7 @@ fn command_to_json(row: &CommandRow) -> Value {
 /// An unknown `sort` falls back to `cost` rather than erroring, and Python's
 /// `reverse=True` keeps the sort STABLE (it does not reverse ties), so the
 /// comparator is inverted rather than the list.
-fn sort_commands(commands: &mut [CommandRow], sort: &str, reverse: bool) {
+fn sort_commands(commands: &mut [&CommandRow], sort: &str, reverse: bool) {
     // `tokens` sums `c["tokens"].values()` — the SERIALISED dict, so a present
     // `reasoning` key is counted too and an untouched bag sums to 0.
     fn token_total(bag: TokenBag) -> i64 {
@@ -403,7 +368,7 @@ fn sort_commands(commands: &mut [CommandRow], sort: &str, reverse: bool) {
     if reverse {
         commands.sort_by(|a, b| compare(b, a));
     } else {
-        commands.sort_by(compare);
+        commands.sort_by(|a, b| compare(a, b));
     }
 }
 
@@ -569,11 +534,6 @@ fn tool_distribution(
     }
     let project_ids: Vec<i64> = rows.into_iter().map(|(id, _)| id).collect();
 
-    // The primed price-book engine, not `default_engine`'s manifest — see the
-    // note in `routes/data.rs::compute_stats`. Nothing this route *returns* is
-    // priced, but the sweep it runs is the same one `/api/stats` runs, and two
-    // callers of one pipeline pricing from two rate sources is how that gap
-    // survives a fix to only one of them.
     let engine = crate::pricing::engine(&conn, state.package_dir())
         .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
     // The THIRD consumer of DIV-055's shared entry — `commands.py` line 311.
@@ -596,14 +556,8 @@ fn tool_distribution(
         },
         |err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         |tz_offset| {
-            stax_etl::stats::dataset::get_project_stats_with(
-                &conn,
-                &project_ids,
-                tz_offset,
-                &engine,
-            )
-            .map(|(_messages, stats)| stats)
-            .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+            stax_etl::stats::dataset::project_stats(&conn, &project_ids, tz_offset, &engine)
+                .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
         },
     )?;
     drop(conn);
@@ -611,8 +565,8 @@ fn tool_distribution(
     let ui = stats.get("user_interactions");
 
     if let Some(filter) = model_filter {
-        // Recompute from `command_details` so a filtered count is built from
-        // the same non-interruption rows the canonical distribution is.
+        // Recompute from `command_details`, so a filtered count is built from the
+        // same rows the canonical distribution is.
         let details = ui
             .and_then(|value| value.get("command_details"))
             .and_then(Value::as_array);
@@ -624,9 +578,6 @@ fn tool_distribution(
             let Some(detail) = detail.as_object() else {
                 continue;
             };
-            if truthy(detail.get("is_interruption")) {
-                continue;
-            }
             // `(d.get("model") or "").lower()` — a missing or null model is the
             // empty string, which only matches a filter that contains `""`.
             let model = detail
@@ -679,18 +630,6 @@ fn empty_distribution() -> JsonBody {
     JsonBody::ok(Value::Object(obj))
 }
 
-/// Python truthiness for an optional JSON value.
-fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(o)) => !o.is_empty(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,7 +653,8 @@ mod tests {
     fn a_descending_sort_stays_stable_across_ties() {
         // Python's `reverse=True` does NOT reverse equal elements; the two
         // $1.00 rows must come out in their original order.
-        let mut rows = vec![row(1.0, 0, "a"), row(2.0, 0, "b"), row(1.0, 0, "c")];
+        let rows = [row(1.0, 0, "a"), row(2.0, 0, "b"), row(1.0, 0, "c")];
+        let mut rows: Vec<&CommandRow> = rows.iter().collect();
         sort_commands(&mut rows, "cost", true);
         let ids: Vec<&str> = rows.iter().map(|r| r.timestamp.as_str()).collect();
         assert_eq!(ids, vec!["b", "a", "c"]);
@@ -722,7 +662,8 @@ mod tests {
 
     #[test]
     fn an_unknown_sort_key_falls_back_to_cost() {
-        let mut rows = vec![row(1.0, 9, "a"), row(2.0, 1, "b")];
+        let rows = [row(1.0, 9, "a"), row(2.0, 1, "b")];
+        let mut rows: Vec<&CommandRow> = rows.iter().collect();
         sort_commands(&mut rows, "nonsense", true);
         assert_eq!(rows[0].timestamp, "b");
     }

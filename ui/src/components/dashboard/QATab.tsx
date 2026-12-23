@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   IconSearch,
   IconRefresh,
@@ -139,7 +139,7 @@ export default function QATab({ projectName }: QATabProps) {
   const [page, setPage] = useState(1)
   const [sortMode, setSortMode] = useState<SortMode>('recent')
   const [resolutionFilter, setResolutionFilter] = useState<ResolutionFilter>('all')
-  const [reindexing, setReindexing] = useState(false)
+  const queryClient = useQueryClient()
 
   useEffect(() => {
     setPage(1)
@@ -157,14 +157,10 @@ export default function QATab({ projectName }: QATabProps) {
       }),
   })
 
-  const handleReindex = async () => {
-    setReindexing(true)
-    try {
-      await reindexQA()
-    } finally {
-      setReindexing(false)
-    }
-  }
+  const reindex = useMutation({
+    mutationFn: reindexQA,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['qa-list'] }),
+  })
 
   const pairs = data?.results ?? []
   const sortedPairs = sortQAPairs(pairs, sortMode)
@@ -221,15 +217,18 @@ export default function QATab({ projectName }: QATabProps) {
           </div>
 
           <button
-            onClick={handleReindex}
-            disabled={reindexing}
+            onClick={() => reindex.mutate()}
+            disabled={reindex.isPending}
             className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-gray-600 dark:text-gray-400 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-md hover:text-gray-800 dark:hover:text-gray-200 hover:border-gray-300 dark:hover:border-gray-600 disabled:opacity-50 transition-colors"
-            title="Reindex Q&A"
+            title="Look for questions in every session again"
           >
-            <IconRefresh size={14} className={reindexing ? 'animate-spin' : ''} />
-            Reindex
+            <IconRefresh size={14} className={reindex.isPending ? 'animate-spin' : ''} />
+            {reindex.isPending ? 'Reindexing...' : 'Reindex'}
           </button>
         </div>
+        {reindex.isError && (
+          <p className="mt-2 text-xs text-red-500">{reindex.error.message}</p>
+        )}
 
         {data && (
           <p className="mt-2 text-xs text-gray-500">
@@ -249,7 +248,7 @@ export default function QATab({ projectName }: QATabProps) {
             description={
               search
                 ? `No pairs match "${search}". Try a different filter.`
-                : 'No Q&A pairs have been extracted for this project yet.'
+                : 'Questions are not collected on their own. Press Reindex to look for them in every session.'
             }
           />
         )}

@@ -31,10 +31,8 @@
 //!    otherwise the most recent `model_change` does. A **resumed** read must
 //!    therefore know about `model_change` events *before* its watermark or every
 //!    record past the resume floor is stamped `hermes-unknown` and the
-//!    normalizer drops it as unpriceable. [`scan_for_model`] is that pre-scan —
-//!    the same failure mode `codex::model_before_offset` and
-//!    [`crate::openclaw::scan_for_model`] exist to prevent, arrived at
-//!    independently three times in the Python originals.
+//!    normalizer drops it as unpriceable. [`scan_for_model`] is that pre-scan,
+//!    as in [`crate::openclaw::scan_for_model`].
 //!
 //! `seq` is the byte offset of each line start, so a resumed read is a `seek`.
 //!

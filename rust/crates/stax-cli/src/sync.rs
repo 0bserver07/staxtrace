@@ -57,17 +57,16 @@ pub enum SyncVerb {
 /// `sync init`'s flags.
 #[derive(Debug, Args)]
 pub struct SyncInitArgs {
-    /// Sync destination: s3://my-bucket[/prefix] for any S3-compatible store,
-    /// or ssh://[user@]host[:port]/abs/path to sync between machines you own
-    /// with no bucket at all
+    /// Where to sync: ssh://[user@]host[:port]/abs/path, a folder on a machine
+    /// you can reach
     #[arg(long = "bucket", value_name = "BUCKET_URL")]
     pub bucket_url: String,
     /// Custom object-store endpoint URL (set it for non-default storage
     /// providers)
     #[arg(long = "endpoint", value_name = "ENDPOINT_URL")]
     pub endpoint_url: Option<String>,
-    /// Replace an existing sync key on this device (destroys access to data
-    /// encrypted under the old key — back it up first)
+    /// Replace this machine's key. What was encrypted with the old one can't be
+    /// read without it, so save that first.
     #[arg(long, default_value_t = false)]
     pub force: bool,
 }
@@ -80,9 +79,13 @@ pub struct SyncJsonArgs {
     pub as_json: bool,
 }
 
-/// `_SYNC_INSTALL_HINT`.
-const SYNC_INSTALL_HINT: &str = "  This command needs optional dependencies that aren't installed.\n\
-                                 \x20 Install them with:  pip install 'stackunderflow[sync]'";
+/// `_SYNC_INSTALL_HINT`, rewritten for the binary.
+///
+/// The Python reference said `pip install 'stackunderflow[sync]'`. That never
+/// helped a Rust build (the missing piece is an S3 client this binary does not
+/// carry), and this project publishes nothing on PyPI.
+const SYNC_INSTALL_HINT: &str = "  This build syncs only to ssh:// destinations (it has no S3 client).\n\
+                                 \x20 Point sync at ssh://host/path instead: see `stax sync init --help`.";
 
 /// `_sync_missing_deps(need_bucket=…, bucket_url=…)`.
 ///
@@ -164,7 +167,7 @@ fn run_status(store_path: &std::path::Path, as_json: bool) -> Result<()> {
 
     if !state.enabled {
         println!("  Sync: off (no key on this device).");
-        println!("  Enable with: stax sync init --bucket s3://your-bucket");
+        println!("  Enable with: stax sync init --bucket ssh://you@host/abs/path");
         return Ok(());
     }
 
@@ -206,7 +209,7 @@ fn show(value: Option<&str>) -> &str {
 }
 
 const NOT_CONFIGURED: &str =
-    "  Sync is not configured. Run: stax sync init --bucket s3://your-bucket";
+    "  Sync is not configured. Run: stax sync init --bucket ssh://you@host/abs/path";
 
 fn run_push(store_path: &std::path::Path, state_dir: &std::path::Path) -> Result<()> {
     let conn = runner::open_store(store_path)?;
@@ -311,15 +314,12 @@ fn run_init(
 
     // Validate the destination HERE so a typo fails at `init` rather than at
     // the first `push`, by which point a key has been generated and shown.
-    let scheme = bucket::scheme_of(&args.bucket_url);
-    if !bucket::SUPPORTED_SCHEMES.contains(&scheme.as_str()) {
+    if bucket::scheme_of(&args.bucket_url) != "ssh" {
         println!("  Unsupported sync destination: {}", args.bucket_url);
-        println!("  Expected s3://bucket[/prefix] or ssh://[user@]host[:port]/abs/path");
+        println!("  Expected ssh://[user@]host[:port]/abs/path");
         exit_1();
     }
-    if scheme == "ssh"
-        && let Err(message) = ssh_store::parse_ssh_url(&args.bucket_url)
-    {
+    if let Err(message) = ssh_store::parse_ssh_url(&args.bucket_url) {
         println!("  Invalid ssh destination: {message}");
         exit_1();
     }
@@ -385,8 +385,16 @@ fn print_init_banner(
         "  Save the key below in your password manager NOW. To read this data on\n  \
          another device, copy the SAME key there — devices must share one key.\n"
     );
-    println!("  Key (store securely — shown once):");
-    println!("    {}", identity.secret);
+    // L13 of the 2026-11-13 review: when an agent (or a log) captures this
+    // output, a printed key is copied into a transcript, then the store, its
+    // backups and the model provider. Only a terminal gets the key itself.
+    if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        println!("  Key (store securely — shown once):");
+        println!("    {}", identity.secret);
+    } else {
+        println!("  Key: not printed, because this output is not a terminal. It is in the");
+        println!("  key file below; copy it into your password manager from there.");
+    }
     println!();
     println!("  Fingerprint: {}", identity.fingerprint);
     println!("  Device:      {device_uuid}");
@@ -406,8 +414,12 @@ mod tests {
     fn the_install_hint_is_two_lines_with_the_references_indentation() {
         assert_eq!(
             SYNC_INSTALL_HINT,
-            "  This command needs optional dependencies that aren't installed.\n  \
-             Install them with:  pip install 'stackunderflow[sync]'"
+            "  This build syncs only to ssh:// destinations (it has no S3 client).\n  \
+             Point sync at ssh://host/path instead: see `stax sync init --help`."
+        );
+        assert!(
+            !SYNC_INSTALL_HINT.contains("pip install"),
+            "never point users at a PyPI name we do not hold"
         );
     }
 

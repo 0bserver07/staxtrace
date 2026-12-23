@@ -163,15 +163,9 @@ fn build_export(
     let conn = state
         .connect()
         .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    // LAW 2 / DIV-056: the running server prices from the primed `price_book`,
-    // never from the manifest-only `default_engine()`. A 2% gap hides here and
-    // no test on an unprimed store can see it.
-    let engine = crate::pricing::engine(&conn, state.package_dir())
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
 
     run_export(
         &conn,
-        &engine,
         format,
         period,
         provider,
@@ -207,7 +201,7 @@ fn download_response(export: &Export) -> Response {
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_DISPOSITION,
-        // A filename is `stackunderflow-export-<period>-<date>.<fmt>` — ASCII by
+        // A filename is `staxtrace-export-<period>-<date>.<fmt>` — ASCII by
         // construction — so this cannot fail; an unexpected byte drops the
         // header rather than 500-ing a report.
         HeaderValue::from_str(&disposition).unwrap_or_else(|_| HeaderValue::from_static("")),
@@ -285,7 +279,7 @@ mod tests {
         let csv = download_response(&Export {
             text: "a,b\n".to_owned(),
             content_type: "text/csv",
-            filename: "stackunderflow-export-all-2026-07-31.csv".to_owned(),
+            filename: "staxtrace-export-all-2026-07-31.csv".to_owned(),
         });
         assert_eq!(
             csv.headers()
@@ -296,7 +290,7 @@ mod tests {
         let json = download_response(&Export {
             text: "{}".to_owned(),
             content_type: "application/json",
-            filename: "stackunderflow-export-all-2026-07-31.json".to_owned(),
+            filename: "staxtrace-export-all-2026-07-31.json".to_owned(),
         });
         assert_eq!(
             json.headers()

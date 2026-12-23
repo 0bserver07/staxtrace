@@ -20,7 +20,7 @@ hero:
 ## Quick start
 
 ```bash
-pip install stackunderflow
+brew install 0bserver07/tap/staxtrace
 stax init
 ```
 

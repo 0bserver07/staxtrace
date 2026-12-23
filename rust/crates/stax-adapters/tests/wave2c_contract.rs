@@ -275,14 +275,13 @@ fn hermes_satisfies_the_adapter_contract() {
 // ── the registry-wide invariants ─────────────────────────────────────────────
 
 #[test]
-fn the_registry_carries_all_twenty_providers() {
+fn the_registry_carries_every_provider() {
     let names = stax_adapters::registered_names();
     assert_eq!(
         names,
         stax_adapters::registry::PYTHON_WALK_ORDER.to_vec(),
         "the registry must be Python's module walk, exactly"
     );
-    assert_eq!(names.len(), 20, "20/20");
     for provider in ["codeium", "cursor-agent", "hermes"] {
         assert!(
             names.iter().any(|name| name == provider),
@@ -292,8 +291,8 @@ fn the_registry_carries_all_twenty_providers() {
 }
 
 #[test]
-fn all_twenty_survive_an_empty_machine() {
-    // The registry's whole point: one machine can carry all twenty providers and
+fn every_provider_survives_an_empty_machine() {
+    // The registry's whole point: one machine can carry every provider and
     // pay nothing for the ones it does not have installed. Calling `enumerate()`
     // on the live environment must therefore never panic, never block, and never
     // write — on this box most of these roots do not exist.

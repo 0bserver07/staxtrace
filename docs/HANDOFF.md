@@ -294,7 +294,7 @@ node --test tests/services/*.test.ts      # 168 tests
 4. `stackunderflow/data/models.toml` + `infra/model_manifest.py` + `tests/python-legacy: infra/test_pricing_invariants.py` — the pricing contract and its gates
 5. `python-legacy: reports/forks.py` + `reports/anomaly.py` — fork economics; the pattern for campaign #6
 6. `python-legacy: hooks/inject.py` + `_install.py` — the base campaign #5 builds on
-7. `docs/specs/etl-architecture.md` + `docs/specs/session-schema-v1.md` — pipeline + schema contracts
+7. `docs/specs/etl-architecture.md` + `docs/store.md` — pipeline + schema contracts
 8. `python-legacy: etl/backfill.py` + `watcher.py` + `lock.py` — the ingest spine
 9. `stackunderflow/store/migrations/` — v018 → v026 headers document each feature's rationale
 10. `docs/campaigns/{cost-audit,ui-perf-audit}.md` — what the June audits found and what remains
@@ -342,4 +342,4 @@ node --test tests/services/*.test.ts      # 168 tests
 
 ---
 
-That's the picture. Paths are relative to `/Users/yadkonrad/dev_dev/year26/jan26/staxtrace/`. Welcome — read the campaign doc before writing code.
+That's the picture. Paths are relative to `/Users/developer/dev_dev/year26/jan26/staxtrace/`. Welcome — read the campaign doc before writing code.

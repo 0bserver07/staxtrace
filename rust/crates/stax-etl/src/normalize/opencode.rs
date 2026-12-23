@@ -42,7 +42,7 @@ impl Normalizer for OpenCodeNormalizer {
             empty if empty.is_empty() => DEFAULT_MODEL.to_string(),
             model => model,
         };
-        let cost_source = ctx.rate_card_or_unknown(&model);
+        let cost_source = ctx.price_source(&model);
 
         Ok(vec![
             self.build_event(
@@ -75,6 +75,7 @@ fn canonical_tokens(row: &MsgRow) -> Result<Tokens, PyRaise> {
             output: safe_int(raw.get("output"))? + safe_int(raw.get("reasoning"))?,
             cache_read: safe_int(cache.and_then(|c| c.get("read")))?,
             cache_creation: safe_int(cache.and_then(|c| c.get("write")))?,
+            ..Tokens::default()
         });
     }
     Ok(Tokens {
@@ -82,6 +83,7 @@ fn canonical_tokens(row: &MsgRow) -> Result<Tokens, PyRaise> {
         output: int_or_zero(row, "output_tokens")?,
         cache_read: int_or_zero(row, "cache_read_tokens")?,
         cache_creation: int_or_zero(row, "cache_create_tokens")?,
+        ..Tokens::default()
     })
 }
 

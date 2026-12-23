@@ -39,6 +39,8 @@ use stax_memory::pyjson as mempyjson;
 use stax_reports::context_replay::{empty_context, reconstruct_context};
 
 use crate::click::Output;
+use crate::clickx::usage_error;
+use crate::project_name;
 use crate::reports::open_store;
 
 /// `stax context-replay`.
@@ -48,25 +50,19 @@ pub struct ContextReplayArgs {
     #[arg(value_name = "SESSION_ID", allow_hyphen_values = true)]
     pub session_id: String,
     /// seq cutoff (inclusive). Omit for the whole session's context.
-    ///
-    /// [`PyInt`] and `allow_hyphen_values`, as `memory`'s numeric options carry:
-    /// Click's `type=int` is `int(value)`, which takes `' 5'`, `1_000`, `٧` and
-    /// a bignum, and its parser pops the next token whatever it looks like — so
-    /// `--at -1` is an exit-0 invocation on the reference and was an exit-2
-    /// parse rejection here until this attribute landed.
     #[arg(long = "at", value_name = "AT", value_parser = crate::memory::py_int,
           allow_hyphen_values = true)]
     pub at_seq: Option<PyInt>,
-    /// Project slug to fence to. A session in another project is treated as
-    /// out-of-scope (empty-but-valid).
+    /// Answer only if the session is in this project, by the name the reports
+    /// show or its folder. The answer is empty for another one's.
     #[arg(long = "project", value_name = "PROJECT", allow_hyphen_values = true)]
     pub project: Option<String>,
     /// Cap on the number of events returned (earliest first, in seq order).
     #[arg(long = "limit", value_name = "LIMIT", default_value_t = PyInt::from(100),
           value_parser = crate::memory::py_int, allow_hyphen_values = true)]
     pub limit: PyInt,
-    /// Token budget for --json results: events are kept in order until ~this
-    /// many estimated tokens are used. Pass 0 to disable.
+    /// How many tokens the JSON may take, by estimate: the events after that are
+    /// left out. 0 for no limit.
     #[arg(long = "context-budget", value_name = "CONTEXT_BUDGET",
           value_parser = crate::memory::py_int, allow_hyphen_values = true)]
     pub context_budget: Option<PyInt>,
@@ -87,12 +83,16 @@ pub struct ContextReplayArgs {
 /// reference's docstring states outright.
 pub fn run_context_replay(args: &ContextReplayArgs) -> Result<Output> {
     let conn = open_store()?;
+    let project = match project_name::given(&conn, args.project.as_deref()) {
+        Ok(project) => project,
+        Err(why) => return Ok(usage_error("context-replay", "[OPTIONS] SESSION_ID", &why)),
+    };
     let at_seq = args.at_seq.as_ref().map(PyInt::saturating_i64);
     let mut result = reconstruct_context(&conn, &args.session_id, at_seq);
     // `if project and not _session_in_project(...)` — Python truthiness, so
     // `--project ''` skips the fence entirely (the twice-proven `--project ''`
     // class, DIV-236's shape).
-    if let Some(project) = args.project.as_deref().filter(|slug| !slug.is_empty())
+    if let Some(project) = project.as_deref().filter(|slug| !slug.is_empty())
         && !session_in_project(&conn, &args.session_id, project)
     {
         result = empty_context(

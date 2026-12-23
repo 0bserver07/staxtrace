@@ -244,6 +244,7 @@ fn run_captured(label: &str, cmd: &mut Command) -> Result<Captured, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .current_dir(super::NEUTRAL_CWD)
         .spawn()
         .map_err(|e| format!("{label} failed to start: {e}"))?;
     let stdout = drain(child.stdout.take());

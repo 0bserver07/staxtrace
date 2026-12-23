@@ -93,7 +93,7 @@ fn refresh_from_events(conn: &Connection, since_event_id: i64, max_id: i64) -> R
             p.display_name,
             MIN(e.ts),
             MAX(e.ts),
-            COUNT(*),
+            SUM(e.calls),
             COUNT(DISTINCT e.session_id),
             SUM(e.input_tokens),
             SUM(e.output_tokens),
@@ -112,6 +112,21 @@ fn refresh_from_events(conn: &Connection, since_event_id: i64, max_id: i64) -> R
         rusqlite::params![since_event_id, max_id],
     )?;
     Ok(affected)
+}
+
+/// The messages, tokens and dollars of every row again, from the events.
+pub(super) fn recount_from_events(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "UPDATE project_mart SET (total_messages, total_input_tokens, total_output_tokens, \
+                                  total_cache_read, total_cache_create, total_cost_usd) = ( \
+           SELECT COALESCE(SUM(calls), 0), \
+                  COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), \
+                  COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_create_tokens), 0), \
+                  COALESCE(SUM(cost_usd), 0.0) \
+             FROM usage_events e WHERE e.project_id = project_mart.project_id)",
+        [],
+    )?;
+    Ok(())
 }
 
 /// `project._seed_uncovered_projects` — a zero-cost row for every uncovered

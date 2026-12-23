@@ -56,7 +56,7 @@
 # so the rows are stable today. Same property as `CD-prov-week`.
 
 # ── the state row this file needs first (integrator strips it) ───────────────
-P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 
 # ── GET /api/benchmark — the happy path ─────────────────────────────────────
 # The default `period=all`, project-scoped. Proves the whole envelope:
@@ -132,7 +132,7 @@ BM-intent-unknown   | GET | /api/benchmark?intent=nosuchintent | -
 # `Path(log_path).name` as a slug, and an unknown one yields `[]`, which
 # `_load_facts` reads as "no sessions". `routes/cost.py`'s resolver raises a 404
 # on the same input. The asymmetry is real and this pair measures both sides.
-BM-log-path-known   | GET | /api/benchmark?log_path=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+BM-log-path-known   | GET | /api/benchmark?log_path=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 BM-log-path-unknown | GET | /api/benchmark?log_path=/nope/-no-such-project-anywhere | -
 
 # An EMPTY `?log_path=` is falsy, so it falls back to `deps.current_log_path`

@@ -542,7 +542,7 @@ one place a later landing would move a row is §3.5's `/api/stats` line, which
 ruling 5 authorises changing.
 
 All rows below are quoted from `rust/PERF.md`, which carries the exact command
-for each (§5: *a number without a command is not a number*). **Host:** tmos-hq,
+for each (§5: *a number without a command is not a number*). **Host:** user-hq,
 i7-6700K @ 4.00 GHz, 8 threads, 46 GiB, Linux 5.4.0-216, rustc/cargo 1.97.1,
 CPython 3.12.13. **Method:** `hyperfine 1.20.0 --warmup 3 --min-runs 20`, page
 cache warm, Rust `--release` (`lto = true`, `codegen-units = 1`), medians.

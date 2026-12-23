@@ -109,7 +109,10 @@ pub struct Spec {
 /// verbatim and `cfg set`'s "Valid:" list sorts it.
 pub const SPECS: &[Spec] = &[
     spec("port", Some("PORT"), Default::Int(8081)),
-    spec("host", Some("HOST"), Default::Str("127.0.0.1")),
+    // `STAX_HOST`, not the reference's bare `HOST`: dev setups export
+    // `HOST=0.0.0.0` for other servers, and inheriting it exposed every
+    // transcript to the network (M3 of the 2026-11-13 review).
+    spec("host", Some("STAX_HOST"), Default::Str("127.0.0.1")),
     spec("auto_browser", Some("AUTO_BROWSER"), Default::Bool(true)),
     spec(
         "max_date_range_days",
@@ -129,7 +132,7 @@ pub const SPECS: &[Spec] = &[
     ),
     Spec {
         key: "currency",
-        env: Some("STACKUNDERFLOW_CURRENCY"),
+        env: Some("STAXTRACE_CURRENCY"),
         default: Default::Str("USD"),
         validated: true,
     },
@@ -146,32 +149,32 @@ pub const SPECS: &[Spec] = &[
     ),
     spec(
         "discovery_budget_tokens",
-        Some("STACKUNDERFLOW_DISCOVERY_BUDGET_TOKENS"),
+        Some("STAXTRACE_DISCOVERY_BUDGET_TOKENS"),
         Default::Int(2000),
     ),
     spec(
         "discovery_rank_weights",
-        Some("STACKUNDERFLOW_DISCOVERY_RANK_WEIGHTS"),
+        Some("STAXTRACE_DISCOVERY_RANK_WEIGHTS"),
         Default::Str("0.5,0.2,0.3"),
     ),
     spec(
         "proactive_enabled",
-        Some("STACKUNDERFLOW_PROACTIVE_ENABLED"),
+        Some("STAXTRACE_PROACTIVE_ENABLED"),
         Default::Bool(false),
     ),
     spec(
         "proactive_types",
-        Some("STACKUNDERFLOW_PROACTIVE_TYPES"),
+        Some("STAXTRACE_PROACTIVE_TYPES"),
         Default::Str("command-cluster,file-risk"),
     ),
     spec(
         "proactive_max_per_session",
-        Some("STACKUNDERFLOW_PROACTIVE_MAX_PER_SESSION"),
+        Some("STAXTRACE_PROACTIVE_MAX_PER_SESSION"),
         Default::Int(3),
     ),
     spec(
         "proactive_cooldown_hours",
-        Some("STACKUNDERFLOW_PROACTIVE_COOLDOWN_HOURS"),
+        Some("STAXTRACE_PROACTIVE_COOLDOWN_HOURS"),
         Default::Int(24),
     ),
     spec("proactive_dismiss_suppress_after", None, Default::Int(3)),
@@ -332,7 +335,7 @@ pub struct ProcessEnv;
 
 impl Env for ProcessEnv {
     fn get(&self, name: &str) -> Option<String> {
-        std::env::var(name).ok()
+        stax_core::settings::env_named(name)
     }
 }
 
@@ -402,26 +405,17 @@ pub fn get(key: &str, config: &ConfigFile, env: &dyn Env) -> Option<Value> {
     spec_of(key).map(|spec| resolve(spec, config, env))
 }
 
-/// `settings._validate_currency` — the one validator in the model.
+/// Dollars, whichever way they are written: there are no exchange rates here to
+/// show anything else.
 ///
 /// # Errors
-/// The verbatim `ValueError` message, which `cfg set` re-raises as a
-/// `BadParameter` on `VALUE`.
+/// What `cfg set` says about any other value.
 pub fn validate_currency(value: &Value) -> Result<Value, String> {
-    const MESSAGE: &str = "currency must be a 3-letter ISO 4217 code (e.g. USD, EUR, GBP)";
-    let Value::Str(text) = value else {
-        return Err(MESSAGE.to_owned());
-    };
-    // `value.strip().upper()` then `^[A-Z]{3}$`. `str.upper()` is full Unicode
-    // case mapping, so the ASCII-only regex rejects anything that is not three
-    // ASCII letters after folding — `.to_uppercase()` is the faithful call and
-    // the length test below is on the folded form, exactly as Python's is.
-    let code: String = text.trim_matches(is_py_space).to_uppercase();
-    let ascii_upper = code.len() == 3 && code.chars().all(|ch| ch.is_ascii_uppercase());
-    if ascii_upper {
-        Ok(Value::Str(code))
-    } else {
-        Err(MESSAGE.to_owned())
+    match value {
+        Value::Str(text) if text.trim_matches(is_py_space).eq_ignore_ascii_case("USD") => {
+            Ok(Value::Str("USD".to_owned()))
+        }
+        _ => Err("costs are shown in US dollars; no other currency is available".to_owned()),
     }
 }
 
@@ -599,7 +593,7 @@ mod tests {
     fn an_empty_env_value_still_counts_as_set() {
         // `os.getenv(env) is not None` — `""` is not None, so the env leg wins
         // and `_cast("")` runs. For `host` that yields the empty string.
-        let env = MapEnv(vec![("HOST".into(), String::new())]);
+        let env = MapEnv(vec![("STAX_HOST".into(), String::new())]);
         assert_eq!(get("host", &empty(), &env), Some(Value::Str(String::new())));
         assert_eq!(
             source_of(spec_of("host").unwrap(), &empty(), &env),
@@ -668,20 +662,20 @@ mod tests {
     }
 
     #[test]
-    fn currency_validation_matches_the_reference_message() {
-        assert_eq!(
-            validate_currency(&Value::Str("eur".into())),
-            Ok(Value::Str("EUR".into()))
-        );
-        assert_eq!(
-            validate_currency(&Value::Str("  gbp  ".into())),
-            Ok(Value::Str("GBP".into()))
-        );
-        let expected =
-            Err("currency must be a 3-letter ISO 4217 code (e.g. USD, EUR, GBP)".to_owned());
-        assert_eq!(validate_currency(&Value::Str("zz".into())), expected);
-        assert_eq!(validate_currency(&Value::Str("EUROS".into())), expected);
-        assert_eq!(validate_currency(&Value::Int(3)), expected);
+    fn only_dollars_can_be_chosen() {
+        let usd = Ok(Value::Str("USD".into()));
+        assert_eq!(validate_currency(&Value::Str("  usd ".into())), usd);
+        for other in [
+            Value::Str("GBP".into()),
+            Value::Str("zz".into()),
+            Value::Int(3),
+        ] {
+            assert!(
+                validate_currency(&other)
+                    .unwrap_err()
+                    .contains("US dollars")
+            );
+        }
     }
 
     #[test]

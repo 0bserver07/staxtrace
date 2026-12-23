@@ -1,48 +1,20 @@
-//! Port of `python-legacy: etl/watcher.py` — the live-tail path.
+//! Reading sessions while they are written.
 //!
 //! On any change under a registered adapter's roots:
 //!
 //! 1. find which adapter owns the changed path,
-//! 2. enumerate that adapter and filter to the refs whose `file_path` changed,
-//! 3. [`crate::ingest::ingest_file`] each match from its `ingest_log` watermark,
-//! 4. run the provider's normalizer over any messages that still lack an event,
-//! 5. `refresh_all_marts`,
-//! 6. embed newly-indexed messages (wave 6 — see [`embed_new_messages`]).
+//! 2. ask it for the sessions kept in the changed files,
+//! 3. [`crate::ingest::ingest_file`] each of them from its `ingest_log` watermark,
+//! 4. `refresh_all_marts`.
 //!
-//! Every step is fenced. The watcher is on the read-side critical path: a single
-//! poisoned record must not stop the pipeline, and the daemon thread must not
-//! die.
+//! Every step is fenced: a single bad record must not stop the pipeline, and the
+//! thread must not die.
 //!
-//! # `watchfiles` → `notify`
+//! The operating system's file events come through `notify`. A burst of them is
+//! one cycle ([`Debouncer`]), and a cycle is followed by a rest ([`rest_after`]).
 //!
-//! Python uses `watchfiles`, which *is* `notify` with a Python wrapper — the
-//! same inotify/FSEvents/ReadDirectoryChangesW backends. What the wrapper adds
-//! is debouncing and a `stop_event`, and both are reproduced here rather than
-//! assumed:
-//!
-//! * **`debounce=200ms`** — "maximum time to group changes over before
-//!   yielding them". [`Debouncer`] opens a 200 ms window on the first event of a
-//!   burst and dispatches everything collected when it closes, so the five-line
-//!   flush an active session makes is one cycle, not five.
-//! * **`step=50ms`** — `watchfiles`' inner poll granularity, which is also how
-//!   often it can notice `stop_event`. Here it is the `recv_timeout` used while
-//!   a window is open and while idling, so `stop()` is honoured within one step.
-//! * **`rust_timeout=1000, yield_on_timeout=False`** — the wake-up that lets
-//!   the loop re-check `stop_event` without yielding a spurious empty batch. A
-//!   `recv_timeout` loop has that property by construction.
-//!
-//! The 200 ms sits inside the spec's 400 ms end-to-end budget by design; the
-//! measurement that proves it is in `PERF.md`, taken with the harness binary.
-//!
-//! # `watch_paths` filtering
-//!
-//! Python filters the roots to those that `exists()`, because `watchfiles`
-//! *warns and exits* when handed a missing root — taking the whole daemon thread
-//! with it. Adapters return canonical roots uniformly and on a fresh machine
-//! most are absent, so this is the difference between a watcher and no watcher.
-//! `notify::Watcher::watch` returns an `Err` on a missing path instead of
-//! killing the thread, but the filter is ported anyway: it is what keeps the
-//! *count* in the startup line honest.
+//! Agents are installed after staxtrace too, so the folders to watch are looked
+//! for again every [`LOOK_AGAIN`].
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -55,8 +27,9 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 use stax_adapters::base::{SessionRef, SourceAdapter, SourceKind};
 
-use super::{Clock, writer};
-use crate::normalize::{self, MsgRow, NormalizeContext, Normalizer};
+use super::lock::{self, Doing, LockHandle};
+use super::{Clock, Progress, writer};
+use crate::normalize::NormalizeContext;
 
 /// `DEFAULT_DEBOUNCE_MS` — the spec's "coalesces JSONL append bursts from active
 /// sessions": short enough to feel live, long enough to absorb a session that
@@ -66,6 +39,24 @@ pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(200);
 /// `DEFAULT_POLL_INTERVAL_MS` — `watchfiles`' inner step, and here the
 /// `recv_timeout` granularity that bounds how long `stop()` takes to land.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How often to look whether an agent's folder has appeared or gone.
+const LOOK_AGAIN: Duration = Duration::from_secs(60);
+
+/// How often the lock file says how far the reading is.
+const SAY_AGAIN: Duration = Duration::from_millis(500);
+
+/// The longest [`rest_after`] one cycle.
+const MAX_REST: Duration = Duration::from_secs(300);
+
+/// How long to wait after a cycle that took `cycle`.
+///
+/// An open session appends all day, and each append is a change. Without a rest
+/// a large project's cycles run back to back and one resident keeps a core and
+/// the disk busy. See [`super::REST`].
+fn rest_after(cycle: Duration) -> Duration {
+    (cycle * super::REST).min(MAX_REST)
+}
 
 /// Returned by [`start_watcher`]. Call [`WatcherHandle::stop`] to halt cleanly.
 pub struct WatcherHandle {
@@ -117,30 +108,62 @@ pub fn watch_paths_for(adapter: &dyn SourceAdapter) -> Vec<PathBuf> {
         .collect()
 }
 
-/// `_adapter_for_path` — the adapter whose roots cover `changed`.
-///
-/// Match by string prefix on the *resolved* path so symlink-equivalent paths
-/// still match. Returns the first hit; adapter roots don't overlap in the
-/// default-on registry (claude / codex / cursor / cline each own a distinct
-/// directory).
-fn adapter_for_path(changed: &Path, adapter_paths: &[(usize, Vec<PathBuf>)]) -> Option<usize> {
-    let target = changed
-        .canonicalize()
-        .unwrap_or_else(|_| changed.to_path_buf());
-    let target_str = target.to_string_lossy().into_owned();
-    for (index, roots) in adapter_paths {
-        for root in roots {
-            let Ok(resolved) = root.canonicalize() else {
-                continue;
-            };
-            let root_str = resolved.to_string_lossy();
-            // Equal or beneath; for a vscdb file the root IS the file.
-            if target_str == root_str || target_str.starts_with(&format!("{root_str}/")) {
-                return Some(*index);
+/// A watched folder, or file, of an agent.
+#[derive(Debug, Clone)]
+struct Root {
+    /// Which adapter it belongs to.
+    adapter: usize,
+    path: PathBuf,
+    /// Without symbolic links, which is how changes are reported.
+    resolved: PathBuf,
+}
+
+/// The adapter whose roots cover `changed`; the first one, no two share a folder.
+fn adapter_for_path(changed: &Path, roots: &[Root]) -> Option<usize> {
+    let target = resolve(changed);
+    roots
+        .iter()
+        .find(|root| target.starts_with(&root.resolved))
+        .map(|root| root.adapter)
+}
+
+fn resolve(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Watch the folders of agents that have appeared and forget those that are gone.
+/// Whether any appeared.
+fn look_for_roots(
+    adapters: &[Box<dyn SourceAdapter>],
+    watcher: &mut dyn notify::Watcher,
+    roots: &mut Vec<Root>,
+) -> bool {
+    roots.retain(|root| {
+        let there = root.path.exists();
+        if !there {
+            let _ = watcher.unwatch(&root.path);
+        }
+        there
+    });
+    let known = roots.len();
+    for (adapter, source) in adapters.iter().enumerate() {
+        for path in watch_paths_for(source.as_ref()) {
+            // One that went away again since is no reason to stop.
+            if !roots.iter().any(|root| root.path == path)
+                && watcher
+                    .watch(&path, notify::RecursiveMode::Recursive)
+                    .is_ok()
+            {
+                let resolved = resolve(&path);
+                roots.push(Root {
+                    adapter,
+                    path,
+                    resolved,
+                });
             }
         }
     }
-    None
+    roots.len() > known
 }
 
 /// What one cycle did — the numbers Python's single `_log.info` line carries.
@@ -148,13 +171,12 @@ fn adapter_for_path(changed: &Path, adapter_paths: &[(usize, Vec<PathBuf>)]) -> 
 pub struct CycleReport {
     /// `{provider: messages_added}`, in first-touch order.
     pub counts: Vec<(String, i64)>,
-    /// `events_normalised` — from the watcher's own `_normalize_recent`, which
-    /// only ever sees messages the writer's in-transaction hook did not convert.
+    /// The projects they are in.
+    pub touched_slugs: Vec<String>,
+    /// Usage events written for them.
     pub events_normalised: u64,
     /// `refresh_all_marts`' report.
     pub marts: Vec<(String, i64)>,
-    /// Vectors written by the embedding step. Always 0 — wave 6.
-    pub embedded: u64,
     /// Wall time, which is what the 400 ms budget is measured against.
     pub elapsed: Duration,
     /// The warning lines.
@@ -169,8 +191,7 @@ impl CycleReport {
     }
 }
 
-/// `_run_cycle` — ingest the changed paths, normalize the stragglers, refresh
-/// the marts.
+/// `_run_cycle` — ingest the changed paths, refresh the marts.
 ///
 /// `touched` is `(adapter, changed_paths)`. The watcher narrows the sweep to
 /// **only** the files it saw change: re-running the full `run_ingest` sweep would
@@ -192,29 +213,8 @@ pub fn run_cycle(
     }
     let started = Instant::now();
 
-    // Steps 1+2+3.
-    report.counts = ingest_changed_paths(conn, touched, ctx, clock, &mut report.notes);
+    ingest_changed_paths(conn, touched, ctx, clock, &mut report);
 
-    // Step 4: per-provider normalizer over anything the writer's hook missed.
-    for (adapter, _) in touched {
-        let added = report
-            .counts
-            .iter()
-            .find(|(provider, _)| provider == adapter.name())
-            .map_or(0, |(_, n)| *n);
-        if added == 0 {
-            continue;
-        }
-        match normalize_recent(conn, adapter.name(), normalize::get(adapter.name()), ctx) {
-            Ok(count) => report.events_normalised += count,
-            Err(err) => report.notes.push(format!(
-                "etl.watcher: normalize failed for {}: {err}",
-                adapter.name()
-            )),
-        }
-    }
-
-    // Step 5: mart refresh.
     match crate::marts::watermark::refresh_all_marts(conn, &clock.iso_utc()) {
         Ok(marts) => report.marts = marts,
         Err(err) => report
@@ -222,61 +222,31 @@ pub fn run_cycle(
             .push(format!("etl.watcher: refresh_all_marts failed: {err}")),
     }
 
-    // Step 6: embeddings — best-effort and fully decoupled.
-    report.embedded = embed_new_messages();
-
     report.elapsed = started.elapsed();
     Ok(report)
 }
 
-/// `_embed_new_messages_best_effort` — **wave 6**.
-///
-/// Python opens a `SearchService` connection over `search_index.db` and hands it
-/// to `services.embeddings.embed_new_messages`, which is itself gated on a local
-/// Ollama being reachable and swallows every error. Neither the search index nor
-/// the embeddings client exists in Rust yet (`docs/specs/rust-port.md` §4, wave
-/// 6: *"search index build, QA, tags, bookmarks, embeddings via Ollama"*).
-///
-/// Returns 0, which is *also* what Python returns on every machine without a
-/// local Ollama — the reachability probe short-circuits before the index is even
-/// opened. So the stub is not merely a placeholder: it is the observed behaviour
-/// on CI and on most machines, and the seam is one function call wide.
-const fn embed_new_messages() -> u64 {
-    0
-}
-
 /// `_ingest_changed_paths` — the per-file writer, for the watcher's paths only.
+///
+/// Files are written with [`writer::ingest_file_without_marts`]: the cycle
+/// refreshes the marts once at its end, so a per-file refresh would repeat every
+/// mart once per changed file for no additional rows.
 fn ingest_changed_paths(
     conn: &Connection,
     touched: &[(&dyn SourceAdapter, Vec<PathBuf>)],
     ctx: &NormalizeContext,
     clock: &dyn Clock,
-    notes: &mut Vec<String>,
-) -> Vec<(String, i64)> {
-    let mut counts: Vec<(String, i64)> = Vec::new();
+    report: &mut CycleReport,
+) {
+    let CycleReport {
+        counts,
+        events_normalised,
+        notes,
+        ..
+    } = report;
     for (adapter, changed) in touched {
-        // Resolve every changed path once so prefix-matching against a ref's
-        // file_path is symlink-stable.
-        let resolved: Vec<String> = changed
-            .iter()
-            .map(|path| {
-                path.canonicalize()
-                    .unwrap_or_else(|_| path.clone())
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-
-        for session in adapter.enumerate() {
-            let ref_path = session
-                .file_path
-                .canonicalize()
-                .unwrap_or_else(|_| session.file_path.clone())
-                .to_string_lossy()
-                .into_owned();
-            if !resolved.contains(&ref_path) {
-                continue;
-            }
+        let resolved: Vec<PathBuf> = changed.iter().map(|path| resolve(path)).collect();
+        for session in adapter.sessions_in(&resolved) {
             // Look up the watermark exactly the way run_ingest does, so we read
             // only the new bytes / new rowids.
             let since = match watermark_for(conn, &session) {
@@ -289,9 +259,16 @@ fn ingest_changed_paths(
                     continue;
                 }
             };
-            let pre = message_count(conn).unwrap_or(0);
-            match writer::ingest_file(conn, *adapter, &session, since, ctx, clock) {
-                Ok(file_report) => notes.extend(file_report.notes),
+            // The writer's own count, not a `COUNT(*)` of every message before
+            // and after: on a large store that alone took minutes per cycle.
+            let added = match writer::ingest_file_without_marts(
+                conn, *adapter, &session, since, ctx, clock,
+            ) {
+                Ok(file_report) => {
+                    notes.extend(file_report.notes);
+                    *events_normalised += file_report.events_inserted;
+                    i64::try_from(file_report.messages_added).unwrap_or(i64::MAX)
+                }
                 Err(err) => {
                     notes.push(format!(
                         "etl.watcher: ingest_file failed for {} ({}): {err}",
@@ -300,9 +277,7 @@ fn ingest_changed_paths(
                     ));
                     continue;
                 }
-            }
-            let post = message_count(conn).unwrap_or(pre);
-            let added = post - pre;
+            };
             match counts
                 .iter_mut()
                 .find(|(provider, _)| provider == adapter.name())
@@ -312,11 +287,6 @@ fn ingest_changed_paths(
             }
         }
     }
-    counts
-}
-
-fn message_count(conn: &Connection) -> Result<i64> {
-    Ok(conn.query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))?)
 }
 
 /// `_watermark_for` — the resume offset for `session`, or 0.
@@ -345,235 +315,6 @@ fn watermark_for(conn: &Connection, session: &SessionRef) -> Result<i64> {
     Ok(value.flatten().unwrap_or(0))
 }
 
-/// `_normalize_recent` — the watcher's OWN normalize path, ported as its own
-/// function on purpose.
-///
-/// # This is not `writer::normalize_new_messages`, and the difference is real
-///
-/// `ingest/writer.py`'s Wave-4B docstring says it explicitly: *"Pre-Wave-4B the
-/// watcher had its own copy of this shape; Wave 4B leaves the watcher's copy
-/// untouched (per scope rules)."* Three differences survive in the reference and
-/// are reproduced here:
-///
-/// 1. **No `reasoning_tokens` column.** The watcher's INSERT lists seventeen
-///    columns; the writer's lists eighteen. A `reasoning_tokens` a normalizer
-///    surfaced is dropped on this path and defaults to 0.
-/// 2. **`ev.get(k, default)` rather than `ev.get(k) or default`.** An event that
-///    carries an explicitly falsy value keeps it here and falls back there.
-/// 3. **A different `_day_of`.** The watcher's is `ts[:10] if len(ts) >= 10`,
-///    with no `ts[4] == '-'` check — so `"20260425T00"` yields `"20260425T0"`
-///    where the writer's yields `""`. See [`watcher_day_of`].
-///
-/// It also selects *every* message of the provider that has no event, not just
-/// the recent ones, and it counts an `INSERT OR IGNORE` no-op as an insert. Both
-/// are current behaviour.
-///
-/// A `None` normalizer is not an early return: Python looks the normalizer up,
-/// gets `None` without raising, and only discovers it inside the per-row `try`,
-/// where `None.normalize(...)` raises `AttributeError` and the row is skipped at
-/// DEBUG. The net effect is 0 — reached by walking the rows, which is what the
-/// `is_none()` branch below does in one step.
-fn normalize_recent(
-    conn: &Connection,
-    provider: &str,
-    normalizer: Option<&'static dyn Normalizer>,
-    ctx: &NormalizeContext,
-) -> Result<u64> {
-    // Probe the schema — Python bails when `usage_events` is absent.
-    let has_events: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_events'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if has_events.is_none() {
-        return Ok(0);
-    }
-    let Some(normalizer) = normalizer else {
-        return Ok(0);
-    };
-
-    let mut stmt = conn.prepare(
-        "SELECT m.id, m.session_fk, m.seq, m.timestamp, m.role, m.model,
-                m.input_tokens, m.output_tokens, m.cache_create_tokens,
-                m.cache_read_tokens, m.content_text, m.tools_json,
-                m.raw_json, m.is_sidechain, m.uuid, m.parent_uuid, m.speed,
-                s.session_id AS session_id, s.project_id AS project_id,
-                p.provider AS provider
-           FROM messages m
-           JOIN sessions s ON s.id = m.session_fk
-           JOIN projects p ON p.id = s.project_id
-      LEFT JOIN usage_events e ON e.source_message_fk = m.id
-          WHERE p.provider = ?
-            AND e.id IS NULL",
-    )?;
-    // Note the column ORDER differs from the writer's join (cache_create before
-    // cache_read); the names are what `MsgRow` keys on, so the order is only a
-    // wire detail — but it is the reference's order and is kept.
-    const COLUMNS: [&str; 20] = [
-        "id",
-        "session_fk",
-        "seq",
-        "timestamp",
-        "role",
-        "model",
-        "input_tokens",
-        "output_tokens",
-        "cache_create_tokens",
-        "cache_read_tokens",
-        "content_text",
-        "tools_json",
-        "raw_json",
-        "is_sidechain",
-        "uuid",
-        "parent_uuid",
-        "speed",
-        "session_id",
-        "project_id",
-        "provider",
-    ];
-    let rows: Vec<MsgRow> = stmt
-        .query_map([provider], |row| {
-            let mut out = MsgRow::new();
-            for (index, name) in COLUMNS.iter().enumerate() {
-                out.insert(*name, normalize::pass::sqlite_to_py(row.get_ref(index)?));
-            }
-            Ok(out)
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    drop(stmt);
-
-    let mut inserted = 0;
-    for row in &rows {
-        let Ok(events) = normalizer.normalize(ctx, row) else {
-            continue;
-        };
-        for event in &events {
-            // Python catches `sqlite3.Error` per insert, logs at DEBUG, and
-            // increments `inserted` OUTSIDE the rowcount check — so an
-            // `INSERT OR IGNORE` that changed nothing still counts. Ported.
-            if insert_event_watcher_shape(conn, row, event).is_ok() {
-                inserted += 1;
-            }
-        }
-    }
-    Ok(inserted)
-}
-
-/// The watcher's seventeen-column INSERT, with `ev.get(k, default)` semantics.
-fn insert_event_watcher_shape(
-    conn: &Connection,
-    row: &MsgRow,
-    event: &crate::normalize::UsageEvent,
-) -> rusqlite::Result<()> {
-    use rusqlite::types::Value as SqlValue;
-    use stax_core::queries::pyjson::Value as PyValue;
-
-    let py_to_sqlite = |value: &PyValue| -> SqlValue {
-        match value {
-            PyValue::Null => SqlValue::Null,
-            PyValue::Bool(b) => SqlValue::Integer(i64::from(*b)),
-            PyValue::Int(n) => SqlValue::Integer(*n),
-            PyValue::Float(x) => SqlValue::Real(*x),
-            PyValue::Str(text) => SqlValue::Text(text.clone()),
-            other => SqlValue::Text(normalize::row::py_repr(other)),
-        }
-    };
-    let str_col = |key: &str| normalize::row::str_or_empty(row, key);
-
-    // `ev.get("provider", provider)` — a key that is PRESENT wins even when its
-    // value is falsy. The normalizers always set these, so the observable
-    // difference from the writer's `or` chain is nil today; it is ported because
-    // "nil today" is a measurement, not a guarantee.
-    let ts = if event.ts.is_empty() {
-        str_col("timestamp")
-    } else {
-        event.ts.clone()
-    };
-    let day = if event.day.is_empty() {
-        watcher_day_of(&str_col("timestamp"))
-    } else {
-        event.day.clone()
-    };
-
-    let mut stmt = conn.prepare_cached(
-        "INSERT OR IGNORE INTO usage_events (
-            source_message_fk, provider, account, project_id,
-            session_id, ts, day, model, speed,
-            input_tokens, output_tokens,
-            cache_read_tokens, cache_create_tokens,
-            cost_usd, cost_source, role, raw_extras
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )?;
-    stmt.execute(rusqlite::params![
-        py_to_sqlite(row.get("id").unwrap_or(&PyValue::Null)),
-        event.provider,
-        if event.account.is_empty() {
-            "default".to_string()
-        } else {
-            event.account.clone()
-        },
-        if event.project_id.is_truthy() {
-            py_to_sqlite(&event.project_id)
-        } else {
-            py_to_sqlite(row.get("project_id").unwrap_or(&PyValue::Null))
-        },
-        if event.session_id.is_empty() {
-            str_col("session_id")
-        } else {
-            event.session_id.clone()
-        },
-        ts,
-        day,
-        if event.model.is_empty() {
-            str_col("model")
-        } else {
-            event.model.clone()
-        },
-        if event.speed.is_empty() {
-            "standard".to_string()
-        } else {
-            event.speed.clone()
-        },
-        event.input_tokens,
-        event.output_tokens,
-        event.cache_read_tokens,
-        event.cache_create_tokens,
-        event.cost_usd,
-        event.cost_source.as_str(),
-        if event.role.is_empty() {
-            str_col("role")
-        } else {
-            event.role.clone()
-        },
-        event
-            .raw_extras
-            .as_ref()
-            .map_or(SqlValue::Null, |text| SqlValue::Text(text.clone())),
-    ])?;
-    Ok(())
-}
-
-/// `etl/watcher.py::_day_of` — **not** `ingest/writer.py::_day_of`.
-///
-/// The writer's checks `ts[4] == '-' and ts[7] == '-'` and returns `""` when the
-/// shape is wrong. This one does not: it slices the first ten characters of
-/// anything at least ten characters long. Two functions with the same name in
-/// two modules that disagree; both are current behaviour, so both are ported.
-#[must_use]
-pub fn watcher_day_of(ts: &str) -> String {
-    if ts.is_empty() {
-        return String::new();
-    }
-    let chars: Vec<char> = ts.chars().collect();
-    if chars.len() >= 10 {
-        chars[..10].iter().collect()
-    } else {
-        String::new()
-    }
-}
-
 /// Whether an event means "the bytes changed" rather than "someone looked".
 ///
 /// # This filter is load-bearing, and it was measured
@@ -589,10 +330,8 @@ pub fn watcher_day_of(ts: &str) -> String {
 /// nothing had written to.
 ///
 /// The loop is not merely wasteful. It is what lost a record in the first
-/// live-tail run: one of the spurious cycles raced an append, read zero new
-/// records, and took the `count_added == 0 → processed_offset = file_size`
-/// branch, which advanced the watermark past bytes that had not been read. The
-/// filter removes the pressure that made that race reachable in a quiet system.
+/// live-tail run: one of the spurious cycles raced an append and read zero new
+/// records, which then moved the watermark to the end of the file.
 ///
 /// What is kept:
 ///
@@ -664,12 +403,21 @@ impl Debouncer {
 }
 
 /// Tunables — [`DEFAULT_DEBOUNCE`] and [`DEFAULT_POLL_INTERVAL`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct WatcherConfig {
     /// Window over which a burst collapses into one cycle.
     pub debounce: Duration,
     /// How often the loop wakes to check the stop flag.
     pub poll_interval: Duration,
+    /// [`bring_up_to_date`] before the first event. The resident sets it; off by
+    /// default, so a test that writes files still sees only its events.
+    pub catch_up: bool,
+    /// The full-text index to keep current after every pass that added
+    /// messages, and once at start (see [`super::search_index`]).
+    pub search_index: Option<PathBuf>,
+    /// The file to [`lock`](super::lock) before anything is read. While another
+    /// process has it this one waits, and takes over when that one ends.
+    pub lock: Option<PathBuf>,
 }
 
 impl Default for WatcherConfig {
@@ -677,20 +425,308 @@ impl Default for WatcherConfig {
         Self {
             debounce: DEFAULT_DEBOUNCE,
             poll_interval: DEFAULT_POLL_INTERVAL,
+            catch_up: false,
+            search_index: None,
+            lock: None,
         }
     }
 }
 
-/// Spawn a thread watching every adapter's roots. Port of `start_watcher`.
+/// Bring the full-text index up to the store, when one is configured. A failure
+/// is reported and the next pass tries again from where this one stopped.
+fn refresh_search_index(conn: &Connection, path: Option<&Path>, all_read: bool) {
+    let Some(path) = path else {
+        return;
+    };
+    match super::search_index::refresh(conn, path, all_read) {
+        Ok(added) if added > 1_000 => eprintln!("  search index: +{added} messages"),
+        Ok(_) => {}
+        Err(err) => eprintln!("  search index: refresh failed: {err:#}"),
+    }
+}
+
+/// Remove the messages that an earlier build stored twice.
+fn remove_copies(conn: &Connection, search_index: Option<&Path>, stop: &AtomicBool) {
+    let keep_going = || !stop.load(Ordering::SeqCst);
+    match super::request_copies::remove(conn, search_index, &keep_going) {
+        Ok(0) => {}
+        Ok(n) => eprintln!("  store: {n} messages were second copies, removed"),
+        Err(err) => eprintln!("  store: could not remove second copies: {err:#}"),
+    }
+}
+
+/// What a store can need after an upgrade: replies and summaries an earlier
+/// build counted twice, events priced from an earlier price table, and prompts
+/// one took for replies. A store that needs none of it pays for one look, so
+/// once per start is enough.
+fn put_right(conn: &Connection, ctx: &NormalizeContext, now: &str, stop: &AtomicBool) {
+    let keep_going = || !stop.load(Ordering::SeqCst);
+    match super::sub_agents::adopt(conn) {
+        Ok(0) => {}
+        Ok(n) => eprintln!("  store: {n} sub-agents now belong to the session that started them"),
+        Err(err) => eprintln!("  store: could not assign sub-agents to sessions: {err:#}"),
+    }
+    match crate::replies::recount(conn, ctx, now, &keep_going) {
+        Ok(done) => {
+            if done.events > 0 {
+                eprintln!(
+                    "  costs: replies logged on several lines had been counted once per line; \
+                     now once (-${:.2} over {} lines)",
+                    done.less_usd, done.events
+                );
+            }
+            if done.more_usd > 0.0 {
+                eprintln!(
+                    "  costs: what Claude keeps in its cache for an hour has its own price now \
+                     (+${:.2})",
+                    done.more_usd
+                );
+            }
+        }
+        Err(err) => eprintln!("  costs: could not recount replies: {err:#}"),
+    }
+    match crate::marts::watermark::recount_if_off(conn) {
+        Ok(true) => eprintln!("  summaries: some days had been counted twice, recounted"),
+        Ok(false) => {}
+        Err(err) => eprintln!("  summaries: could not recount: {err:#}"),
+    }
+    match crate::reprice::reprice(conn, ctx, &keep_going) {
+        Ok(done) if done.events > 0 => eprintln!(
+            "  pricing: {} earlier events now cost what the price table says ({}${:.2})",
+            done.events,
+            if done.added_usd < 0.0 { '-' } else { '+' },
+            done.added_usd.abs()
+        ),
+        Ok(_) => {}
+        Err(err) => eprintln!("  pricing: could not price earlier events: {err:#}"),
+    }
+    match crate::marts::dims::recount_if_read_differently(conn, now, &keep_going) {
+        Ok(true) => eprintln!("  summaries: every project's prompts and replies recounted"),
+        Ok(false) => {}
+        Err(err) => eprintln!("  summaries: could not recount prompts and replies: {err:#}"),
+    }
+}
+
+/// Read what was written while nothing watched, and put right what an earlier
+/// version stored. `say` is told what it is doing.
+///
+/// The dashboard does this at its start, and a command that finds the store
+/// behind while no dashboard runs. The post-ingest hooks (teams, git outcomes)
+/// are left to the next full refresh, as a watcher cycle does.
+///
+/// # Errors
+/// When the logs could not be read. The rest is done all the same.
+pub fn bring_up_to_date(
+    conn: &Connection,
+    adapters: &[Box<dyn SourceAdapter>],
+    ctx: &NormalizeContext,
+    clock: &dyn Clock,
+    search_index: Option<&Path>,
+    stop: &AtomicBool,
+    say: &mut dyn FnMut(Doing),
+) -> Result<CycleReport> {
+    say(Doing::Correcting);
+    // Before anything is read, which can then have the room.
+    remove_copies(conn, search_index, stop);
+    let done = catch_up(conn, adapters, ctx, clock, &mut |done, files| {
+        say(Doing::Reading { done, files });
+    });
+    say(Doing::Correcting);
+    refresh_search_index(conn, search_index, done.is_ok());
+    put_right(conn, ctx, &clock.iso_utc(), stop);
+    say(Doing::Watching);
+    done
+}
+
+/// One pass over every log of every adapter: those whose `(mtime, size)` is
+/// recorded are skipped and the rest read, then the marts refresh. They can be
+/// behind with nothing to read, after an upgrade that has one counted again or a
+/// stop between the two steps; if they are not, it costs a few lookups.
+fn catch_up(
+    conn: &Connection,
+    adapters: &[Box<dyn SourceAdapter>],
+    ctx: &NormalizeContext,
+    clock: &dyn Clock,
+    progress: Progress<'_>,
+) -> Result<CycleReport> {
+    let started = Instant::now();
+    let ingest = super::ingest_changed(conn, adapters, ctx, clock, progress)?;
+    let mut report = CycleReport {
+        counts: ingest.counts,
+        touched_slugs: ingest.touched_slugs,
+        events_normalised: ingest.events_inserted,
+        notes: ingest.notes,
+        ..CycleReport::default()
+    };
+    match crate::marts::watermark::refresh_all_marts(conn, &clock.iso_utc()) {
+        Ok(marts) => report.marts = marts,
+        Err(err) => report
+            .notes
+            .push(format!("etl.watcher: refresh_all_marts failed: {err}")),
+    }
+    report.elapsed = started.elapsed();
+    Ok(report)
+}
+
+/// Everything the watching thread works with.
+struct Watch<F, C> {
+    conn_factory: F,
+    adapters: Vec<Box<dyn SourceAdapter>>,
+    ctx: NormalizeContext,
+    clock: Box<dyn Clock + Send + Sync>,
+    config: WatcherConfig,
+    on_cycle: C,
+    stop: Arc<AtomicBool>,
+    lock: Option<LockHandle>,
+}
+
+impl<F, C> Watch<F, C>
+where
+    F: Fn() -> Result<Connection>,
+    C: FnMut(&CycleReport),
+{
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Wait until this process may read; `false` when it is to stop before.
+    fn take_lock(&mut self) -> bool {
+        let Some(path) = self.config.lock.clone() else {
+            return true;
+        };
+        let mut told = false;
+        while !self.stopping() {
+            self.lock = lock::acquire(&path);
+            if self.lock.is_some() {
+                return true;
+            }
+            if !told {
+                eprintln!("  watcher: another staxtrace reads the sessions; waiting for it to end");
+                told = true;
+            }
+            let wait = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < wait && !self.stopping() {
+                std::thread::sleep(self.config.poll_interval);
+            }
+        }
+        false
+    }
+
+    /// [`bring_up_to_date`]. "Never crash the daemon": watching goes on whatever
+    /// fails here.
+    fn catch_up(&mut self) {
+        let Ok(conn) = (self.conn_factory)() else {
+            return;
+        };
+        let mut said: Option<(Doing, Instant)> = None;
+        let lock = &mut self.lock;
+        let done = bring_up_to_date(
+            &conn,
+            &self.adapters,
+            &self.ctx,
+            self.clock.as_ref(),
+            self.config.search_index.as_deref(),
+            &self.stop,
+            &mut |doing| {
+                // Thousands of files that did not change go by in an instant.
+                let counting = |doing| matches!(doing, Doing::Reading { .. });
+                let just_said = said.is_some_and(|(last, at)| {
+                    counting(last) && counting(doing) && at.elapsed() < SAY_AGAIN
+                });
+                if let Some(lock) = lock.as_mut().filter(|_| !just_said) {
+                    lock.say(doing);
+                    said = Some((doing, Instant::now()));
+                }
+            },
+        );
+        match done {
+            Ok(report) if report.messages_added() > 0 || !report.notes.is_empty() => {
+                (self.on_cycle)(&report);
+            }
+            Ok(_) => {}
+            Err(err) => eprintln!("  watcher: catch-up failed: {err:#}"),
+        }
+    }
+
+    /// Read the files that changed.
+    fn cycle(&mut self, batch: Vec<PathBuf>, roots: &[Root]) {
+        let mut buckets: BTreeMap<usize, Vec<PathBuf>> = BTreeMap::new();
+        for path in batch {
+            if let Some(index) = adapter_for_path(&path, roots) {
+                buckets.entry(index).or_default().push(path);
+            }
+        }
+        if std::env::var_os("STAX_WATCHER_TRACE").is_some() {
+            for (index, paths) in &buckets {
+                eprintln!("trace      adapter={index} paths={paths:?}");
+            }
+        }
+        if buckets.is_empty() {
+            return;
+        }
+        let Ok(conn) = (self.conn_factory)() else {
+            return;
+        };
+        let touched: Vec<(&dyn SourceAdapter, Vec<PathBuf>)> = buckets
+            .into_iter()
+            .map(|(index, paths)| (self.adapters[index].as_ref(), paths))
+            .collect();
+        // A failed cycle is a skipped cycle.
+        if let Ok(report) = run_cycle(&conn, &touched, &self.ctx, self.clock.as_ref()) {
+            (self.on_cycle)(&report);
+            if report.messages_added() > 0 {
+                refresh_search_index(&conn, self.config.search_index.as_deref(), false);
+            }
+        }
+    }
+
+    fn run(mut self, mut watcher: notify::RecommendedWatcher, changes: &mpsc::Receiver<PathBuf>) {
+        if !self.take_lock() {
+            return;
+        }
+        let mut roots = Vec::new();
+        // Before the catch-up, so that a file that changes while it runs is
+        // queued, not lost.
+        look_for_roots(&self.adapters, &mut watcher, &mut roots);
+        if self.config.catch_up {
+            self.catch_up();
+        }
+        let mut looked = Instant::now();
+        let mut debouncer = Debouncer::new();
+        let mut rested_at = Instant::now();
+        while !self.stopping() {
+            match changes.recv_timeout(self.config.poll_interval) {
+                Ok(path) => debouncer.feed(path, Instant::now()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                // Every sender dropped — the platform watcher is gone.
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if looked.elapsed() >= LOOK_AGAIN {
+                looked = Instant::now();
+                if look_for_roots(&self.adapters, &mut watcher, &mut roots) && self.config.catch_up
+                {
+                    self.catch_up();
+                }
+            }
+            // Paths keep collecting while it rests, so the next cycle has them.
+            if debouncer.is_empty()
+                || !debouncer.is_ready(Instant::now(), self.config.debounce)
+                || Instant::now() < rested_at
+            {
+                continue;
+            }
+            let started = Instant::now();
+            self.cycle(debouncer.drain(), &roots);
+            rested_at = Instant::now() + rest_after(started.elapsed());
+        }
+    }
+}
+
+/// Spawn a thread that watches every adapter's roots.
 ///
 /// `conn_factory` returns a fresh connection per cycle — the watcher does not
 /// share one across cycles so a crash mid-write doesn't poison the next refresh.
-/// `on_cycle` receives each [`CycleReport`]; it is where Python's single
-/// `_log.info` line goes, and it is what the latency harness measures with.
-///
-/// Adapters with no existing roots are dropped. When *nothing* is left, Python
-/// returns an inert handle rather than making callers special-case it; so does
-/// this, and the thread it starts exits immediately.
+/// `on_cycle` receives each [`CycleReport`].
 ///
 /// # Errors
 /// Only from constructing the platform watcher.
@@ -700,116 +736,43 @@ pub fn start_watcher<F, A, C>(
     ctx: NormalizeContext,
     clock: Box<dyn Clock + Send + Sync>,
     config: WatcherConfig,
-    mut on_cycle: C,
+    on_cycle: C,
 ) -> Result<WatcherHandle>
 where
     F: Fn() -> Result<Connection> + Send + 'static,
-    A: Fn() -> Vec<Box<dyn SourceAdapter>> + Send + 'static,
+    A: FnOnce() -> Vec<Box<dyn SourceAdapter>> + Send + 'static,
     C: FnMut(&CycleReport) + Send + 'static,
 {
-    use notify::{RecursiveMode, Watcher as _};
-
-    // The adapter list is built twice — once here to discover the roots to
-    // register, once inside the thread that uses it. `Box<dyn SourceAdapter>` is
-    // not `Send`, and adding that bound to the wave-2 trait to serve one caller
-    // would be the tail wagging the dog; adapters are stateless value types
-    // (`ClaudeAdapter` re-reads `$CLAUDE_CONFIG_DIR` on every call by design), so
-    // two constructions are two identical lists in the same registration order.
-    // The indices below are therefore stable across the boundary.
-    let adapters = adapter_factory();
-    let adapter_paths: Vec<(usize, Vec<PathBuf>)> = adapters
-        .iter()
-        .enumerate()
-        .map(|(index, adapter)| (index, watch_paths_for(adapter.as_ref())))
-        .filter(|(_, paths)| !paths.is_empty())
-        .collect();
-
-    let stop = Arc::new(AtomicBool::new(false));
-    if adapter_paths.is_empty() {
-        // "no adapter roots to watch; staying idle" — an inert handle.
-        let stop_clone = Arc::clone(&stop);
-        let thread = std::thread::Builder::new()
-            .name("stax-watcher-idle".into())
-            .spawn(move || {
-                stop_clone.store(true, Ordering::SeqCst);
-            })?;
-        return Ok(WatcherHandle {
-            thread: Some(thread),
-            stop,
-        });
-    }
-
     let (tx, rx) = mpsc::channel::<PathBuf>();
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        // A watcher callback that panics poisons the backend thread; a watcher
-        // callback that returns is Python's `except` around the loop body.
-        if let Ok(event) = event {
-            if !is_content_event(&event.kind) {
-                return;
-            }
+    let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        // A callback that panics poisons the backend thread.
+        if let Ok(event) = event
+            && is_content_event(&event.kind)
+        {
             for path in event.paths {
                 let _ = tx.send(path);
             }
         }
     })?;
-    for (_, roots) in &adapter_paths {
-        for root in roots {
-            // A root that vanished between the `exists()` filter and here is a
-            // warning in Python and a skipped root here — never a dead thread.
-            let _ = watcher.watch(root, RecursiveMode::Recursive);
-        }
-    }
-
-    drop(adapters);
-    let stop_clone = Arc::clone(&stop);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_here = Arc::clone(&stop);
     let thread = std::thread::Builder::new()
         .name("stax-watcher".into())
         .spawn(move || {
-            // The platform watcher must outlive the loop: dropping it
-            // unregisters every inotify watch.
-            let _watcher = watcher;
+            // Made here because `Box<dyn SourceAdapter>` is not `Send`.
             let adapters = adapter_factory();
-            let mut debouncer = Debouncer::new();
-            while !stop_clone.load(Ordering::SeqCst) {
-                match rx.recv_timeout(config.poll_interval) {
-                    Ok(path) => debouncer.feed(path, Instant::now()),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    // Every sender dropped — the platform watcher is gone.
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-                if debouncer.is_empty() || !debouncer.is_ready(Instant::now(), config.debounce) {
-                    continue;
-                }
-                let batch = debouncer.drain();
-                let mut buckets: BTreeMap<usize, Vec<PathBuf>> = BTreeMap::new();
-                for path in batch {
-                    if let Some(index) = adapter_for_path(&path, &adapter_paths) {
-                        buckets.entry(index).or_default().push(path);
-                    }
-                }
-                if buckets.is_empty() {
-                    continue;
-                }
-                if std::env::var_os("STAX_WATCHER_TRACE").is_some() {
-                    for (index, paths) in &buckets {
-                        eprintln!("trace      adapter={index} paths={paths:?}");
-                    }
-                }
-                let Ok(conn) = conn_factory() else {
-                    continue;
-                };
-                let touched: Vec<(&dyn SourceAdapter, Vec<PathBuf>)> = buckets
-                    .into_iter()
-                    .map(|(index, paths)| (adapters[index].as_ref() as &dyn SourceAdapter, paths))
-                    .collect();
-                // "never crash the daemon": a failed cycle is a skipped cycle.
-                if let Ok(report) = run_cycle(&conn, &touched, &ctx, clock.as_ref()) {
-                    on_cycle(&report);
-                }
-                drop(conn);
+            Watch {
+                conn_factory,
+                adapters,
+                ctx,
+                clock,
+                config,
+                on_cycle,
+                stop: stop_here,
+                lock: None,
             }
+            .run(watcher, &rx);
         })?;
-
     Ok(WatcherHandle {
         thread: Some(thread),
         stop,
@@ -818,17 +781,10 @@ where
 
 #[cfg(test)]
 mod tests {
+    use stax_adapters::base::Record;
+
     use super::*;
     use crate::ingest::{FixedClock, testdb};
-
-    #[test]
-    fn the_watchers_day_of_is_not_the_writers() {
-        // Both are current behaviour and they disagree on malformed input.
-        assert_eq!(watcher_day_of("2026-04-25T00:00:00Z"), "2026-04-25");
-        assert_eq!(watcher_day_of("20260425T000000"), "20260425T0");
-        assert_eq!(watcher_day_of("short"), "");
-        assert_eq!(watcher_day_of(""), "");
-    }
 
     #[test]
     fn a_readers_own_events_are_filtered_out() {
@@ -891,7 +847,6 @@ mod tests {
         assert_eq!(report.messages_added(), 1);
         assert_eq!(testdb::count(&conn, "usage_events"), 1);
         assert_eq!(report.marts.len(), 8, "every mart's watermark advanced");
-        assert_eq!(report.embedded, 0, "wave 6");
     }
 
     #[test]
@@ -907,6 +862,47 @@ mod tests {
         let report = run_cycle(&conn, &touched, &testdb::ctx(), &clock).unwrap();
         assert_eq!(report.messages_added(), 0);
         assert_eq!(testdb::count(&conn, "messages"), 0);
+    }
+
+    #[test]
+    fn the_rest_grows_with_the_cycle_up_to_a_limit() {
+        assert_eq!(
+            rest_after(Duration::from_millis(300)),
+            Duration::from_secs(3)
+        );
+        assert_eq!(rest_after(Duration::from_secs(600)), MAX_REST);
+    }
+
+    /// The catch-up is what a resident does about files it never saw change:
+    /// `run_cycle` above leaves them alone, this picks them up once, and a
+    /// second start finds nothing new.
+    #[test]
+    fn a_start_up_catch_up_ingests_what_changed_while_nothing_was_watching() {
+        let conn = testdb::store();
+        let clock = FixedClock::new(1_700_000_100.0, "2026-07-31T00:00:00+00:00");
+        let session = testdb::session_ref("claude", "-a-proj", "s1", 1_700_000_000.0, 240);
+        let adapters: Vec<Box<dyn SourceAdapter>> = vec![Box::new(
+            testdb::FakeAdapter::new_with_ref("claude", session, vec![testdb::billable_record(0)]),
+        )];
+        let first = catch_up(&conn, &adapters, &testdb::ctx(), &clock, &mut |_, _| {}).unwrap();
+        assert_eq!(first.messages_added(), 1);
+        assert_eq!(first.marts.len(), 8, "the summary tables follow");
+        assert_eq!(testdb::count(&conn, "messages"), 1);
+
+        let second = catch_up(&conn, &adapters, &testdb::ctx(), &clock, &mut |_, _| {}).unwrap();
+        assert_eq!(second.messages_added(), 0);
+        assert!(second.marts.iter().all(|(_, events)| *events == 0));
+        assert_eq!(testdb::count(&conn, "messages"), 1);
+
+        // An upgrade can have one summary counted again.
+        conn.execute(
+            "DELETE FROM mart_watermark WHERE mart_name = 'message_tool'",
+            [],
+        )
+        .unwrap();
+        let third = catch_up(&conn, &adapters, &testdb::ctx(), &clock, &mut |_, _| {}).unwrap();
+        assert_eq!(third.messages_added(), 0);
+        assert!(third.marts.contains(&("message_tool".to_owned(), 1)));
     }
 
     #[test]
@@ -929,6 +925,33 @@ mod tests {
     }
 
     #[test]
+    fn a_cycle_over_two_files_ends_with_the_marts_current() {
+        let conn = testdb::store();
+        let clock = FixedClock::new(1_700_000_100.0, "2026-07-31T00:00:00+00:00");
+        let s1 = testdb::session_ref("claude", "-a-proj", "s1", 1_700_000_000.0, 240);
+        let s2 = testdb::session_ref("claude", "-b-proj", "s2", 1_700_000_000.0, 240);
+        let (p1, p2) = (vec![s1.file_path.clone()], vec![s2.file_path.clone()]);
+        let a = testdb::FakeAdapter::new_with_ref("claude", s1, vec![testdb::billable_record(0)]);
+        let b = testdb::FakeAdapter::new_with_ref("claude", s2, vec![testdb::billable_record(0)]);
+        let touched: Vec<(&dyn SourceAdapter, Vec<PathBuf>)> = vec![(&a, p1), (&b, p2)];
+        let report = run_cycle(&conn, &touched, &testdb::ctx(), &clock).unwrap();
+        assert_eq!(report.messages_added(), 2);
+        assert_eq!(testdb::count(&conn, "usage_events"), 2);
+        // The files were written without per-file refreshes; the one refresh at
+        // the end of the cycle still carries every mart to the newest event.
+        let behind: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mart_watermark \
+                 WHERE last_event_id < (SELECT MAX(id) FROM usage_events)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((report.marts.len(), behind), (8, 0));
+        assert_eq!(testdb::count(&conn, "daily_mart"), 2);
+    }
+
+    #[test]
     fn an_adapter_with_no_existing_roots_is_dropped_from_the_watch_list() {
         let adapter = testdb::FakeAdapter::new("claude", vec![]);
         assert!(
@@ -938,7 +961,7 @@ mod tests {
     }
 
     #[test]
-    fn a_watcher_with_nothing_to_watch_returns_an_inert_handle() {
+    fn a_watcher_with_nothing_to_watch_waits_and_stops() {
         let handle = start_watcher(
             || Ok(Connection::open_in_memory()?),
             Vec::new,
@@ -949,5 +972,37 @@ mod tests {
         )
         .unwrap();
         handle.stop();
+    }
+
+    #[test]
+    fn a_folder_that_appears_is_watched_and_one_that_goes_is_not() {
+        struct Agent(PathBuf);
+        impl SourceAdapter for Agent {
+            fn name(&self) -> &str {
+                "claude"
+            }
+            fn enumerate(&self) -> Vec<SessionRef> {
+                Vec::new()
+            }
+            fn read_into(&self, _: &SessionRef, _: i64, _: &mut dyn FnMut(Record)) {}
+            fn watch_paths(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("stax-roots-{}", std::process::id()));
+        let adapters: Vec<Box<dyn SourceAdapter>> = vec![Box::new(Agent(dir.clone()))];
+        let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+        let mut roots = Vec::new();
+        let mut look = || {
+            let new = look_for_roots(&adapters, &mut watcher, &mut roots);
+            (new, adapter_for_path(&dir.join("one.jsonl"), &roots))
+        };
+        assert_eq!(look(), (false, None));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("one.jsonl"), "").unwrap();
+        assert_eq!(look(), (true, Some(0)));
+        assert_eq!(look(), (false, Some(0)), "it is watched already");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(look(), (false, None));
     }
 }

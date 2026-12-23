@@ -222,20 +222,7 @@ fn open(path: &Path) -> Result<Connection> {
 }
 
 fn context() -> Result<NormalizeContext> {
-    // `crates/stax-etl` sits three levels below the worktree root; the rate card
-    // is the SAME checked-in `stackunderflow/data/models.toml` the Python side
-    // reads, not a copy (DIV-016: the price-book seam is a gate criterion, and
-    // two manifests would be two seams).
-    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(3)
-        .context("crates/stax-etl sits three levels below the worktree root")?
-        .join("stackunderflow")
-        .join("data")
-        .join("models.toml");
-    Ok(NormalizeContext::new(PricingEngine::from_manifest_path(
-        &manifest,
-    )?))
+    Ok(NormalizeContext::new(PricingEngine::embedded()))
 }
 
 /// One full ingest pass over the scratch home's adapters.

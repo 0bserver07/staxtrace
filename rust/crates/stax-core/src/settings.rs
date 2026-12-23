@@ -29,6 +29,34 @@ pub const APP_DIR_ENV: &str = "STACKUNDERFLOW_HOME";
 /// The post-rename spelling; wins over [`APP_DIR_ENV`] when both are set.
 pub const APP_DIR_ENV_STAXTRACE: &str = "STAXTRACE_HOME";
 
+/// Drop group and other access from an EXISTING data directory (mode `0700`);
+/// a missing one stays missing.
+///
+/// M8 of the 2026-11-13 review: the data directory holds every transcript (the
+/// store, its backups, `config.json` with any remotes) and was left at the
+/// default `0755`, with `store.db` at `0644`, so on a shared machine any other
+/// account could read it all. A private directory protects everything inside it
+/// whatever each file's own mode. The workspace forbids `unsafe`, so there is no
+/// process-wide `umask(077)`; this is the safe-API equivalent where it matters.
+///
+/// Errors are ignored: a directory this user cannot chmod (not theirs, a
+/// read-only file system) is left as it is. A no-op off Unix.
+pub fn tighten_app_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(meta) = std::fs::metadata(dir)
+            && meta.is_dir()
+            && meta.permissions().mode() & 0o077 != 0
+        {
+            let owner_only = meta.permissions().mode() & 0o700;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(owner_only));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
 /// The data directory holding the store, the indexes, and `config.json`.
 ///
 /// See the module doc for the five-step order. Unlike Python this is resolved
@@ -136,6 +164,17 @@ pub fn env_var(suffix: &str) -> Option<String> {
         .or_else(|| env::var(format!("STACKUNDERFLOW_{suffix}")).ok())
 }
 
+/// [`env_var`] for a caller that holds the whole name, such as a settings
+/// table: a `STAXTRACE_…` name is also found under its old spelling, and any
+/// other name is read as it is.
+#[must_use]
+pub fn env_named(name: &str) -> Option<String> {
+    match name.strip_prefix("STAXTRACE_") {
+        Some(suffix) => env_var(suffix),
+        None => env::var(name).ok(),
+    }
+}
+
 /// The [`env_var`] shim over `OsString`, for the two callers that need it.
 #[must_use]
 pub fn env_var_os(suffix: &str) -> Option<std::ffi::OsString> {
@@ -145,6 +184,41 @@ pub fn env_var_os(suffix: &str) -> Option<std::ffi::OsString> {
 
 #[cfg(test)]
 mod tests {
+
+    /// M8 of the 2026-11-13 review.
+    #[cfg(unix)]
+    #[test]
+    fn the_data_dir_is_made_private_and_a_missing_one_is_not_created() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = std::env::temp_dir().join(format!(
+            "stax-m8-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let dir = base.join("data");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        tighten_app_dir(&dir);
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let missing = base.join("not-yet");
+        tighten_app_dir(&missing);
+        assert!(
+            !missing.exists(),
+            "tightening must not create the directory"
+        );
+
+        let file = base.join("store.db");
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        tighten_app_dir(&file);
+        let file_mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(file_mode, 0o644, "only a directory is changed");
+    }
     use super::*;
 
     fn home() -> PathBuf {
