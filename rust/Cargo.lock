@@ -2108,6 +2108,7 @@ dependencies = [
  "anyhow",
  "notify",
  "rusqlite",
+ "serde",
  "serde_json",
  "stax-adapters",
  "stax-core",

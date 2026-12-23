@@ -1201,6 +1201,9 @@ fn build_team_graph_scan(
 /// check team membership at all: any two sessions in one project pass, the lead
 /// paired with itself included.
 ///
+/// The tokens of a row are those of its event: a reply that was logged on
+/// several lines has them once.
+///
 /// # Errors
 /// Any SQLite error.
 pub fn get_agent_transcript(
@@ -1223,12 +1226,13 @@ pub fn get_agent_transcript(
     };
 
     let mut stmt = conn.prepare(
-        "SELECT id, seq, timestamp, role, model, \
-                input_tokens, output_tokens, \
-                cache_create_tokens, cache_read_tokens, \
-                content_text, tools_json, raw_json, \
-                is_sidechain, uuid, parent_uuid, speed \
-         FROM messages WHERE session_fk = ? ORDER BY seq",
+        "SELECT m.id, m.seq, m.timestamp, m.role, m.model, \
+                COALESCE(e.input_tokens, 0), COALESCE(e.output_tokens, 0), \
+                COALESCE(e.cache_create_tokens, 0), COALESCE(e.cache_read_tokens, 0), \
+                m.content_text, m.tools_json, m.raw_json, \
+                m.is_sidechain, m.uuid, m.parent_uuid, m.speed \
+         FROM messages m LEFT JOIN usage_events e ON e.source_message_fk = m.id \
+         WHERE m.session_fk = ? ORDER BY m.seq",
     )?;
     let rows = stmt
         .query_map([agent_fk], |row| {
@@ -1287,7 +1291,9 @@ mod tests {
                  lead_session_id TEXT, config_json TEXT NOT NULL);
              CREATE TABLE usage_events (
                  id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL,
-                 session_id TEXT NOT NULL, cost_usd REAL NOT NULL);
+                 session_id TEXT NOT NULL, cost_usd REAL NOT NULL,
+                 source_message_fk INTEGER UNIQUE, input_tokens INTEGER, output_tokens INTEGER,
+                 cache_create_tokens INTEGER, cache_read_tokens INTEGER);
              INSERT INTO projects VALUES (1, 'claude', 'alpha', NULL, 'Alpha', 0.0, 0.0),
                                          (2, 'claude', 'beta',  NULL, 'Beta',  0.0, 0.0);",
         )
@@ -1704,17 +1710,19 @@ mod tests {
     fn the_transcript_row_keeps_the_select_order_and_coerces_only_is_sidechain() {
         let conn = store();
         add_session(&conn, 1, 1, "lead-1", 0);
-        conn.execute(
-            "INSERT INTO messages_202607 (id, session_fk, seq, timestamp, role, model, \
-                                          input_tokens, content_text, is_sidechain) \
-             VALUES (5, 1, 0, 'ts', 'user', NULL, 3, 'hi', NULL)",
-            [],
+        conn.execute_batch(
+            "INSERT INTO messages_202607 (id, session_fk, seq, timestamp, role, input_tokens)
+             VALUES (5, 1, 0, 'ts', 'assistant', 3), (6, 1, 1, 'ts', 'assistant', 3);
+             INSERT INTO usage_events (project_id, session_id, cost_usd, source_message_fk,
+                                       input_tokens, output_tokens, cache_create_tokens,
+                                       cache_read_tokens)
+             VALUES (1, 'lead-1', 0.1, 5, 3, 0, 0, 0), (1, 'lead-1', 0.0, 6, 0, 0, 0, 0);",
         )
-        .expect("row");
+        .expect("rows");
         let rows = get_agent_transcript(&conn, "lead-1", "lead-1")
             .expect("query")
             .expect("rows");
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 2);
         let keys: Vec<&str> = rows[0]
             .as_object()
             .expect("object")
@@ -1726,5 +1734,6 @@ mod tests {
         assert_eq!(rows[0]["is_sidechain"], Value::Bool(false));
         assert_eq!(rows[0]["model"], Value::Null);
         assert_eq!(rows[0]["input_tokens"], Value::from(3));
+        assert_eq!(rows[1]["input_tokens"], Value::from(0), "the same reply");
     }
 }

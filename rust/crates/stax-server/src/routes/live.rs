@@ -658,6 +658,7 @@ mod tests {
                output_tokens INTEGER NOT NULL DEFAULT 0,
                cache_read_tokens INTEGER NOT NULL DEFAULT 0,
                cache_create_tokens INTEGER NOT NULL DEFAULT 0,
+               calls INTEGER NOT NULL DEFAULT 1,
                cost_source TEXT NOT NULL DEFAULT 'rate_card');
              CREATE TABLE message_tool_mart (
                id INTEGER PRIMARY KEY, message_id INTEGER NOT NULL,

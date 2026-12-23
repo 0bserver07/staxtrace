@@ -151,9 +151,6 @@ pub struct FileReport {
     pub marts_refreshed: bool,
     /// The messages Python would have written to the log.
     pub notes: Vec<String>,
-    /// Rowids of the `messages` rows this call inserted, in insert order — what
-    /// the watcher's straggler normalize is scoped to.
-    pub new_message_ids: Vec<i64>,
 }
 
 /// Ingest all new records from `session` in a single transaction.
@@ -341,7 +338,6 @@ fn ingest_body(
     }
 
     report.messages_added = count_added;
-    report.new_message_ids = new_message_ids;
     Ok(())
 }
 
@@ -886,8 +882,8 @@ fn normalize_new_messages(
                 report.rows_raised += 1;
                 continue;
             };
-            for event in &events {
-                if crate::normalize::pass::insert_event(conn, row, event)? {
+            for event in events {
+                if crate::normalize::pass::insert_event(conn, ctx, row, event)? {
                     report.events_inserted += 1;
                 } else {
                     report.events_skipped_duplicate += 1;
@@ -1226,17 +1222,6 @@ mod tests {
         assert!(!report.marts_refreshed);
         assert_eq!(testdb::count(&conn, "mart_watermark"), 0);
         assert_eq!(testdb::count(&conn, "daily_mart"), 0);
-        let ids: Vec<i64> = conn
-            .prepare("SELECT id FROM messages ORDER BY seq")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(
-            report.new_message_ids, ids,
-            "every inserted rowid, in insert order"
-        );
     }
 
     #[test]

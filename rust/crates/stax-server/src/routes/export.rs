@@ -163,12 +163,9 @@ fn build_export(
     let conn = state
         .connect()
         .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    let engine = crate::pricing::engine(&conn, state.package_dir())
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
 
     run_export(
         &conn,
-        &engine,
         format,
         period,
         provider,

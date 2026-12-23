@@ -143,11 +143,8 @@ fn compute(
     now: Instant,
 ) -> Result<(Value, Vec<Value>), HttpError> {
     let conn = state.connect().map_err(|err| any_500(&err))?;
-    let engine = crate::pricing::engine(&conn, state.package_dir()).map_err(|err| any_500(&err))?;
-
-    let entries =
-        yield_tracker::compute_yield(&conn, period, project_filter, cap, now, &SystemGit, &engine)
-            .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let entries = yield_tracker::compute_yield(&conn, period, project_filter, cap, now, &SystemGit)
+        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
 
     // `sorted(entries, key=lambda e: e.cost_usd, reverse=True)` — a COPY, so
     // `entries` (and therefore the summary below) keeps start-time order.

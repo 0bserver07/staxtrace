@@ -329,7 +329,7 @@ const CACHE_COST_BASE_UNIT_SCALE: f64 = 1_000_000.0;
 ///
 /// `errors_by_category` is deliberately absent: it is a JSON map and is merged
 /// key-wise by [`errors_block_from_marts`] off the *unmerged* rows.
-const PROJECT_MART_ADDITIVE: [&str; 19] = [
+const PROJECT_MART_ADDITIVE: [&str; 17] = [
     "total_messages",
     "total_sessions",
     "total_input_tokens",
@@ -344,13 +344,9 @@ const PROJECT_MART_ADDITIVE: [&str; 19] = [
     "total_commands",
     "total_records",
     "total_errors",
-    "total_cache_read_messages",
     "total_commands_followed_by_interruption",
     "total_command_tools",
     "total_command_steps",
-    // NOT in Python's tuple — see `merge_project_mart_rows`, which carries the
-    // identity columns separately. Kept out of the numeric loop.
-    "",
 ];
 
 // ── shared helpers ───────────────────────────────────────────────────────────
@@ -535,7 +531,7 @@ fn get_project_mart_row(
                 total_tool_use_messages, total_tool_result_messages, \
                 total_commands, \
                 total_records, total_errors, errors_by_category, \
-                total_cache_read_messages, total_commands_followed_by_interruption, \
+                total_commands_followed_by_interruption, \
                 total_command_tools, total_command_steps \
          FROM project_mart WHERE project_id = ?",
     )?;
@@ -644,10 +640,7 @@ fn in_clause(prefix: &str, count: usize) -> String {
 /// `mart_queries.tool_mart_for_project`, narrowed to the one field
 /// `_tools_usage_from_marts` reads.
 ///
-/// The full helper returns eight fields per tool; `/api/dashboard-data` sums
-/// only `calls` (`SUM(event_count)`, the 1/N attribution unit). Returned in
-/// `GROUP BY tool_name` order so the caller's insertion order is SQLite's, as
-/// Python's dict iteration is.
+/// Every call counts, as in the full statistics.
 fn tool_mart_calls_for_project(
     conn: &Connection,
     project_id: i64,
@@ -656,7 +649,7 @@ fn tool_mart_calls_for_project(
         return Ok(Vec::new());
     }
     let mut stmt = conn.prepare(
-        "SELECT tool_name, SUM(event_count) AS calls \
+        "SELECT tool_name, SUM(calls_total) AS calls \
          FROM tool_mart WHERE project_id = ? GROUP BY tool_name",
     )?;
     let rows = stmt.query_map([project_id], |row| {
@@ -924,9 +917,6 @@ fn merge_project_mart_rows(rows: &[Option<Map<String, Value>>]) -> Option<Map<St
     }
     let mut merged = Map::new();
     for key in PROJECT_MART_ADDITIVE {
-        if key.is_empty() {
-            continue;
-        }
         // `merged = {k: 0 for k in ...}` then `merged[k] += r.get(k) or 0`. The
         // seed is an int, so a column that is all-integer stays an int on the
         // wire and one carrying a float (`total_cost_usd`) becomes a float the
@@ -1003,9 +993,8 @@ fn mart_int(row: Option<&Map<String, Value>>, key: &str) -> i64 {
 
 /// `_cache_block_from_mart`.
 ///
-/// `hit_rate` is `round(w_read / asst * 100, 1)` guarded by `if asst`, and the
-/// guard's fallback is the **float** `0.0` — so an assistant-less project emits
-/// `0.0`, not `0`. `round` is CPython's ties-to-even, not `f64::round`.
+/// `hit_rate` is the share of the tokens sent that came out of the cache, in
+/// percent with one decimal, rounded ties-to-even like CPython's `round`.
 fn cache_block_from_mart(merged: Option<&Map<String, Value>>, cost_saved_units: f64) -> Value {
     let mut block = Map::new();
     // `if not merged_row:` — the whole block collapses to one key.
@@ -1015,14 +1004,8 @@ fn cache_block_from_mart(merged: Option<&Map<String, Value>>, cost_saved_units: 
     }
     let created = mart_int(merged, "total_cache_create");
     let read = mart_int(merged, "total_cache_read");
-    let asst = mart_int(merged, "total_assistant_messages");
-    let w_read = mart_int(merged, "total_cache_read_messages");
-    #[allow(clippy::cast_precision_loss)]
-    let hit_rate = if asst == 0 {
-        0.0
-    } else {
-        round_py(w_read as f64 / asst as f64 * 100.0, 1)
-    };
+    let sent = Tokens::new(mart_int(merged, "total_input_tokens"), 0, created, read);
+    let hit_rate = round_py(sent.cache_hit_rate() * 100.0, 1);
     block.insert("total_created".to_owned(), Value::from(created));
     block.insert("total_read".to_owned(), Value::from(read));
     block.insert("tokens_saved".to_owned(), Value::from(read - created));
@@ -1886,7 +1869,7 @@ fn messages_summary_from_marts(conn: &Connection, project_ids: &[i64]) -> rusqli
     Ok(Value::Object(out))
 }
 
-/// `_summary_by_model_and_tokens` — one scoped `GROUP BY` over `messages`.
+/// The messages of each model, and the tokens they were billed for.
 ///
 /// Same list-subquery idiom as [`count_project_messages`], and for the same
 /// reason. A row with no model is keyed `"N/A"`, because that is the
@@ -1909,8 +1892,7 @@ fn summary_by_model_and_tokens(
         .collect::<Vec<_>>()
         .join(",");
     let sql = format!(
-        "SELECT COALESCE(NULLIF(m.model, ''), 'N/A') AS model, COUNT(*) AS n, \
-                SUM(COALESCE(m.input_tokens, 0) + COALESCE(m.output_tokens, 0)) AS tok \
+        "SELECT COALESCE(NULLIF(m.model, ''), 'N/A') AS model, COUNT(*) AS n \
          FROM messages m \
          WHERE m.session_fk IN (SELECT id FROM sessions WHERE project_id IN ({placeholders})) \
          GROUP BY 1"
@@ -1920,16 +1902,21 @@ fn summary_by_model_and_tokens(
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, Option<i64>>(1)?.unwrap_or(0),
-            row.get::<_, Option<i64>>(2)?.unwrap_or(0),
         ))
     })?;
     let mut by_model = Map::new();
-    let mut total_tokens = 0_i64;
     for row in rows {
-        let (model, count, tokens) = row?;
+        let (model, count) = row?;
         by_model.insert(model, Value::from(count));
-        total_tokens += tokens;
     }
+    let total_tokens = conn.query_row(
+        &format!(
+            "SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM usage_events \
+             WHERE project_id IN ({placeholders})"
+        ),
+        rusqlite::params_from_iter(project_ids.iter()),
+        |row| row.get(0),
+    )?;
     Ok((by_model, total_tokens))
 }
 
@@ -2289,27 +2276,25 @@ mod tests_batch_c {
     }
 
     #[test]
-    fn the_cache_hit_rate_guard_yields_a_float_zero_not_an_int() {
+    fn the_cache_block_of_a_project() {
         let row = mart_row(json!({
-            "total_cache_create": 10, "total_cache_read": 4,
-            "total_assistant_messages": 0, "total_cache_read_messages": 0,
+            "total_input_tokens": 26, "total_cache_create": 10, "total_cache_read": 4,
         }));
         // tokens_saved goes NEGATIVE below break-even, and that is the point of
         // the field; break_even_achieved reports the same fact as a bool.
         assert_eq!(
             stax_memory::pyjson::dumps_http(&cache_block_from_mart(Some(&row), 0.0)),
-            r#"{"total_created":10,"total_read":4,"tokens_saved":-6,"cost_saved_base_units":0.0,"break_even_achieved":false,"hit_rate":0.0}"#
+            r#"{"total_created":10,"total_read":4,"tokens_saved":-6,"cost_saved_base_units":0.0,"break_even_achieved":false,"hit_rate":10.0}"#
         );
     }
 
     #[test]
     fn the_cache_hit_rate_rounds_the_way_cpython_does() {
         let row = mart_row(json!({
-            "total_cache_create": 1, "total_cache_read": 2,
-            "total_assistant_messages": 3, "total_cache_read_messages": 1,
+            "total_input_tokens": 3, "total_cache_create": 1, "total_cache_read": 2,
         }));
         let block = cache_block_from_mart(Some(&row), 1.0);
-        // 1/3*100 = 33.333… → 33.3 at one decimal, ties-to-even.
+        // 2/6*100 = 33.333… → 33.3 at one decimal, ties-to-even.
         assert_eq!(block["hit_rate"], json!(33.3));
         assert_eq!(block["break_even_achieved"], json!(true));
     }

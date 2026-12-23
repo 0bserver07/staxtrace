@@ -60,7 +60,7 @@ mod v005;
 mod v008;
 
 /// `schema.CURRENT_VERSION` — the version a fully migrated store reports.
-pub const CURRENT_VERSION: i64 = 30;
+pub const CURRENT_VERSION: i64 = 31;
 
 /// What a migration *is*: a file of DDL, or Rust that reads rows first.
 enum Body {
@@ -313,6 +313,11 @@ const MIGRATIONS: &[Migration] = &[
             "../../../assets/migrations/v030_live_indexes.sql"
         )),
     },
+    Migration {
+        version: 31,
+        name: "v031_reply_id",
+        body: Body::Sql(include_str!("../../../assets/migrations/v031_reply_id.sql")),
+    },
 ];
 
 /// `_ADD_COLUMN_GUARDS` — `version → (table, column)`.
@@ -335,6 +340,7 @@ const ADD_COLUMN_GUARDS: &[(i64, &str, &str)] = &[
     (27, "projects", "worktree_of"),
     (28, "sync_identity", "device_uuid"),
     (29, "sync_cursors", "remote_device_uuid"),
+    (31, "usage_events", "reply_id"),
 ];
 
 /// `_discover()`'s result, as `(version, file stem)` pairs in run order.
@@ -495,7 +501,7 @@ mod tests {
             "there is no v015 migration in the reference tree"
         );
         assert_eq!(versions.last().copied(), Some(CURRENT_VERSION));
-        assert_eq!(versions.len(), 29);
+        assert_eq!(versions.len(), 30);
     }
 
     #[test]
@@ -662,14 +668,14 @@ mod tests {
     }
 
     #[test]
-    fn every_intermediate_version_reaches_thirty() {
+    fn every_intermediate_version_reaches_the_current_one() {
         // The mid-version half of the differ, in-process: stopping anywhere and
         // resuming must land on the same schema as going straight through.
         let straight = fresh();
         apply(&straight).expect("straight through");
         let reference = schema_dump(&straight);
 
-        for stop in [1, 2, 4, 7, 8, 14, 23, 27, 29] {
+        for stop in [1, 2, 4, 7, 8, 14, 23, 27, 29, 30] {
             let conn = fresh();
             apply_to(&conn, stop);
             assert_eq!(user_version(&conn), stop, "stopping at {stop}");

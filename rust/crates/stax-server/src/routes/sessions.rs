@@ -185,8 +185,6 @@ fn session_fk_subquery(project_count: usize) -> String {
 struct SessionAggregate {
     user_messages: i64,
     assistant_messages: i64,
-    input_tokens: i64,
-    output_tokens: i64,
     model: Option<String>,
     tool_calls: i64,
 }
@@ -203,8 +201,6 @@ fn bulk_session_aggregates(
         "SELECT session_fk, \
          SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS user_messages, \
          SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) AS assistant_messages, \
-         COALESCE(SUM(input_tokens), 0) AS input_tokens, \
-         COALESCE(SUM(output_tokens), 0) AS output_tokens, \
          MAX(CASE WHEN model IS NOT NULL AND model != '' THEN model END) AS model, \
          COALESCE(SUM(json_array_length(tools_json)), 0) AS tool_calls \
          FROM messages \
@@ -226,10 +222,8 @@ fn bulk_session_aggregates(
                 // reproduced rather than assumed.
                 user_messages: row.get::<_, Option<i64>>(1)?.unwrap_or(0),
                 assistant_messages: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                input_tokens: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                output_tokens: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                model: row.get(5)?,
-                tool_calls: row.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                model: row.get(3)?,
+                tool_calls: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
             },
         ))
     })?;
@@ -434,11 +428,7 @@ fn jsonl_files_payload(
         let usage = usage
             .get(&(session.project_id, session.session_id.clone()))
             .copied()
-            .unwrap_or(SessionUsage {
-                input_tokens: aggregate.input_tokens,
-                output_tokens: aggregate.output_tokens,
-                cost_usd: 0.0,
-            });
+            .unwrap_or_default();
 
         let created = iso_to_ts(session.first_ts.as_deref());
         let mut obj = Map::new();
@@ -1232,6 +1222,11 @@ mod compare_tests {
                  message_count INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE messages (id INTEGER PRIMARY KEY, session_fk INTEGER NOT NULL, \
                  seq INTEGER NOT NULL, timestamp TEXT, raw_json TEXT);
+             CREATE TABLE usage_events (source_message_fk INTEGER UNIQUE, model TEXT, \
+                 speed TEXT, input_tokens INTEGER, output_tokens INTEGER, \
+                 cache_create_tokens INTEGER, cache_read_tokens INTEGER);
+             INSERT INTO usage_events VALUES
+                 (3, 'claude-opus-4-8', 'standard', 100, 200, 300, 400);
              INSERT INTO projects (id, provider, slug) VALUES
                  (1, 'claude', '-p-one'), (2, 'claude', '-p-two');
              INSERT INTO sessions (id, project_id, session_id) VALUES

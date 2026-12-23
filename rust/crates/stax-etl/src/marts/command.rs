@@ -60,6 +60,7 @@ struct WindowRow {
     cost_usd: f64,
     input_tokens: i64,
     output_tokens: i64,
+    calls: i64,
     session_fk: Option<i64>,
     event_seq: Option<i64>,
 }
@@ -148,7 +149,7 @@ fn replace(conn: &Connection, rows: Rows) -> Result<Vec<i64>> {
         if !bucket.sessions.contains(&r.session_id) {
             bucket.sessions.insert(r.session_id);
         }
-        bucket.event_count += 1;
+        bucket.event_count += r.calls;
         bucket.cost_usd += r.cost_usd;
         bucket.tokens_in += r.input_tokens;
         bucket.tokens_out += r.output_tokens;
@@ -233,7 +234,8 @@ fn each_event(
                e.session_id        AS session_id,
                e.cost_usd          AS cost_usd,
                e.input_tokens      AS input_tokens,
-               e.output_tokens     AS output_tokens
+               e.output_tokens     AS output_tokens,
+               e.calls             AS calls
           FROM usage_events e
          WHERE {which}
          ORDER BY e.id
@@ -252,6 +254,7 @@ fn each_event(
             cost_usd: r.get::<_, Option<f64>>("cost_usd")?.unwrap_or(0.0),
             input_tokens: r.get::<_, Option<i64>>("input_tokens")?.unwrap_or(0),
             output_tokens: r.get::<_, Option<i64>>("output_tokens")?.unwrap_or(0),
+            calls: r.get("calls")?,
             session_fk: None,
             event_seq: None,
         })

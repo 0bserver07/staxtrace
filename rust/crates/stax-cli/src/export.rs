@@ -40,7 +40,6 @@ use stax_reports::scope::Instant;
 
 use crate::click::Output;
 use crate::reports::{IngestFlags, click_exception, guard_refresh, open_store};
-use crate::status::{engine_for_cli, package_dir};
 
 /// `stax export`.
 #[derive(Debug, Args)]
@@ -88,7 +87,6 @@ pub struct ExportArgs {
 pub fn run_export_cmd(args: &ExportArgs) -> Result<Output> {
     let conn = open_store()?;
     guard_refresh(&conn, &args.ingest)?;
-    let engine = engine_for_cli(package_dir().as_deref())?;
 
     // `list(include) or None` / `list(exclude) or None`.
     let include = (!args.include.is_empty()).then_some(args.include.as_slice());
@@ -96,7 +94,6 @@ pub fn run_export_cmd(args: &ExportArgs) -> Result<Output> {
 
     let export = match run_export(
         &conn,
-        &engine,
         &args.format,
         args.period.as_deref(),
         args.provider.as_deref(),

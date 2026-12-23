@@ -206,8 +206,8 @@ fn normalize_and_insert(
     };
     let mut inserted = 0;
     let mut skipped = 0;
-    for event in &events {
-        if insert_event(conn, row, event)? {
+    for event in events {
+        if insert_event(conn, ctx, row, event)? {
             inserted += 1;
         } else {
             skipped += 1;
@@ -223,9 +223,18 @@ fn normalize_and_insert(
 /// chain. The `or`s are Python truthiness, so a `0` token count falls back the
 /// same way a missing one does — which is invisible here (both sides are 0) and
 /// would not be for a column where zero is meaningful.
-pub(crate) fn insert_event(conn: &Connection, row: &MsgRow, event: &UsageEvent) -> SqlResult<bool> {
+///
+/// Tokens that another event of the same reply counts are left out
+/// ([`crate::replies`]).
+pub(crate) fn insert_event(
+    conn: &Connection,
+    ctx: &NormalizeContext,
+    row: &MsgRow,
+    event: UsageEvent,
+) -> SqlResult<bool> {
     use rusqlite::types::Value as SqlValue;
 
+    let event = crate::replies::uncounted(conn, ctx, event)?;
     let provider = first_truthy_str(&[&event.provider, &super::row::str_or_empty(row, "provider")]);
     let account = if event.account.is_empty() {
         "default".to_string()
@@ -267,8 +276,8 @@ pub(crate) fn insert_event(conn: &Connection, row: &MsgRow, event: &UsageEvent) 
             session_id, ts, day, model, speed,
             input_tokens, output_tokens,
             cache_read_tokens, cache_create_tokens, reasoning_tokens,
-            cost_usd, cost_source, role, raw_extras
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            cost_usd, cost_source, role, raw_extras, reply_id, calls
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )?;
     let changed = stmt.execute(rusqlite::params![
         source_fk,
@@ -292,6 +301,8 @@ pub(crate) fn insert_event(conn: &Connection, row: &MsgRow, event: &UsageEvent) 
             .raw_extras
             .as_ref()
             .map_or(SqlValue::Null, |text| SqlValue::Text(text.clone())),
+        event.reply_id,
+        event.calls,
     ])?;
     Ok(changed > 0)
 }
@@ -366,7 +377,8 @@ mod tests {
                 cost_usd REAL NOT NULL DEFAULT 0.0,
                 cost_source TEXT NOT NULL DEFAULT 'rate_card',
                 role TEXT NOT NULL, raw_extras TEXT,
-                reasoning_tokens INTEGER NOT NULL DEFAULT 0);
+                reasoning_tokens INTEGER NOT NULL DEFAULT 0, reply_id TEXT,
+                calls INTEGER NOT NULL DEFAULT 1);
              CREATE UNIQUE INDEX uniq_events_msg ON usage_events(source_message_fk);
              INSERT INTO projects VALUES (1, 'claude'), (2, 'antigravity');
              INSERT INTO sessions VALUES (1, 'sess-a', 1), (2, 'sess-b', 2);

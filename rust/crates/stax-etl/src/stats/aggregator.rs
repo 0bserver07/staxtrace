@@ -583,8 +583,8 @@ impl SessionsCollector {
             if s.t0.is_empty() || r.timestamp < s.t0 {
                 s.t0.clone_from(&r.timestamp);
             }
-            if s.t1.is_empty() || r.timestamp > s.t1 {
-                s.t1.clone_from(&r.timestamp);
+            if *r.ended() > *s.t1 {
+                r.ended().clone_into(&mut s.t1);
             }
         }
         if r.is_error {
@@ -799,8 +799,8 @@ impl SessionCostCollector {
             if s.t0.is_empty() || r.timestamp < s.t0 {
                 s.t0.clone_from(&r.timestamp);
             }
-            if s.t1.is_empty() || r.timestamp > s.t1 {
-                s.t1.clone_from(&r.timestamp);
+            if *r.ended() > *s.t1 {
+                r.ended().clone_into(&mut s.t1);
             }
         }
         s.tokens.add(&r.tokens);
@@ -1162,22 +1162,37 @@ impl RetryCollector {
         }
 
         let mut per_tool_flags: OrderMap<Vec<bool>> = OrderMap::new();
-        // The output tokens of a tool's failed calls, and what they cost.
-        let mut per_tool_wasted: OrderMap<(i64, f64)> = OrderMap::new();
+        // The output tokens of the replies with a failed call of the tool, what
+        // they cost, and the last of them, which is counted once.
+        let mut per_tool_wasted: OrderMap<(i64, f64, Option<usize>)> = OrderMap::new();
 
         for i in 0..events.len() {
             let r = events[i];
             if r.kind != "assistant" || r.tools.is_empty() {
                 continue;
             }
-            let failed = next_record_signals_error(&events, i);
+            let one_failed = next_record_signals_error(&events, i);
+            // Which one, if the results say. Otherwise it stands for all.
+            let named: std::collections::HashSet<&str> = events[i + 1..]
+                .iter()
+                .take_while(|later| later.kind != "assistant")
+                .flat_map(|result| &result.failed_tool_ids)
+                .map(String::as_str)
+                .collect();
             for t in &r.tools {
+                let failed = one_failed
+                    && (named.is_empty()
+                        || (t.block.as_ref())
+                            .is_some_and(|call| named.contains(&*py_dict_key(&call.id))));
                 let name = t.name_key();
                 per_tool_flags.entry(&name, Vec::new).push(failed);
                 if failed {
-                    let (tokens, cost) = per_tool_wasted.entry(&name, Default::default);
-                    *tokens += r.tokens.output;
-                    *cost += r.cost(engine).output_cost;
+                    let (tokens, cost, last) = per_tool_wasted.entry(&name, Default::default);
+                    if *last != Some(i) {
+                        *last = Some(i);
+                        *tokens += r.tokens.output;
+                        *cost += r.cost(engine).output_cost;
+                    }
                 }
             }
         }
@@ -1202,7 +1217,7 @@ impl RetryCollector {
                     run = 0;
                 }
             }
-            let (wt, wc) = per_tool_wasted.get(name).copied().unwrap_or_default();
+            let (wt, wc, _) = per_tool_wasted.get(name).copied().unwrap_or_default();
             let mut row = Map::new();
             row.insert(
                 "interaction_id".into(),
@@ -1271,6 +1286,9 @@ impl SessionEfficiencyCollector {
         let s = self.s.entry(&r.session_id, SessionEfficiency::default);
         if !r.timestamp.is_empty() {
             s.timestamps.push(r.timestamp.clone());
+            if *r.ended() != *r.timestamp {
+                s.timestamps.push(r.ended().to_owned());
+            }
         }
         for t in &r.tools {
             s.tools.incr(&t.name_key(), 1);
@@ -1453,11 +1471,7 @@ const CACHE_COST_BASE_UNIT_SCALE: f64 = 1_000_000.0;
 
 #[derive(Default)]
 struct CacheCollector {
-    created: i64,
-    read: i64,
-    w_created: i64,
-    w_read: i64,
-    asst: i64,
+    tokens: Tokens,
     saved_usd: f64,
 }
 
@@ -1466,17 +1480,11 @@ impl CacheCollector {
         if r.kind != "assistant" {
             return;
         }
-        self.asst += 1;
         let cc = r.tokens.cache_creation;
         let cr = r.tokens.cache_read;
-        if cc != 0 {
-            self.w_created += 1;
-            self.created += cc;
-        }
-        if cr != 0 {
-            self.w_read += 1;
-            self.read += cr;
-        }
+        self.tokens.input += r.tokens.input;
+        self.tokens.cache_creation += cc;
+        self.tokens.cache_read += cr;
         if cc != 0 || cr != 0 {
             let cost = r.cost(engine);
             let uncached = r.cost_of(engine, &Tokens::new(cr + cc, 0, 0, 0));
@@ -1485,41 +1493,32 @@ impl CacheCollector {
     }
 
     fn result(&self) -> Value {
+        let (created, read) = (self.tokens.cache_creation, self.tokens.cache_read);
         #[allow(clippy::cast_precision_loss)]
-        let hr = if self.asst == 0 {
+        let eff = if created == 0 {
             PyNum::Int(0)
         } else {
-            PyNum::Float(self.w_read as f64 / self.asst as f64 * 100.0)
+            PyNum::Float(read as f64 / created as f64 * 100.0)
         };
         #[allow(clippy::cast_precision_loss)]
-        let eff = if self.created == 0 {
+        let roi = if created == 0 {
             PyNum::Int(0)
         } else {
-            PyNum::Float(self.read as f64 / self.created as f64 * 100.0)
+            PyNum::Float((read as f64 / created as f64 - 1.0) * 100.0)
         };
-        #[allow(clippy::cast_precision_loss)]
-        let roi = if self.created == 0 {
-            PyNum::Int(0)
-        } else {
-            PyNum::Float((self.read as f64 / self.created as f64 - 1.0) * 100.0)
-        };
-        let saved = self.read - self.created;
         let cost_saved = round_py(self.saved_usd * CACHE_COST_BASE_UNIT_SCALE, 2);
 
         let mut map = Map::new();
-        map.insert("total_created".into(), ji(self.created));
-        map.insert("total_read".into(), ji(self.read));
-        map.insert("messages_with_cache_read".into(), ji(self.w_read));
-        map.insert("messages_with_cache_created".into(), ji(self.w_created));
-        map.insert("assistant_messages".into(), ji(self.asst));
-        map.insert("hit_rate".into(), round_pynum(hr, 1).to_json());
-        map.insert("efficiency".into(), round_pynum(min_100(eff), 1).to_json());
-        map.insert("tokens_saved".into(), ji(saved));
-        map.insert("cost_saved_base_units".into(), jf(cost_saved));
+        map.insert("total_created".into(), ji(created));
+        map.insert("total_read".into(), ji(read));
         map.insert(
-            "break_even_achieved".into(),
-            Value::Bool(self.read > self.created),
+            "hit_rate".into(),
+            jf(round_py(self.tokens.cache_hit_rate() * 100.0, 1)),
         );
+        map.insert("efficiency".into(), round_pynum(min_100(eff), 1).to_json());
+        map.insert("tokens_saved".into(), ji(read - created));
+        map.insert("cost_saved_base_units".into(), jf(cost_saved));
+        map.insert("break_even_achieved".into(), Value::Bool(read > created));
         map.insert("cache_roi".into(), round_pynum(roi, 1).to_json());
         Value::Object(map)
     }
@@ -2337,7 +2336,7 @@ mod tests {
         );
         assert_eq!(stats["sessions"]["average_messages"].to_string(), "0");
         assert_eq!(stats["errors"]["rate"].to_string(), "0");
-        assert_eq!(stats["cache"]["hit_rate"].to_string(), "0");
+        assert_eq!(stats["cache"]["hit_rate"].to_string(), "0.0");
         assert_eq!(stats["cache"]["efficiency"].to_string(), "0");
         assert_eq!(stats["cache"]["cache_roi"].to_string(), "0");
         // …while `cost_saved_base_units` is `round(0.0 * 1e6, 2)` — a float.
@@ -2418,9 +2417,7 @@ mod tests {
         // The error's tool is attributed through `tool_use_id`, which only
         // works because `raw_data` survives a `Detail::Full` build.
         assert_eq!(stats["error_cost"]["errors_by_tool"], json!({"Read": 1}));
-        // Cache: one message wrote and one read, out of two assistant turns.
-        assert_eq!(stats["cache"]["assistant_messages"], json!(2));
-        assert_eq!(stats["cache"]["hit_rate"], json!(50.0));
+        assert_eq!(stats["cache"]["hit_rate"], json!(49.4));
         assert_eq!(stats["cache"]["tokens_saved"], json!(100));
         assert_eq!(stats["cache"]["break_even_achieved"], json!(true));
     }
@@ -2610,6 +2607,51 @@ mod tests {
         assert!((cost(vec![reply("no-such-agent", "gpt-5")]) - 1.25).abs() < 1e-9);
         let both = vec![reply("codex", "gpt-5"), reply("claude", "claude-opus-4-8")];
         assert!((cost(both) - 6.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn of_the_calls_of_a_reply_only_the_failed_one_failed() {
+        let call = |reply: &str, second: u32, output: i64, ids: &[&str]| {
+            let calls: Vec<Value> = ids
+                .iter()
+                .map(|id| json!({"type": "tool_use", "id": id, "name": "Bash", "input": {}}))
+                .collect();
+            json!({"type": "assistant", "timestamp": format!("2026-03-04T10:00:{second:02}+00:00"),
+                   "message": {"id": reply, "model": "claude-opus-4-8", "content": calls,
+                               "usage": {"output_tokens": output}}})
+        };
+        let result = |second: u32, id: &str, failed: bool| {
+            json!({"type": "human", "timestamp": format!("2026-03-04T10:00:{second:02}+00:00"),
+                   "message": {"content": [{"type": "tool_result", "tool_use_id": id,
+                                            "is_error": failed, "content": "x"}]}})
+        };
+        let ask = json!({"type": "human", "timestamp": "2026-03-04T10:00:00+00:00",
+                         "message": {"content": "go"}});
+        let stats =
+            |payloads| summarise(&dataset(payloads), "", 0, &engine())["retry_signals"].clone();
+        let signals = stats(vec![
+            ask.clone(),
+            call("m1", 1, 100, &["a", "b", "c"]),
+            result(2, "a", false),
+            result(3, "b", true),
+            result(4, "c", false),
+            call("m2", 5, 7, &["d"]),
+            result(6, "d", false),
+        ]);
+        assert_eq!(signals[0]["total_invocations"], 4);
+        assert_eq!(signals[0]["consecutive_failures"], 1);
+        assert_eq!(signals[0]["estimated_wasted_tokens"], 100);
+
+        // Two of them failed: their reply is wasted once.
+        let signals = stats(vec![
+            ask,
+            call("m1", 1, 100, &["a", "b"]),
+            result(2, "a", true),
+            result(3, "b", true),
+            call("m2", 5, 7, &["d"]),
+        ]);
+        assert_eq!(signals[0]["consecutive_failures"], 2);
+        assert_eq!(signals[0]["estimated_wasted_tokens"], 100);
     }
 
     #[test]

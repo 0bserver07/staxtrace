@@ -584,7 +584,7 @@ fn run_tool(
             let project = named_or_open(&conn, args.text("slug"), open_project)?;
             project_summary(&conn, &project).map_err(text)
         }
-        "get_cost_summary" => cost_summary(state, &conn, &args),
+        "get_cost_summary" => cost_summary(&conn, &args),
         "get_session_playback" => session_playback(&conn, &args),
         "recommend_mode" => {
             let found = stax_reports::mode_recommender::recommend(
@@ -730,13 +730,12 @@ fn project_summary(conn: &Connection, project: &Project) -> rusqlite::Result<Val
     )
 }
 
-fn cost_summary(state: &AppState, conn: &Connection, args: &Args<'_>) -> Result<Value, String> {
+fn cost_summary(conn: &Connection, args: &Args<'_>) -> Result<Value, String> {
     use crate::services::scope;
     let period = args.text("period").unwrap_or("month");
     let scope = scope::parse_period(period, scope::Instant::now_utc())?;
-    let engine = crate::pricing::engine(conn, state.package_dir()).map_err(text)?;
-    let report = crate::services::aggregate::build_report(conn, &scope, None, None, &engine)
-        .map_err(text)?;
+    let report =
+        crate::services::aggregate::build_report(conn, &scope, None, None).map_err(text)?;
     let most = usize::try_from(args.number("limit", 10, 25)).unwrap_or(10);
     let projects: Vec<Value> = report
         .by_project

@@ -38,7 +38,6 @@ use stax_reports::yield_tracker::{
 
 use crate::click::Output;
 use crate::reports::open_store;
-use crate::status::{engine_for_cli, package_dir};
 
 // ── context-budget ───────────────────────────────────────────────────────────
 
@@ -190,7 +189,6 @@ pub struct YieldArgs {
 pub fn run_yield(args: &YieldArgs) -> Result<Output> {
     let conn = open_store()?;
     crate::reports::guard_refresh(&conn, &args.ingest)?;
-    let engine = engine_for_cli(package_dir().as_deref())?;
     let project_filter = (!args.include.is_empty()).then_some(args.include.as_slice());
     let cap = yield_tracker::max_sessions_per_project(&stax_core::settings::env_named);
     let entries = compute_yield(
@@ -200,7 +198,6 @@ pub fn run_yield(args: &YieldArgs) -> Result<Output> {
         cap,
         Instant::now_utc(),
         &SystemGit,
-        &engine,
     )
     .map_err(|err| anyhow::anyhow!("{err:?}"))?;
     Ok(render_yield(&entries, &args.period, &args.format))

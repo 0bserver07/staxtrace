@@ -362,14 +362,11 @@ fn spend_for_window(
         .connect()
         .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
 
-    let engine = crate::pricing::engine(&conn, state.package_dir())
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-
     // `_spend_in_window` — one `Scope` built BY HAND, not through
     // `parse_period`: the label is the literal "plan-period" and the bounds are
     // naive midnight stamps, not the offset-aware ones `parse_period` renders.
     let scope = Scope::new(Some(since.clone()), Some(until.clone()), "plan-period");
-    let report = build_report(&conn, &scope, None, None, &engine)
+    let report = build_report(&conn, &scope, None, None)
         .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
     // `float(report["total_cost"])` — already a float; the cast is Python's.
     let used = report.total_cost;
@@ -504,7 +501,7 @@ mod tests {
              CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL);
              CREATE TABLE usage_events (
                  id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL,
-                 session_id TEXT, ts TEXT, cost_usd REAL);
+                 session_id TEXT, ts TEXT, cost_usd REAL, calls INTEGER NOT NULL DEFAULT 1);
              INSERT INTO projects (id, slug) VALUES (1, 'alpha');
              INSERT INTO usage_events (project_id, session_id, ts, cost_usd)
              VALUES (1, 's', '1999-01-01T00:00:00+00:00', 12.0);",
@@ -562,20 +559,11 @@ mod tests {
 
         let state = state_at(&home);
         let conn = state.connect().expect("store");
-        // `usage_events` exists but is EMPTY, so `_has_usage_events` is false and
-        // `build_report` takes the legacy `messages` path — the branch the
-        // differ can never reach on a backfilled harness store.
         conn.execute_batch(
             "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT NOT NULL);
-             CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL);
-             CREATE TABLE messages (
-                 id INTEGER PRIMARY KEY, session_fk INTEGER NOT NULL,
-                 timestamp TEXT, model TEXT, speed TEXT,
-                 input_tokens INTEGER, output_tokens INTEGER,
-                 cache_create_tokens INTEGER, cache_read_tokens INTEGER);
              CREATE TABLE usage_events (
                  id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL,
-                 session_id TEXT, ts TEXT, cost_usd REAL);",
+                 session_id TEXT, ts TEXT, cost_usd REAL, calls INTEGER NOT NULL DEFAULT 1);",
         )
         .expect("fixture");
         drop(conn);

@@ -40,6 +40,7 @@ pub struct RepriceReport {
 struct Outdated {
     id: i64,
     message_id: Option<i64>,
+    reply_id: Option<String>,
     provider: String,
     project_id: i64,
     session_id: String,
@@ -112,7 +113,7 @@ fn outdated_after(
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT id, source_message_fk, provider, project_id, session_id, day, model, speed, \
                 cost_usd, cost_source, ts, \
-                input_tokens, output_tokens, cache_create_tokens, cache_read_tokens \
+                input_tokens, output_tokens, cache_create_tokens, cache_read_tokens, reply_id \
            FROM usage_events WHERE id > ? ORDER BY id LIMIT {CHUNK}"
     ))?;
     let mut rows = stmt.query([after])?;
@@ -149,6 +150,7 @@ fn if_outdated(ctx: &NormalizeContext, row: &Row<'_>) -> Result<Option<Outdated>
     Ok(Some(Outdated {
         id: row.get(0)?,
         message_id: row.get(1)?,
+        reply_id: row.get(15)?,
         provider: row.get(2)?,
         project_id: row.get(3)?,
         session_id: row.get(4)?,
@@ -162,29 +164,51 @@ fn if_outdated(ctx: &NormalizeContext, row: &Row<'_>) -> Result<Option<Outdated>
     }))
 }
 
-/// The tool and command marts split an event by what its message holds.
+/// The tool and command marts split an event by what its reply and its message
+/// hold.
 fn attribute(conn: &Connection, event: Outdated) -> Result<Attributed> {
-    let message: Option<(i64, i64, Option<String>)> = conn
-        .prepare_cached("SELECT session_fk, seq, tools_json FROM messages WHERE id = ?")?
-        .query_row([event.message_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
+    let position: Option<(i64, i64)> = conn
+        .prepare_cached("SELECT session_fk, seq FROM messages WHERE id = ?")?
+        .query_row([event.message_id], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
-    let (tools_json, command) = match message {
-        Some((session_fk, seq, tools_json)) => {
-            (tools_json, find_command_for(conn, session_fk, seq)?)
-        }
-        None => (None, NO_PROMPT.to_owned()),
+    let command = match position {
+        Some((session_fk, seq)) => find_command_for(conn, session_fk, seq)?,
+        None => NO_PROMPT.to_owned(),
     };
-    let tools = parse_tool_names(tools_json.as_deref())
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
+    let mut tools: Vec<String> = Vec::new();
+    for message in messages_of(conn, &event)? {
+        let called: Option<Option<String>> = conn
+            .prepare_cached("SELECT tools_json FROM messages WHERE id = ?")?
+            .query_row([message], |row| row.get(0))
+            .optional()?;
+        for (name, _) in parse_tool_names(called.flatten().as_deref()) {
+            if !tools.contains(&name) {
+                tools.push(name);
+            }
+        }
+    }
     Ok(Attributed {
         event,
         tools,
         command,
     })
+}
+
+/// The messages whose tools `tool_mart` splits this event over: all of its
+/// reply's that are in the same row of it, or its own.
+fn messages_of(conn: &Connection, event: &Outdated) -> Result<Vec<i64>> {
+    let Some(reply) = &event.reply_id else {
+        return Ok(event.message_id.into_iter().collect());
+    };
+    let mut lines = conn.prepare_cached(
+        "SELECT source_message_fk FROM usage_events \
+          WHERE reply_id = ? AND day = ? AND project_id = ? AND provider = ? ORDER BY id",
+    )?;
+    let ids = lines.query_map(
+        params![reply, event.day, event.project_id, event.provider],
+        |row| row.get(0),
+    )?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Stamp one chunk and move the marts by the same amount, in one transaction.

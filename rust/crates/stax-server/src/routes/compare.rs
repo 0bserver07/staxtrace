@@ -109,11 +109,8 @@ async fn get_compare(State(state): State<AppState>, RawQuery(raw): RawQuery) -> 
         let conn = worker
             .connect()
             .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-        let engine = crate::pricing::engine(&conn, worker.package_dir())
-            .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
         build_compare_payload(
             &conn,
-            &engine,
             &period,
             project_filter.as_deref(),
             provider_filter.as_deref(),

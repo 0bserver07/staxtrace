@@ -99,7 +99,9 @@ const INGEST_SCHEMA: &str = r"
         cost_usd            REAL NOT NULL DEFAULT 0.0,
         cost_source         TEXT NOT NULL DEFAULT 'rate_card',
         role                TEXT NOT NULL DEFAULT 'assistant',
-        raw_extras          TEXT);
+        raw_extras          TEXT,
+        reply_id            TEXT,
+        calls               INTEGER NOT NULL DEFAULT 1);
     CREATE UNIQUE INDEX uniq_events_msg ON usage_events(source_message_fk);
 
     CREATE TABLE ingest_log (

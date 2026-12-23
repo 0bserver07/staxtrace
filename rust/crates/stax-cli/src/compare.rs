@@ -31,7 +31,6 @@ use stax_reports::scope::Instant;
 
 use crate::click::Output;
 use crate::reports::{IngestFlags, guard_refresh, open_store};
-use crate::status::{engine_for_cli, package_dir};
 
 /// The `Console(width=160)` literal in `_render_compare_table`.
 const COMPARE_CONSOLE_WIDTH: usize = 160;
@@ -69,16 +68,12 @@ pub struct CompareArgs {
 pub fn run_compare(args: &CompareArgs) -> Result<Output> {
     let conn = open_store()?;
     guard_refresh(&conn, &args.ingest)?;
-    let engine = engine_for_cli(package_dir().as_deref())?;
 
-    // `list(project) or None` — an empty tuple is `None`, which `compare_models`
-    // reads as "no filter" and which additionally selects the mart fast path.
-    // An empty *list* would take the message path and filter everything out.
+    // No `--project` is no filter.
     let project_filter = (!args.project.is_empty()).then_some(args.project.as_slice());
 
     let payload = build_compare_payload(
         &conn,
-        &engine,
         &args.period,
         project_filter,
         args.provider.as_deref(),
@@ -159,7 +154,7 @@ pub fn render_compare_table(payload: &Value) -> String {
         ("Sessions", Right),
         ("Calls", Right),
         ("1-shot%", Right),
-        ("Retry", Right),
+        ("Calls/session", Right),
         ("Cache%", Right),
         ("$/call", Right),
         ("$/session", Right),
@@ -176,7 +171,7 @@ pub fn render_compare_table(payload: &Value) -> String {
             py_thousands(int_of(row, "sessions")),
             py_thousands(int_of(row, "calls")),
             format!("{:.1}%", float_of(row, "one_shot_pct") * 100.0),
-            format!("{:.2}", float_of(row, "retry_rate")),
+            format!("{:.1}", float_of(row, "calls_per_session")),
             format!("{:.1}%", float_of(row, "cache_hit_rate") * 100.0),
             format!("${:.4}", float_of(row, "cost_per_call")),
             format!("${:.2}", float_of(row, "cost_per_session")),
@@ -254,7 +249,7 @@ mod tests {
                 "sessions": 1234,
                 "calls": 5678,
                 "one_shot_pct": 0.125,
-                "retry_rate": 3.5,
+                "calls_per_session": 3.5,
                 "cache_hit_rate": 0.9,
                 "cost_per_call": 0.001_25,
                 "cost_per_session": 12.5,
@@ -270,7 +265,7 @@ mod tests {
             "Sessions",
             "Calls",
             "1-shot%",
-            "Retry",
+            "Calls/session",
             "Cache%",
             "$/call",
             "$/session",
@@ -282,7 +277,7 @@ mod tests {
         assert!(text.contains("1,234"), "sessions are `:,`");
         assert!(text.contains("5,678"), "calls are `:,`");
         assert!(text.contains("12.5%"), "one_shot_pct is `*100:.1f`");
-        assert!(text.contains("3.50"), "retry_rate is `:.2f`");
+        assert!(text.contains("3.5"), "calls per session");
         assert!(text.contains("90.0%"), "cache_hit_rate is `*100:.1f`");
         assert!(text.contains("$0.0013"), "cost_per_call is `:.4f`");
         assert!(text.contains("$12.50"), "cost_per_session is `:.2f`");
@@ -299,7 +294,7 @@ mod tests {
                 "model": format!("some-fairly-long-model-name-{index}"),
                 "provider": "anthropic",
                 "sessions": 10, "calls": 20,
-                "one_shot_pct": 0.5, "retry_rate": 1.0, "cache_hit_rate": 0.25,
+                "one_shot_pct": 0.5, "calls_per_session": 1.0, "cache_hit_rate": 0.25,
                 "cost_per_call": 0.5, "cost_per_session": 1.0, "total_cost": 2.0,
                 "total_tokens": 3,
             }));

@@ -32,7 +32,8 @@
 //! `build_enriched_dataset`'s keep their `ORDER BY m.timestamp` exactly as
 //! Python wrote them.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -256,8 +257,6 @@ pub struct Record {
     pub provider: Arc<str>,
     /// `_speed_from(msg)` — `"fast"` or `"standard"`.
     pub speed: &'static str,
-    /// Whether `tokens["cache_read"]` is truthy — the `cache.hit_rate` numerator.
-    pub cache_read_truthy: bool,
     /// Python's `rec.model and rec.model != "N/A"`, precomputed.
     pub model_named: bool,
     /// `messages.id`, or 0 for an entry that did not come from the store.
@@ -265,6 +264,11 @@ pub struct Record {
     /// Where SQLite sorts the row's own `timestamp` column: NULL (0) before
     /// empty (1) before a time (2). See [`Builder::finish_in_time_order`].
     time_rank: u8,
+    /// The time of the reply's last line, if it was logged on several.
+    last_line: Option<Box<str>>,
+    /// A further line of a reply that has its own record. Only
+    /// [`Detail::Full`] has those.
+    pub further: bool,
 }
 
 /// The parts of a log line that identify it, passed through to the message list
@@ -296,6 +300,44 @@ impl Record {
     #[must_use]
     pub fn is_timed(&self) -> bool {
         self.time_rank == 2
+    }
+
+    /// When the last line of it was logged.
+    #[must_use]
+    pub fn ended(&self) -> &str {
+        self.last_line.as_deref().unwrap_or(&self.timestamp)
+    }
+
+    /// What `ORDER BY timestamp` sorts the row by. Only a row with a time of its
+    /// own is ordered by it: for the others, [`Record::timestamp`] came from the
+    /// payload.
+    fn time_key(&self) -> (u8, &str) {
+        let time = if self.is_timed() { &self.timestamp } else { "" };
+        (self.time_rank, time)
+    }
+
+    /// Take in a further line of the same reply, which is there from its earliest
+    /// line to its latest.
+    fn absorb(&mut self, mut line: Self) {
+        if line.time_key() < self.time_key() {
+            std::mem::swap(&mut self.timestamp, &mut line.timestamp);
+            self.time_rank = line.time_rank;
+        }
+        if *line.timestamp > *self.ended() {
+            self.last_line = Some(line.timestamp.into());
+        }
+        self.tokens.add(&line.tokens);
+        self.tools.extend(line.tools);
+        self.is_error |= line.is_error;
+        self.error_category = self.error_category.take().or(line.error_category);
+        self.is_interruption |= line.is_interruption;
+        self.content_is_interrupt |= line.content_is_interrupt;
+        self.content_is_api_abort |= line.content_is_api_abort;
+        self.content_opens_with_error |= line.content_opens_with_error;
+        if line.model_named && !self.model_named {
+            self.model_named = true;
+            self.model = line.model;
+        }
     }
 
     /// A reply of a model the log names. Nothing else costs anything.
@@ -353,7 +395,7 @@ pub struct Interaction {
     pub model: Value,
     /// `len(tools_used)` after dedup.
     pub tool_count: usize,
-    /// `len(responses)`.
+    /// How many replies `responses` are.
     pub assistant_steps: usize,
     /// Never set by the builder — Python's field defaults to `False` and
     /// nothing assigns it. Carried so the shape is not silently narrower.
@@ -417,10 +459,18 @@ pub fn build_with<I: IntoIterator<Item = TaggedEntry>>(
 /// Builds a dataset one entry at a time. Each payload is reduced to its record
 /// and dropped before the next is read, so a project never sits in memory as
 /// parsed JSON.
+///
+/// Claude Code logs a reply on a line for each thing in it: what it thought,
+/// what it said, every tool it called. They are one record here, in the place
+/// of the first. Only [`Detail::Full`], which is there to show what was logged,
+/// keeps the lines apart.
 pub struct Builder {
     detail: Detail,
     records: Vec<Record>,
     names: HashSet<Arc<str>>,
+    by_line: bool,
+    /// Where the record of each reply is, by its session and id.
+    replies: HashMap<(Arc<str>, String), usize>,
 }
 
 impl Builder {
@@ -437,7 +487,15 @@ impl Builder {
             detail,
             records: Vec::with_capacity(records),
             names: HashSet::new(),
+            by_line: detail == Detail::Full,
+            replies: HashMap::new(),
         }
+    }
+
+    /// Keep the lines of a reply apart whatever the detail.
+    pub(super) fn line_by_line(mut self) -> Self {
+        self.by_line = true;
+        self
     }
 
     /// Classify an entry and keep its record. A copy of a request that an
@@ -466,8 +524,23 @@ impl Builder {
     fn push_tagged(&mut self, entry: TaggedEntry) {
         let session_id = self.shared(&entry.session_id);
         let provider = self.shared(&entry.provider);
-        self.records
-            .push(parse_entry(entry, self.detail, session_id, provider));
+        let reply = (entry.kind == "assistant")
+            .then(|| entry.payload.pointer("/message/id"))
+            .flatten()
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let mut record = parse_entry(entry, self.detail, Arc::clone(&session_id), provider);
+        if let Some(reply) = reply {
+            match self.replies.entry((session_id, reply)) {
+                Entry::Vacant(new) => {
+                    new.insert(self.records.len());
+                }
+                Entry::Occupied(_) if self.by_line => record.further = true,
+                Entry::Occupied(first) => return self.records[*first.get()].absorb(record),
+            }
+        }
+        self.records.push(record);
     }
 
     fn shared(&mut self, text: &str) -> Arc<str> {
@@ -494,22 +567,14 @@ impl Builder {
 
     /// The records alone, as [`Builder::finish_in_time_order`] orders them.
     pub(super) fn in_time_order(mut self) -> Vec<Record> {
-        // Only a row with a time of its own (rank 2) is ordered by it: for the
-        // others `Record::timestamp` came from the payload.
-        fn key(r: &Record) -> (u8, &str) {
-            (
-                r.time_rank,
-                if r.time_rank == 2 { &r.timestamp } else { "" },
-            )
-        }
-        self.records.sort_by(|a, b| key(a).cmp(&key(b)));
+        self.records.sort_by(|a, b| a.time_key().cmp(&b.time_key()));
         self.records
     }
 }
 
 /// The dataset of records that are already in order.
 pub(crate) fn assemble(records: Vec<Record>) -> EnrichedDataset {
-    let interactions = deduplicate(group(&records));
+    let interactions = deduplicate(group(&records), &records);
     EnrichedDataset {
         records,
         interactions,
@@ -560,8 +625,8 @@ pub(super) fn group(records: &[Record]) -> Vec<Interaction> {
                 act.model = rec.model.clone();
             }
             act.tools_used.extend(rec.tools.iter().cloned());
-            if !rec.timestamp.is_empty() && rec.timestamp > act.end_time {
-                act.end_time = rec.timestamp.clone();
+            if *rec.ended() > *act.end_time {
+                act.end_time = rec.ended().to_owned();
             }
         } else if rec.has_tool_result {
             act.tool_results.push(i);
@@ -574,7 +639,7 @@ pub(super) fn group(records: &[Record]) -> Vec<Interaction> {
 }
 
 /// Steps 3 and 4: one interaction per key, its tools counted once each.
-fn deduplicate(interactions: Vec<Interaction>) -> Vec<Interaction> {
+fn deduplicate(interactions: Vec<Interaction>, records: &[Record]) -> Vec<Interaction> {
     // step 3 — deduplicate_interactions (insertion-ordered, first-wins on ties)
     let mut keys: Vec<String> = Vec::new();
     let mut best: std::collections::HashMap<String, Interaction> = std::collections::HashMap::new();
@@ -613,7 +678,11 @@ fn deduplicate(interactions: Vec<Interaction>) -> Vec<Interaction> {
             deduped.push(t);
         }
         ix.tool_count = deduped.len();
-        ix.assistant_steps = ix.responses.len();
+        ix.assistant_steps = ix
+            .responses
+            .iter()
+            .filter(|&&i| !records[i].further)
+            .count();
         ix.has_task_tool = deduped.iter().any(|t| {
             t.block
                 .as_ref()
@@ -735,7 +804,6 @@ fn parse_entry(
         content_is_interrupt,
         content_is_api_abort,
         content_opens_with_error,
-        cache_read_truthy: tokens.cache_read != 0,
         tokens,
         tools,
         is_error: te.is_error,
@@ -749,6 +817,8 @@ fn parse_entry(
         model_named,
         row_id: 0,
         time_rank: 2,
+        last_line: None,
+        further: false,
     }
 }
 
@@ -1058,6 +1128,74 @@ mod tests {
     }
 
     #[test]
+    fn the_lines_of_a_reply_are_one_record() {
+        let line = |reply: &str, time: &str, output: i64, block: Value| {
+            entry(json!({"type": "assistant", "timestamp": time, "message": {
+                "id": reply, "role": "assistant", "content": [block],
+                "usage": {"output_tokens": output}}}))
+        };
+        let logged = || {
+            tag(vec![
+                entry(json!({"type": "human", "timestamp": "t1", "message": {"content": "ask"}})),
+                line("a", "t2", 5, json!({"type": "text", "text": "on it"})),
+                line(
+                    "a",
+                    "t3",
+                    2,
+                    json!({"type": "tool_use", "id": "x", "name": "Read"}),
+                ),
+                // The first call is answered before the last is logged.
+                entry(
+                    json!({"type": "human", "timestamp": "t4", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "x", "content": "out"}]}}),
+                ),
+                line(
+                    "a",
+                    "t5",
+                    1,
+                    json!({"type": "tool_use", "id": "y", "name": "Edit"}),
+                ),
+                line("b", "t6", 9, json!({"type": "text", "text": "done"})),
+            ])
+        };
+        for detail in [Detail::Lean, Detail::Stats] {
+            let ds = build_with(logged(), detail);
+            let output: Vec<i64> = ds.records.iter().map(|r| r.tokens.output).collect();
+            assert_eq!(output, [0, 8, 0, 9], "{detail:?}");
+            let reply = &ds.records[1];
+            assert_eq!((&*reply.timestamp, reply.ended()), ("t2", "t5"));
+            assert_eq!(reply.tools.len(), 2);
+            let ix = &ds.interactions[0];
+            assert_eq!((ix.assistant_steps, ix.tool_count), (2, 2));
+            assert_eq!(ix.responses, [1, 3]);
+        }
+
+        let ds = build_with(logged(), Detail::Full);
+        let further: Vec<bool> = ds.records.iter().map(|r| r.further).collect();
+        assert_eq!(further, [false, false, true, false, true, false]);
+        let ix = &ds.interactions[0];
+        assert_eq!((ix.assistant_steps, ix.tool_count), (2, 2));
+        assert_eq!(ix.responses.len(), 4, "every line is there to show");
+    }
+
+    #[test]
+    fn a_reply_that_two_sessions_have_is_a_record_in_each() {
+        let line = |session: &str, time: &str| RawEntry {
+            session_id: session.into(),
+            ..entry(json!({"type": "assistant", "timestamp": time,
+                           "message": {"id": "a", "content": "hi"}}))
+        };
+        let ds = build(tag(vec![
+            line("s", "t1"),
+            line("a-fork-of-s", "t1"),
+            line("s", "t2"),
+            line("a-fork-of-s", "t2"),
+        ]));
+        let sessions: Vec<&str> = ds.records.iter().map(|r| &*r.session_id).collect();
+        assert_eq!(sessions, ["s", "a-fork-of-s"]);
+    }
+
+    #[test]
     fn tool_result_turns_do_not_start_an_interaction() {
         let tagged = tag(vec![
             entry(json!({"type": "human", "timestamp": "t1", "message": {"content": "ask"}})),
@@ -1128,20 +1266,6 @@ mod tests {
         ]);
         let ds = build(tagged);
         assert_eq!(ds.interactions[0].tool_count, 3);
-    }
-
-    #[test]
-    fn cache_read_truthiness_follows_the_wire_value() {
-        let mk = |usage: Value| {
-            let ds = build(tag(vec![entry(
-                json!({"type": "assistant", "message": {"usage": usage}}),
-            )]));
-            ds.records[0].cache_read_truthy
-        };
-        assert!(mk(json!({"cache_read_input_tokens": 12})));
-        assert!(!mk(json!({"cache_read_input_tokens": 0})));
-        assert!(!mk(json!({"cache_read_input_tokens": null})));
-        assert!(!mk(json!({})));
     }
 
     #[test]

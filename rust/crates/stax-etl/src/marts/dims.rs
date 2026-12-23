@@ -66,8 +66,6 @@ pub(super) struct Totals {
     /// `len(EnrichedDataset.records)` — the all-kinds record count `errors.rate`
     /// divides by. Distinct from `total_messages`, which is billable events.
     records: i64,
-    /// `_CacheCollector.w_read` — the `cache.hit_rate` numerator.
-    cache_read_messages: i64,
     /// `_ErrorsCollector.by_category`, in order of first occurrence: that is
     /// the order `json.dumps` writes a `Counter` in.
     errors: Vec<(String, i64)>,
@@ -106,9 +104,6 @@ impl Totals {
             if !record.tools.is_empty() {
                 self.tool_use += 1;
             }
-            if record.cache_read_truthy {
-                self.cache_read_messages += 1;
-            }
         }
         if record.is_error {
             // `rec.error_category or "Other"` — falsy includes the empty string.
@@ -133,7 +128,6 @@ impl Totals {
         self.tool_result += sign * later.tool_result;
         self.commands += sign * later.commands;
         self.records += sign * later.records;
-        self.cache_read_messages += sign * later.cache_read_messages;
         self.analysis.commands_followed_by_interruption +=
             sign * later.analysis.commands_followed_by_interruption;
         self.analysis.total_tools_used += sign * later.analysis.total_tools_used;
@@ -297,15 +291,22 @@ fn count(
     Ok((totals, settled))
 }
 
-/// The last prompt with `keep` records after it that is the first of its time.
+/// The last prompt with `keep` records after it that is the first of its time,
+/// and that no reply from before it goes on after.
 ///
 /// `None` when a row without a time of its own took one from its payload: such
 /// a record isn't where its time says it is.
 fn cut(records: &[Record], keep: usize) -> Option<usize> {
     let end = records.len().checked_sub(keep)?;
-    let at = (1..end)
-        .rev()
-        .find(|&i| records[i].is_prompt() && records[i - 1].timestamp < records[i].timestamp)?;
+    let mut at = None;
+    let mut ended = "";
+    for (i, record) in records[..end].iter().enumerate() {
+        if i > 0 && record.is_prompt() && *ended < *record.timestamp {
+            at = Some(i);
+        }
+        ended = ended.max(record.ended());
+    }
+    let at = at?;
     records
         .iter()
         .all(|r| r.is_timed() || r.timestamp.is_empty())
@@ -328,7 +329,6 @@ pub fn refresh_message_dims(conn: &Connection, project_ids: &[i64]) -> Result<()
          total_records = ?, \
          total_errors = ?, \
          errors_by_category = ?, \
-         total_cache_read_messages = ?, \
          total_commands_followed_by_interruption = ?, \
          total_command_tools = ?, \
          total_command_steps = ? \
@@ -346,7 +346,6 @@ pub fn refresh_message_dims(conn: &Connection, project_ids: &[i64]) -> Result<()
             t.records,
             t.errors_total(),
             py_json_dumps_counter(&t.errors),
-            t.cache_read_messages,
             t.analysis.commands_followed_by_interruption,
             t.analysis.total_tools_used,
             t.analysis.total_assistant_steps,
@@ -358,7 +357,7 @@ pub fn refresh_message_dims(conn: &Connection, project_ids: &[i64]) -> Result<()
 
 /// Which way of reading a message the stored counts come from. Raise it when
 /// that changes, and every project is counted again, once.
-const READING: i64 = 2;
+const READING: i64 = 3;
 
 /// The row of `mart_watermark` with the [`READING`] of a store.
 const COUNTED_BY: &str = "message_counts";
@@ -391,10 +390,33 @@ pub(crate) fn recount_if_read_differently(
         }
         refresh_message_dims(conn, &[project_id])?;
         command::recount_days(conn, project_id)?;
+        correct_starts(conn, project_id)?;
     }
     all_counted(conn, now)?;
     Ok(true)
 }
+
+/// Set when the project's sessions began. Early builds took the end of what they
+/// read first for the beginning, so those sessions seem to have lasted no time.
+fn correct_starts(conn: &Connection, project_id: i64) -> Result<()> {
+    let sessions: Vec<i64> = conn
+        .prepare_cached("SELECT id FROM sessions WHERE project_id = ?")?
+        .query_map([project_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut first = conn.prepare_cached(FIRST_TS_SQL)?;
+    let mut correct = conn
+        .prepare_cached("UPDATE sessions SET first_ts = ?2 WHERE id = ?1 AND first_ts IS NOT ?2")?;
+    for session in sessions {
+        let began: Option<String> = first.query_row([session], |row| row.get(0))?;
+        if began.is_some() {
+            correct.execute(rusqlite::params![session, began])?;
+        }
+    }
+    Ok(())
+}
+
+const FIRST_TS_SQL: &str =
+    "SELECT MIN(timestamp) FROM messages WHERE session_fk = ? AND timestamp <> ''";
 
 /// Add a row's record. A message without a line of its own counts as a reply; a
 /// line that can't be read counts for nothing.
@@ -669,27 +691,6 @@ mod tests {
     }
 
     #[test]
-    fn cache_read_messages_count_assistant_records_with_cache_tokens() {
-        let rows = vec![
-            row(
-                r#"{"type":"assistant","message":{"usage":{"cache_read_input_tokens":10}}}"#,
-                "t1",
-            ),
-            row(
-                r#"{"type":"assistant","message":{"usage":{"cache_read_input_tokens":0}}}"#,
-                "t2",
-            ),
-            // A user turn with cache tokens is not counted — assistant only.
-            row(
-                r#"{"type":"human","message":{"usage":{"cache_read_input_tokens":99}}}"#,
-                "t3",
-            ),
-        ];
-        let totals = count_rows(rows);
-        assert_eq!(totals.cache_read_messages, 1);
-    }
-
-    #[test]
     fn the_column_timestamp_wins_over_the_payloads_own() {
         // `build_enriched_dataset`'s rule, and it changes the interaction order.
         let rows = vec![
@@ -739,10 +740,11 @@ mod tests {
         c.execute_batch(&format!(
             "INSERT INTO projects (id, provider, slug, display_name, first_seen, last_modified) \
              VALUES (1, 'codex', 'p', 'p', 0, 0);
-             INSERT INTO sessions (id, project_id, session_id) VALUES (1, 1, 's');
+             INSERT INTO sessions (id, project_id, session_id, first_ts, last_ts) \
+             VALUES (1, 1, 's', '2026-09-01T00:00:09Z', '2026-09-01T00:00:09Z');
              INSERT INTO messages_unknown (id, session_fk, seq, timestamp, role, content_text, \
              tools_json, raw_json) VALUES (1, 1, 1, '2026-09-01T00:00:00Z', 'user', 'go', '[]', \
-             '{prompt}');
+             '{prompt}'), (2, 1, 2, '', 'user', '', '[]', '');
              INSERT INTO project_mart (project_id, provider, slug, display_name, \
              total_assistant_messages) VALUES (1, 'codex', 'p', 'p', 1);"
         ))
@@ -761,7 +763,14 @@ mod tests {
             recount_if_read_differently(&c, "t", &|| true).unwrap(),
             "stopped before it was done"
         );
-        assert_eq!(counted(), (1, 0, 1));
+        assert_eq!(counted(), (2, 0, 1));
+        let began: String = c
+            .query_row("SELECT first_ts FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            began, "2026-09-01T00:00:00Z",
+            "not the end it was taken for"
+        );
         assert!(!recount_if_read_differently(&c, "t", &|| true).unwrap());
     }
 
@@ -810,6 +819,8 @@ mod tests {
             self.id += 1;
             let session = i64::try_from(self.pick(3)).unwrap() + 1;
             let (id, tool) = (self.id, self.pick(40));
+            // Up to three lines in a row can be of one reply.
+            let reply = id / 3;
             let raw = match self.pick(12) {
                 0 | 1 => format!(r#"{{"type":"human","message":{{"content":"ask {tool}"}}}}"#),
                 2 => r#"{"type":"human","message":{"content":"[Request interrupted by user]"}}"#
@@ -825,9 +836,8 @@ mod tests {
                 5 => "not json".to_owned(),
                 6 => r#"{"type":"summary","summary":"s"}"#.to_owned(),
                 _ => format!(
-                    r#"{{"type":"assistant","message":{{"usage":{{"cache_read_input_tokens":{}}},
-                        "content":[{{"type":"tool_use","id":"t{tool}","name":"Read"}}]}}}}"#,
-                    tool % 2
+                    r#"{{"type":"assistant","message":{{"id":"m{reply}",
+                        "content":[{{"type":"tool_use","id":"t{tool}","name":"Read"}}]}}}}"#
                 ),
             };
             testdb::message(&self.conn, id, session, id, time, "user", "", "[]", &raw);

@@ -79,6 +79,9 @@ pub fn backfill(
 
     crate::ingest::request_copies::remove(conn, None, &|| true)?;
 
+    crate::replies::recount(conn, ctx, now, &|| true)?;
+    crate::marts::watermark::recount_if_off(conn)?;
+
     let pass_report = pass::run(conn, ctx)?;
     report.events_inserted = pass_report.events_inserted;
     report.events_skipped_duplicate = pass_report.events_skipped_duplicate;
@@ -139,7 +142,8 @@ pub mod testdb {
             reasoning_tokens INTEGER NOT NULL DEFAULT 0,
             cost_usd REAL NOT NULL DEFAULT 0.0,
             cost_source TEXT NOT NULL DEFAULT 'rate_card',
-            raw_extras TEXT);
+            raw_extras TEXT, reply_id TEXT,
+            calls INTEGER NOT NULL DEFAULT 1);
         CREATE UNIQUE INDEX uniq_events_msg ON usage_events(source_message_fk);
         CREATE TABLE daily_mart (
             day TEXT NOT NULL, project_id INTEGER NOT NULL, provider TEXT NOT NULL,
@@ -308,6 +312,6 @@ mod tests {
         let marks: i64 = conn
             .query_row("SELECT COUNT(*) FROM mart_watermark", [], |row| row.get(0))
             .expect("count");
-        assert_eq!(marks, 8 + 1, "one is for how the messages were counted");
+        assert_eq!(marks, 8 + 2, "the prompts were counted, and the replies");
     }
 }

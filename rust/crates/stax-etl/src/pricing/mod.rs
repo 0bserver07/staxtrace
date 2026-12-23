@@ -41,6 +41,18 @@ impl Tokens {
             cache_read,
         }
     }
+
+    /// How much of what was sent to the model came out of its cache, from 0 to 1.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn cache_hit_rate(&self) -> f64 {
+        let sent = self.input + self.cache_creation + self.cache_read;
+        if sent == 0 {
+            0.0
+        } else {
+            self.cache_read as f64 / sent as f64
+        }
+    }
 }
 
 /// Dollars per million tokens, for each of [`Tokens`]' four.

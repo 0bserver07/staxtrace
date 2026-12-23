@@ -50,10 +50,8 @@
 //!   buckets. Callers depend on it; the route's cost sort is applied to a copy.
 //! * **A malformed `started_at` classifies as `no_repo`; a *naive* one is a
 //!   500.** `except ValueError` catches the first and not the second. DIV-098.
-//! * **The mart is the fast path and it is not the same number.**
-//!   `session_mart.cost_usd` is what the ETL normalizer stored; the empty-mart
-//!   fallback re-prices `messages` through the injected [`PricingEngine`]. Both
-//!   are ported; which one runs is a property of the store.
+//! * **The mart is the fast path.** The fallback is for a store whose events have
+//!   not been summed up yet, as during the first import.
 
 use std::collections::{HashMap, HashSet};
 use std::process::{Command, Stdio};
@@ -62,8 +60,6 @@ use std::time::Duration;
 use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value};
-use stax_etl::pricing::Tokens;
-use stax_etl::pricing::costs::PricingEngine;
 use stax_etl::stats::aggregator::jf;
 use stax_etl::stats::pydatetime::{PyDateTime, parse_ts};
 
@@ -389,8 +385,7 @@ pub fn max_sessions_per_project(env: &dyn Fn(&str) -> Option<String>) -> Option<
 /// public contract, which the route's cost sort is applied to a copy of.
 ///
 /// `cap` is [`max_sessions_per_project`]'s answer, `now` is the instant
-/// `parse_period` builds its bounds around, `git` is the subprocess seam and
-/// `engine` prices the empty-mart fallback path.
+/// `parse_period` builds its bounds around, and `git` is the subprocess seam.
 ///
 /// # Errors
 /// SQLite failure, an unknown `period`, or the naive-vs-aware `TypeError` of
@@ -406,10 +401,9 @@ pub fn compute_yield(
     cap: Option<usize>,
     now: Instant,
     git: &dyn Git,
-    engine: &PricingEngine,
 ) -> Result<Vec<YieldEntry>, YieldError> {
     let scope = parse_period(normalize_period(period), now).map_err(YieldError::Period)?;
-    let rows = query_sessions(conn, &scope, project_filter, engine)?;
+    let rows = query_sessions(conn, &scope, project_filter)?;
     let rows = cap_sessions_per_project(rows, cap);
 
     // `by_cwd.setdefault(cwd, []).append(row)` — bucket by cwd so the git work
@@ -547,12 +541,11 @@ fn query_sessions(
     conn: &Connection,
     scope: &Scope,
     project_filter: Option<&[String]>,
-    engine: &PricingEngine,
 ) -> Result<Vec<SessionRow>, YieldError> {
     if mart_has_session_rows(conn)? {
         return query_sessions_from_mart(conn, scope, project_filter);
     }
-    query_sessions_from_messages(conn, scope, project_filter, engine)
+    query_sessions_from_messages(conn, scope, project_filter)
 }
 
 /// `mart_queries.mart_has_session_rows`.
@@ -677,13 +670,11 @@ struct MessageSession {
 
 /// `_query_sessions_from_messages` — the empty-mart fallback.
 ///
-/// Prices each session through [`estimate_session_cost`], which is the only
-/// place in this module that touches the [`PricingEngine`].
+/// Each session costs what its events do.
 fn query_sessions_from_messages(
     conn: &Connection,
     scope: &Scope,
     project_filter: Option<&[String]>,
-    engine: &PricingEngine,
 ) -> Result<Vec<SessionRow>, YieldError> {
     let mut sql = String::from(
         "SELECT s.session_id AS session_id, \
@@ -734,9 +725,11 @@ fn query_sessions_from_messages(
     let session_fks: Vec<i64> = sessions.iter().map(|row| row.session_fk).collect();
     let cwd_by_fk = bulk_first_cwd_for_sessions(conn, &session_fks)?;
 
+    let mut spent =
+        conn.prepare("SELECT COALESCE(SUM(cost_usd), 0.0) FROM usage_events WHERE session_id = ?")?;
     let mut out = Vec::with_capacity(sessions.len());
     for session in sessions {
-        let cost_usd = estimate_session_cost(conn, session.session_fk, engine)?;
+        let cost_usd = spent.query_row([&session.session_id], |row| row.get(0))?;
         out.push(SessionRow {
             session_id: session.session_id,
             project_slug: session.project_slug,
@@ -818,33 +811,6 @@ fn py_str_or_empty(value: &SqlValue) -> String {
         // the empty string is the honest stand-in rather than a fake `b'…'`.
         SqlValue::Blob(_) => String::new(),
     }
-}
-
-/// What a session cost, from its messages: each day's tokens at the price of the
-/// model and speed they were used with.
-fn estimate_session_cost(
-    conn: &Connection,
-    session_fk: i64,
-    engine: &PricingEngine,
-) -> rusqlite::Result<f64> {
-    let mut stmt = conn.prepare(
-        "SELECT COALESCE(model, ''), COALESCE(speed, ''), \
-                COALESCE(substr(timestamp, 1, 10), '') AS day, \
-                SUM(COALESCE(input_tokens, 0)), SUM(COALESCE(output_tokens, 0)), \
-                SUM(COALESCE(cache_create_tokens, 0)), SUM(COALESCE(cache_read_tokens, 0)) \
-         FROM messages WHERE session_fk = ? \
-         GROUP BY model, speed, day",
-    )?;
-    let mut rows = stmt.query([session_fk])?;
-    let mut total = 0.0_f64;
-    while let Some(row) = rows.next()? {
-        let (model, speed, day): (String, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
-        let tokens = Tokens::new(row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?);
-        total += engine
-            .compute_cost(&tokens, &model, &speed, &day)
-            .total_cost;
-    }
-    Ok(total)
 }
 
 /// `_cap_sessions_per_project` — keep each project's most recent `cap` rows.

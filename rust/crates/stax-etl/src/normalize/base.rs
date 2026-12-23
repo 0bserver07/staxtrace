@@ -84,6 +84,11 @@ pub struct UsageEvent {
     pub role: String,
     /// `json.dumps(raw_extras)` when non-empty, else `NULL`.
     pub raw_extras: Option<String>,
+    /// The reply this is one line of, when the agent logs a reply on several and
+    /// repeats its tokens on each. See [`crate::replies`].
+    pub reply_id: Option<String>,
+    /// 1 if this begins a request to the model, 0 for a further line of its reply.
+    pub calls: i64,
 }
 
 /// What a normalize run prices with, shared by every normalizer in it.
@@ -145,6 +150,8 @@ pub struct EventSpec {
     pub ts: Option<String>,
     /// Provider keepsakes; serialised only when non-empty.
     pub raw_extras: Option<PyValue>,
+    /// [`UsageEvent::reply_id`].
+    pub reply_id: Option<String>,
 }
 
 impl EventSpec {
@@ -170,6 +177,7 @@ impl EventSpec {
             speed: None,
             ts: None,
             raw_extras: None,
+            reply_id: None,
         }
     }
 
@@ -184,6 +192,13 @@ impl EventSpec {
     #[must_use]
     pub fn reasoning(mut self, reasoning_tokens: i64) -> Self {
         self.reasoning_tokens = reasoning_tokens;
+        self
+    }
+
+    /// [`UsageEvent::reply_id`].
+    #[must_use]
+    pub fn reply(mut self, reply_id: Option<String>) -> Self {
+        self.reply_id = reply_id;
         self
     }
 
@@ -254,6 +269,8 @@ pub trait Normalizer {
             cost_source: spec.cost_source,
             role: role_value,
             raw_extras: spec.raw_extras.and_then(dumps_if_truthy),
+            reply_id: spec.reply_id,
+            calls: 1,
         }
     }
 }

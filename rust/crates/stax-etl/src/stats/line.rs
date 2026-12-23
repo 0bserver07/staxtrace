@@ -30,7 +30,38 @@ pub fn line(
     if !by_claude {
         return from_columns(conn, id, &raw).map(Some);
     }
-    Ok(Some(past_prompt(&raw).unwrap_or(raw)))
+    let mut line = past_prompt(&raw).unwrap_or(raw);
+    if let Some(usage) = line
+        .pointer_mut("/message/usage")
+        .and_then(Value::as_object_mut)
+        && let Some((_, counted)) = billed(conn, id)?
+    {
+        // Every line of a reply has the tokens of all of it.
+        usage.extend(counted);
+    }
+    Ok(Some(line))
+}
+
+/// The model a message was billed for, and the usage it counts for.
+fn billed(conn: &Connection, id: i64) -> rusqlite::Result<Option<(String, Map<String, Value>)>> {
+    conn.prepare_cached(
+        "SELECT model, speed, input_tokens, output_tokens, cache_create_tokens, \
+                cache_read_tokens FROM usage_events WHERE source_message_fk = ?",
+    )?
+    .query_row([id], |row| {
+        let mut usage = Map::new();
+        usage.insert("speed".to_owned(), row.get::<_, String>(1)?.into());
+        for (at, name) in [
+            (2, "input_tokens"),
+            (3, "output_tokens"),
+            (4, "cache_creation_input_tokens"),
+            (5, "cache_read_input_tokens"),
+        ] {
+            usage.insert(name.to_owned(), row.get::<_, i64>(at)?.into());
+        }
+        Ok((row.get(0)?, usage))
+    })
+    .optional()
 }
 
 /// Whether the message is a prompt from Claude Code's file of past prompts that
@@ -106,25 +137,9 @@ fn from_columns(conn: &Connection, id: i64, raw: &Value) -> rusqlite::Result<Val
     })?;
     // The tokens and the model it was billed for. Some agents log neither, and
     // what the adapter worked out instead is in the event alone.
-    let mut event = conn.prepare_cached(
-        "SELECT model, speed, input_tokens, output_tokens, cache_create_tokens, \
-                cache_read_tokens FROM usage_events WHERE source_message_fk = ?",
-    )?;
-    let billed = event
-        .query_row([id], |row| {
-            let usage = json!({
-                "speed": row.get::<_, String>(1)?,
-                "input_tokens": row.get::<_, i64>(2)?,
-                "output_tokens": row.get::<_, i64>(3)?,
-                "cache_creation_input_tokens": row.get::<_, i64>(4)?,
-                "cache_read_input_tokens": row.get::<_, i64>(5)?,
-            });
-            Ok((row.get::<_, String>(0)?, usage))
-        })
-        .optional()?;
-    if let Some((model, usage)) = billed {
+    if let Some((model, usage)) = billed(conn, id)? {
         line["message"]["model"] = model.into();
-        line["message"]["usage"] = usage;
+        line["message"]["usage"] = usage.into();
     }
     Ok(Value::Object(line))
 }

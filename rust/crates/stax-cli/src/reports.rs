@@ -229,13 +229,12 @@ pub fn build(
 ) -> Result<Report> {
     let conn = open_store()?;
     guard_refresh(&conn, ingest)?;
-    let engine = engine_for_cli(package_dir().as_deref())?;
     // `list(include) or None` — an EMPTY tuple becomes `None`, which is not the
     // same as an empty list: `build_report` treats `[]` as "keep nothing" and
     // `None` as "keep everything". Python's truthiness is the filter here.
     let include = (!include.is_empty()).then_some(include);
     let exclude = (!exclude.is_empty()).then_some(exclude);
-    build_report_for(&conn, scope, provider, include, exclude, &engine).context("build_report")
+    build_report_for(&conn, scope, provider, include, exclude).context("build_report")
 }
 
 /// `_open_store()` — `db.connect(deps.store_path)` + `schema.apply(conn)`.

@@ -229,6 +229,8 @@ fn max_id(conn: &Connection, table: &str) -> rusqlite::Result<i64> {
 /// Each row is a JSON object in **SELECT column order**, which is what
 /// `dict(sqlite3.Row)` produces and therefore the order the SSE payload renders.
 ///
+/// The further lines of a reply are left out: they add nothing to it.
+///
 /// # Errors
 /// Any SQLite error.
 pub fn recent_events(
@@ -247,7 +249,7 @@ pub fn recent_events(
                 p.display_name AS project_name \
            FROM usage_events e \
            LEFT JOIN projects p ON p.id = e.project_id \
-          WHERE e.id > ? \
+          WHERE e.id > ? AND e.calls = 1 \
           ORDER BY e.id DESC \
           LIMIT ?",
     )?;
@@ -865,6 +867,7 @@ mod tests {
           output_tokens INTEGER NOT NULL DEFAULT 0,
           cache_read_tokens INTEGER NOT NULL DEFAULT 0,
           cache_create_tokens INTEGER NOT NULL DEFAULT 0,
+          calls INTEGER NOT NULL DEFAULT 1,
           cost_source TEXT NOT NULL DEFAULT 'rate_card');
         CREATE INDEX idx_events_day ON usage_events(day);
         CREATE TABLE message_tool_mart (

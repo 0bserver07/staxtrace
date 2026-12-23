@@ -39,6 +39,7 @@ anyhow.workspace = true
 # be *skipped* here, which on the dims path is a changed dimension rather than a
 # dropped record. Features are not recorded in Cargo.lock, so this adds no lock
 # churn for the fleet.
+serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { workspace = true, features = ["unbounded_depth"] }
 # WAVE 4 — promoted from a dev-dependency to a real one.
 #

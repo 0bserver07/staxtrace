@@ -5,9 +5,8 @@
 //! 1. find which adapter owns the changed path,
 //! 2. enumerate that adapter and filter to the refs whose `file_path` changed,
 //! 3. [`crate::ingest::ingest_file`] each match from its `ingest_log` watermark,
-//! 4. run the provider's normalizer over any messages that still lack an event,
-//! 5. `refresh_all_marts`,
-//! 6. embed newly-indexed messages (wave 6 — see [`embed_new_messages`]).
+//! 4. `refresh_all_marts`,
+//! 5. embed newly-indexed messages (wave 6 — see [`embed_new_messages`]).
 //!
 //! Every step is fenced. The watcher is on the read-side critical path: a single
 //! poisoned record must not stop the pipeline, and the daemon thread must not
@@ -56,7 +55,7 @@ use rusqlite::{Connection, OptionalExtension};
 use stax_adapters::base::{SessionRef, SourceAdapter, SourceKind};
 
 use super::{Clock, writer};
-use crate::normalize::{self, MsgRow, NormalizeContext, Normalizer};
+use crate::normalize::NormalizeContext;
 
 /// `DEFAULT_DEBOUNCE_MS` — the spec's "coalesces JSONL append bursts from active
 /// sessions": short enough to feel live, long enough to absorb a session that
@@ -160,8 +159,7 @@ fn adapter_for_path(changed: &Path, adapter_paths: &[(usize, Vec<PathBuf>)]) -> 
 pub struct CycleReport {
     /// `{provider: messages_added}`, in first-touch order.
     pub counts: Vec<(String, i64)>,
-    /// `events_normalised` — from the watcher's own `_normalize_recent`, which
-    /// only ever sees messages the writer's in-transaction hook did not convert.
+    /// Usage events written for them.
     pub events_normalised: u64,
     /// `refresh_all_marts`' report.
     pub marts: Vec<(String, i64)>,
@@ -181,8 +179,7 @@ impl CycleReport {
     }
 }
 
-/// `_run_cycle` — ingest the changed paths, normalize the stragglers, refresh
-/// the marts.
+/// `_run_cycle` — ingest the changed paths, refresh the marts.
 ///
 /// `touched` is `(adapter, changed_paths)`. The watcher narrows the sweep to
 /// **only** the files it saw change: re-running the full `run_ingest` sweep would
@@ -204,38 +201,8 @@ pub fn run_cycle(
     }
     let started = Instant::now();
 
-    // Steps 1+2+3.
-    let mut new_ids: BTreeMap<String, Vec<i64>> = BTreeMap::new();
-    report.counts =
-        ingest_changed_paths(conn, touched, ctx, clock, &mut new_ids, &mut report.notes);
+    ingest_changed_paths(conn, touched, ctx, clock, &mut report);
 
-    // Step 4: per-provider normalizer over anything the writer's hook missed.
-    for (adapter, _) in touched {
-        let added = report
-            .counts
-            .iter()
-            .find(|(provider, _)| provider == adapter.name())
-            .map_or(0, |(_, n)| *n);
-        if added == 0 {
-            continue;
-        }
-        let ids = new_ids.get(adapter.name()).map_or(&[][..], Vec::as_slice);
-        match normalize_recent(
-            conn,
-            adapter.name(),
-            normalize::get(adapter.name()),
-            ctx,
-            ids,
-        ) {
-            Ok(count) => report.events_normalised += count,
-            Err(err) => report.notes.push(format!(
-                "etl.watcher: normalize failed for {}: {err}",
-                adapter.name()
-            )),
-        }
-    }
-
-    // Step 5: mart refresh.
     match crate::marts::watermark::refresh_all_marts(conn, &clock.iso_utc()) {
         Ok(marts) => report.marts = marts,
         Err(err) => report
@@ -243,7 +210,7 @@ pub fn run_cycle(
             .push(format!("etl.watcher: refresh_all_marts failed: {err}")),
     }
 
-    // Step 6: embeddings — best-effort and fully decoupled.
+    // Embeddings: best-effort and fully decoupled.
     report.embedded = embed_new_messages();
 
     report.elapsed = started.elapsed();
@@ -269,18 +236,21 @@ const fn embed_new_messages() -> u64 {
 /// `_ingest_changed_paths` — the per-file writer, for the watcher's paths only.
 ///
 /// Files are written with [`writer::ingest_file_without_marts`]: the cycle
-/// refreshes the marts once at step 5, so a per-file refresh would repeat every
-/// mart once per changed file for no additional rows. `new_ids` collects each
-/// provider's inserted message rowids for step 4.
+/// refreshes the marts once at its end, so a per-file refresh would repeat every
+/// mart once per changed file for no additional rows.
 fn ingest_changed_paths(
     conn: &Connection,
     touched: &[(&dyn SourceAdapter, Vec<PathBuf>)],
     ctx: &NormalizeContext,
     clock: &dyn Clock,
-    new_ids: &mut BTreeMap<String, Vec<i64>>,
-    notes: &mut Vec<String>,
-) -> Vec<(String, i64)> {
-    let mut counts: Vec<(String, i64)> = Vec::new();
+    report: &mut CycleReport,
+) {
+    let CycleReport {
+        counts,
+        events_normalised,
+        notes,
+        ..
+    } = report;
     for (adapter, changed) in touched {
         // Resolve every changed path once so prefix-matching against a ref's
         // file_path is symlink-stable.
@@ -323,10 +293,7 @@ fn ingest_changed_paths(
             ) {
                 Ok(file_report) => {
                     notes.extend(file_report.notes);
-                    new_ids
-                        .entry(adapter.name().to_string())
-                        .or_default()
-                        .extend(file_report.new_message_ids);
+                    *events_normalised += file_report.events_inserted;
                     i64::try_from(file_report.messages_added).unwrap_or(i64::MAX)
                 }
                 Err(err) => {
@@ -347,7 +314,6 @@ fn ingest_changed_paths(
             }
         }
     }
-    counts
 }
 
 /// `_watermark_for` — the resume offset for `session`, or 0.
@@ -374,278 +340,6 @@ fn watermark_for(conn: &Connection, session: &SessionRef) -> Result<i64> {
             .optional()?,
     };
     Ok(value.flatten().unwrap_or(0))
-}
-
-/// `_normalize_recent` — the watcher's OWN normalize path, ported as its own
-/// function on purpose.
-///
-/// # This is not `writer::normalize_new_messages`, and the difference is real
-///
-/// `ingest/writer.py`'s Wave-4B docstring says it explicitly: *"Pre-Wave-4B the
-/// watcher had its own copy of this shape; Wave 4B leaves the watcher's copy
-/// untouched (per scope rules)."* Three differences survive in the reference and
-/// are reproduced here:
-///
-/// 1. **No `reasoning_tokens` column.** The watcher's INSERT lists seventeen
-///    columns; the writer's lists eighteen. A `reasoning_tokens` a normalizer
-///    surfaced is dropped on this path and defaults to 0.
-/// 2. **`ev.get(k, default)` rather than `ev.get(k) or default`.** An event that
-///    carries an explicitly falsy value keeps it here and falls back there.
-/// 3. **A different `_day_of`.** The watcher's is `ts[:10] if len(ts) >= 10`,
-///    with no `ts[4] == '-'` check — so `"20260425T00"` yields `"20260425T0"`
-///    where the writer's yields `""`. See [`watcher_day_of`].
-///
-/// It counts an `INSERT OR IGNORE` no-op as an insert, which is current
-/// behaviour.
-///
-/// # Scoped to the cycle's own messages
-///
-/// Python selected *every* message of the provider that had no event. Most
-/// messages never get one — user turns and tool results carry no usage — so
-/// that set only grows, and the whole of it was loaded, `raw_json` included,
-/// on every cycle that added a message. Measured on the maintainer's store
-/// (2026-09-25): 178,379 claude rows holding 2,242,646,963 bytes of `raw_json`
-/// per cycle, which is the resident's ~2.4 GB RSS spikes. The writer already
-/// normalizes each file's new rows inside its transaction, so this pass is a
-/// retry for the ones it missed, and it now reads only `message_ids` — the rows
-/// this cycle inserted — `CHUNK` at a time. Older stragglers are
-/// `stax etl backfill`'s job, as the writer's own failure note says.
-///
-/// A `None` normalizer is not an early return: Python looks the normalizer up,
-/// gets `None` without raising, and only discovers it inside the per-row `try`,
-/// where `None.normalize(...)` raises `AttributeError` and the row is skipped at
-/// DEBUG. The net effect is 0 — reached by walking the rows, which is what the
-/// `is_none()` branch below does in one step.
-fn normalize_recent(
-    conn: &Connection,
-    provider: &str,
-    normalizer: Option<&'static dyn Normalizer>,
-    ctx: &NormalizeContext,
-    message_ids: &[i64],
-) -> Result<u64> {
-    // Probe the schema — Python bails when `usage_events` is absent.
-    let has_events: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_events'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if has_events.is_none() {
-        return Ok(0);
-    }
-    let Some(normalizer) = normalizer else {
-        return Ok(0);
-    };
-
-    let mut inserted = 0;
-    for chunk in message_ids.chunks(STRAGGLER_CHUNK) {
-        inserted += normalize_chunk(conn, provider, normalizer, ctx, chunk)?;
-    }
-    Ok(inserted)
-}
-
-/// Rowids per straggler read, so one read holds a bounded amount of `raw_json`.
-const STRAGGLER_CHUNK: usize = 256;
-
-/// The straggler read for `n` bound rowids, after the provider.
-fn straggler_sql(n: usize) -> String {
-    let placeholders = vec!["?"; n].join(",");
-    format!(
-        "SELECT m.id, m.session_fk, m.seq, m.timestamp, m.role, m.model,
-                m.input_tokens, m.output_tokens, m.cache_create_tokens,
-                m.cache_read_tokens, m.content_text, m.tools_json,
-                m.raw_json, m.is_sidechain, m.uuid, m.parent_uuid, m.speed,
-                s.session_id AS session_id, s.project_id AS project_id,
-                p.provider AS provider
-           FROM messages m
-           JOIN sessions s ON s.id = m.session_fk
-           JOIN projects p ON p.id = s.project_id
-      LEFT JOIN usage_events e ON e.source_message_fk = m.id
-          WHERE p.provider = ?
-            AND e.id IS NULL
-            AND m.id IN ({placeholders})"
-    )
-}
-
-/// [`normalize_recent`] over one chunk of rowids.
-///
-/// `messages` leads the join and the rowids are bound, so every partition arm
-/// seeks its primary key; nothing is materialized.
-fn normalize_chunk(
-    conn: &Connection,
-    provider: &str,
-    normalizer: &'static dyn Normalizer,
-    ctx: &NormalizeContext,
-    ids: &[i64],
-) -> Result<u64> {
-    let mut stmt = conn.prepare_cached(&straggler_sql(ids.len()))?;
-    // Note the column ORDER differs from the writer's join (cache_create before
-    // cache_read); the names are what `MsgRow` keys on, so the order is only a
-    // wire detail — but it is the reference's order and is kept.
-    const COLUMNS: [&str; 20] = [
-        "id",
-        "session_fk",
-        "seq",
-        "timestamp",
-        "role",
-        "model",
-        "input_tokens",
-        "output_tokens",
-        "cache_create_tokens",
-        "cache_read_tokens",
-        "content_text",
-        "tools_json",
-        "raw_json",
-        "is_sidechain",
-        "uuid",
-        "parent_uuid",
-        "speed",
-        "session_id",
-        "project_id",
-        "provider",
-    ];
-    let params = std::iter::once(rusqlite::types::Value::from(provider.to_string()))
-        .chain(ids.iter().map(|&id| rusqlite::types::Value::from(id)));
-    let rows: Vec<MsgRow> = stmt
-        .query_map(rusqlite::params_from_iter(params), |row| {
-            let mut out = MsgRow::new();
-            for (index, name) in COLUMNS.iter().enumerate() {
-                out.insert(*name, normalize::pass::sqlite_to_py(row.get_ref(index)?));
-            }
-            Ok(out)
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    drop(stmt);
-
-    let mut inserted = 0;
-    for row in &rows {
-        let Ok(events) = normalizer.normalize(ctx, row) else {
-            continue;
-        };
-        for event in &events {
-            // Python catches `sqlite3.Error` per insert, logs at DEBUG, and
-            // increments `inserted` OUTSIDE the rowcount check — so an
-            // `INSERT OR IGNORE` that changed nothing still counts. Ported.
-            if insert_event_watcher_shape(conn, row, event).is_ok() {
-                inserted += 1;
-            }
-        }
-    }
-    Ok(inserted)
-}
-
-/// The watcher's seventeen-column INSERT, with `ev.get(k, default)` semantics.
-fn insert_event_watcher_shape(
-    conn: &Connection,
-    row: &MsgRow,
-    event: &crate::normalize::UsageEvent,
-) -> rusqlite::Result<()> {
-    use rusqlite::types::Value as SqlValue;
-    use stax_core::queries::pyjson::Value as PyValue;
-
-    let py_to_sqlite = |value: &PyValue| -> SqlValue {
-        match value {
-            PyValue::Null => SqlValue::Null,
-            PyValue::Bool(b) => SqlValue::Integer(i64::from(*b)),
-            PyValue::Int(n) => SqlValue::Integer(*n),
-            PyValue::Float(x) => SqlValue::Real(*x),
-            PyValue::Str(text) => SqlValue::Text(text.clone()),
-            other => SqlValue::Text(normalize::row::py_repr(other)),
-        }
-    };
-    let str_col = |key: &str| normalize::row::str_or_empty(row, key);
-
-    // `ev.get("provider", provider)` — a key that is PRESENT wins even when its
-    // value is falsy. The normalizers always set these, so the observable
-    // difference from the writer's `or` chain is nil today; it is ported because
-    // "nil today" is a measurement, not a guarantee.
-    let ts = if event.ts.is_empty() {
-        str_col("timestamp")
-    } else {
-        event.ts.clone()
-    };
-    let day = if event.day.is_empty() {
-        watcher_day_of(&str_col("timestamp"))
-    } else {
-        event.day.clone()
-    };
-
-    let mut stmt = conn.prepare_cached(
-        "INSERT OR IGNORE INTO usage_events (
-            source_message_fk, provider, account, project_id,
-            session_id, ts, day, model, speed,
-            input_tokens, output_tokens,
-            cache_read_tokens, cache_create_tokens,
-            cost_usd, cost_source, role, raw_extras
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )?;
-    stmt.execute(rusqlite::params![
-        py_to_sqlite(row.get("id").unwrap_or(&PyValue::Null)),
-        event.provider,
-        if event.account.is_empty() {
-            "default".to_string()
-        } else {
-            event.account.clone()
-        },
-        if event.project_id.is_truthy() {
-            py_to_sqlite(&event.project_id)
-        } else {
-            py_to_sqlite(row.get("project_id").unwrap_or(&PyValue::Null))
-        },
-        if event.session_id.is_empty() {
-            str_col("session_id")
-        } else {
-            event.session_id.clone()
-        },
-        ts,
-        day,
-        if event.model.is_empty() {
-            str_col("model")
-        } else {
-            event.model.clone()
-        },
-        if event.speed.is_empty() {
-            "standard".to_string()
-        } else {
-            event.speed.clone()
-        },
-        event.input_tokens,
-        event.output_tokens,
-        event.cache_read_tokens,
-        event.cache_create_tokens,
-        event.cost_usd,
-        event.cost_source.as_str(),
-        if event.role.is_empty() {
-            str_col("role")
-        } else {
-            event.role.clone()
-        },
-        event
-            .raw_extras
-            .as_ref()
-            .map_or(SqlValue::Null, |text| SqlValue::Text(text.clone())),
-    ])?;
-    Ok(())
-}
-
-/// `etl/watcher.py::_day_of` — **not** `ingest/writer.py::_day_of`.
-///
-/// The writer's checks `ts[4] == '-' and ts[7] == '-'` and returns `""` when the
-/// shape is wrong. This one does not: it slices the first ten characters of
-/// anything at least ten characters long. Two functions with the same name in
-/// two modules that disagree; both are current behaviour, so both are ported.
-#[must_use]
-pub fn watcher_day_of(ts: &str) -> String {
-    if ts.is_empty() {
-        return String::new();
-    }
-    let chars: Vec<char> = ts.chars().collect();
-    if chars.len() >= 10 {
-        chars[..10].iter().collect()
-    } else {
-        String::new()
-    }
 }
 
 /// Whether an event means "the bytes changed" rather than "someone looked".
@@ -793,6 +487,15 @@ fn put_right(
         Ok(0) => {}
         Ok(n) => eprintln!("  store: {n} messages were second copies, removed"),
         Err(err) => eprintln!("  store: could not remove second copies: {err:#}"),
+    }
+    match crate::replies::recount(conn, ctx, now, &keep_going) {
+        Ok(done) if done.events > 0 => eprintln!(
+            "  costs: replies logged on several lines had been counted once per line; \
+             now once (-${:.2} over {} lines)",
+            done.less_usd, done.events
+        ),
+        Ok(_) => {}
+        Err(err) => eprintln!("  costs: could not recount replies: {err:#}"),
     }
     match crate::marts::watermark::recount_if_off(conn) {
         Ok(true) => eprintln!("  summaries: some days had been counted twice, recounted"),
@@ -1019,15 +722,6 @@ mod tests {
     use crate::ingest::{FixedClock, testdb};
 
     #[test]
-    fn the_watchers_day_of_is_not_the_writers() {
-        // Both are current behaviour and they disagree on malformed input.
-        assert_eq!(watcher_day_of("2026-04-25T00:00:00Z"), "2026-04-25");
-        assert_eq!(watcher_day_of("20260425T000000"), "20260425T0");
-        assert_eq!(watcher_day_of("short"), "");
-        assert_eq!(watcher_day_of(""), "");
-    }
-
-    #[test]
     fn a_readers_own_events_are_filtered_out() {
         use notify::EventKind;
         use notify::event::{AccessKind, AccessMode, DataChange, MetadataKind, ModifyKind};
@@ -1154,78 +848,6 @@ mod tests {
         assert_eq!(second.messages_added(), 0);
         assert_eq!(testdb::count(&conn, "messages"), 1);
         assert_eq!(testdb::count(&conn, "usage_events"), 1);
-    }
-
-    #[test]
-    fn the_straggler_pass_reads_only_the_cycles_own_messages() {
-        let conn = testdb::store();
-        let clock = FixedClock::new(1_700_000_100.0, "2026-07-31T00:00:00+00:00");
-        let first = testdb::session_ref("claude", "-a-proj", "s1", 1_700_000_000.0, 240);
-        let first_path = vec![first.file_path.clone()];
-        let a =
-            testdb::FakeAdapter::new_with_ref("claude", first, vec![testdb::billable_record(0)]);
-        run_cycle(
-            &conn,
-            &[(&a as &dyn SourceAdapter, first_path)],
-            &testdb::ctx(),
-            &clock,
-        )
-        .unwrap();
-        let old_id: i64 = conn
-            .query_row("SELECT source_message_fk FROM usage_events", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        // An old straggler: a message whose event is missing.
-        conn.execute("DELETE FROM usage_events", []).unwrap();
-
-        let second = testdb::session_ref("claude", "-a-proj", "s2", 1_700_000_000.0, 240);
-        let second_path = vec![second.file_path.clone()];
-        let b =
-            testdb::FakeAdapter::new_with_ref("claude", second, vec![testdb::billable_record(0)]);
-        let report = run_cycle(
-            &conn,
-            &[(&b as &dyn SourceAdapter, second_path)],
-            &testdb::ctx(),
-            &clock,
-        )
-        .unwrap();
-        assert_eq!(report.messages_added(), 1);
-        // The pre-fix pass swept every event-less claude message and would
-        // have re-created the old one's event here; it is backfill's now.
-        assert_eq!(testdb::count(&conn, "usage_events"), 1);
-        let has_event = |id: i64| -> bool {
-            conn.query_row(
-                "SELECT COUNT(*) FROM usage_events WHERE source_message_fk = ?",
-                [id],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap()
-                > 0
-        };
-        assert!(!has_event(old_id));
-
-        // Handed its id, the pass recovers it — the retry still works.
-        let claude = normalize::get("claude");
-        assert_eq!(
-            normalize_recent(&conn, "claude", claude, &testdb::ctx(), &[]).unwrap(),
-            0
-        );
-        assert_eq!(
-            normalize_recent(&conn, "claude", claude, &testdb::ctx(), &[old_id]).unwrap(),
-            1
-        );
-        assert!(has_event(old_id));
-    }
-
-    #[test]
-    fn the_straggler_read_seeks_every_partition() {
-        use crate::marts::lookup::tests::{plan, touches_the_whole_view};
-        let conn = testdb::store();
-        writer::ensure_partition(&conn, "messages_202608").unwrap();
-        writer::ensure_partition(&conn, "messages_202609").unwrap();
-        let p = plan(&conn, &straggler_sql(3));
-        assert!(!touches_the_whole_view(&p), "{p:#?}");
     }
 
     #[test]

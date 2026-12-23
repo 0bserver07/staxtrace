@@ -67,21 +67,15 @@ pub struct StatusArgs {
 pub fn run_status(args: &StatusArgs) -> Result<Output> {
     let conn = &crate::reports::open_store()?;
     crate::reports::guard_refresh(conn, &args.ingest)?;
-    let engine = engine_for_cli(package_dir().as_deref())?;
     let now = Instant::now_utc();
-    let today = report_for(conn, "today", now, &engine)?;
-    let month = report_for(conn, "month", now, &engine)?;
+    let today = report_for(conn, "today", now)?;
+    let month = report_for(conn, "month", now)?;
     Ok(render(&today, &month, &args.format))
 }
 
-fn report_for(
-    conn: &Connection,
-    spec: &str,
-    now: Instant,
-    engine: &PricingEngine,
-) -> Result<Report> {
+fn report_for(conn: &Connection, spec: &str, now: Instant) -> Result<Report> {
     let scope = parse_period(spec, now).map_err(|message| anyhow::anyhow!(message))?;
-    build_report(conn, &scope, None, None, engine).with_context(|| format!("build_report({spec})"))
+    build_report(conn, &scope, None, None).with_context(|| format!("build_report({spec})"))
 }
 
 /// The two output formats.

@@ -42,7 +42,6 @@ use serde_json::{Map, Value};
 // Python's `round(x, n)` — correct decimal rounding, ties to even, via CPython's
 // `_Py_dg_dtoa`. One home, in the crate that owns the CPython numerics; this
 // file used to carry a private copy.
-use stax_etl::pricing::{PricingEngine, Tokens};
 use stax_etl::stats::aggregator::round_py as round_half_even;
 
 use crate::currency::active_currency_payload;
@@ -658,7 +657,7 @@ fn global_stats_error(message: &str) -> JsonBody {
 /// `_compute_global_stats` — store read, currency conversion, config stamp.
 fn compute_global_stats(state: &AppState) -> Result<Value, String> {
     let conn = state.connect().map_err(|err| err.to_string())?;
-    let mut stats = global_stats(state, &conn).map_err(|err| err.to_string())?;
+    let mut stats = global_stats(&conn).map_err(|err| err.to_string())?;
     drop(conn);
 
     let currency = active_currency_payload(&state.config().currency);
@@ -675,20 +674,6 @@ fn compute_global_stats(state: &AppState) -> Result<Value, String> {
     );
     stats.insert("config".to_owned(), Value::Object(config));
     Ok(Value::Object(stats))
-}
-
-/// `queries.get_global_stats` — the mart fast path, or the raw-scan fallback.
-///
-/// The gate is row PRESENCE in `daily_mart`, not table existence: the migration
-/// creates the table empty, so a store that has never run the ETL backfill must
-/// fall through. Both paths emit the identical key order; on a mixed real store
-/// they emit different NUMBERS on purpose (the marts exclude non-billable rows),
-/// which is the reference's documented behaviour, not a rounding difference.
-fn global_stats(state: &AppState, conn: &Connection) -> anyhow::Result<Map<String, Value>> {
-    if has_daily_mart_rows(conn)? {
-        return Ok(global_stats_from_marts(conn)?);
-    }
-    global_stats_raw_scan(state, conn)
 }
 
 /// `_has_daily_mart_rows` — the table exists AND holds at least one row.
@@ -757,9 +742,6 @@ impl GlobalStats {
     }
 
     /// `daily_tokens_map.setdefault(day, …)` then `+=` on both counters.
-    ///
-    /// The mart path only; the raw path builds `daily_token_usage` from its own
-    /// dedicated scan so a day with no priced rows still appears.
     fn add_tokens(&mut self, day: &str, inp: i64, out: i64) {
         let entry = self
             .daily_tokens
@@ -769,7 +751,7 @@ impl GlobalStats {
         add_i64(entry, "output", out);
     }
 
-    /// The `daily_costs` / `models` accumulation, identical in both paths.
+    /// The `daily_costs` / `models` accumulation.
     ///
     /// `+=` on a plain `f64`, never a compensated sum: the reference walks a
     /// Python `dict` with `bucket["cost"] += cost`, and Neumaier here would
@@ -839,26 +821,35 @@ fn add_f64_key(target: &mut Map<String, Value>, key: &str, delta: f64) {
     *slot = Value::from(slot.as_f64().unwrap_or(0.0) + delta);
 }
 
-/// `_global_stats_from_marts` — one indexed scan of each mart.
-fn global_stats_from_marts(conn: &Connection) -> rusqlite::Result<Map<String, Value>> {
-    // Lifetime totals + billable date range. An aggregate over an EMPTY table
-    // still returns one all-NULL row, so `prow` is never `None` — the
-    // reference's `if prow else 0` guard is dead and reproduced as such.
-    let (first_ts, last_ts, cache_read, cache_write) = conn.query_row(
-        "SELECT MIN(first_ts) AS first_ts, MAX(last_ts) AS last_ts, \
-                SUM(total_cache_read)   AS cache_read, \
-                SUM(total_cache_create) AS cache_write \
-         FROM project_mart",
-        [],
-        |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-            ))
-        },
-    )?;
+/// Every day, model and total of the store: from the summaries, or from the events
+/// themselves until there are summaries, as during the first import.
+fn global_stats(conn: &Connection) -> rusqlite::Result<Map<String, Value>> {
+    let (totals, days) = if has_daily_mart_rows(conn)? {
+        (
+            "SELECT MIN(first_ts), MAX(last_ts), SUM(total_cache_read), SUM(total_cache_create) \
+             FROM project_mart",
+            "SELECT day, COALESCE(model, ''), SUM(input_tokens), SUM(output_tokens), \
+                    SUM(cost_usd), SUM(message_count) \
+             FROM daily_mart GROUP BY day, model ORDER BY day",
+        )
+    } else {
+        (
+            "SELECT MIN(ts), MAX(ts), SUM(cache_read_tokens), SUM(cache_create_tokens) \
+             FROM usage_events",
+            "SELECT day, COALESCE(model, ''), SUM(input_tokens), SUM(output_tokens), \
+                    SUM(cost_usd), SUM(calls) \
+             FROM usage_events GROUP BY day, model ORDER BY day",
+        )
+    };
+    // An aggregate over an empty table still returns one row, of NULLs.
+    let (first_ts, last_ts, cache_read, cache_write) = conn.query_row(totals, [], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<i64>>(2)?,
+            row.get::<_, Option<i64>>(3)?,
+        ))
+    })?;
 
     let mut stats = GlobalStats {
         // `(prow["first_ts"] or "")[:10]` — a NULL and an empty string take the
@@ -872,12 +863,7 @@ fn global_stats_from_marts(conn: &Connection) -> rusqlite::Result<Map<String, Va
         cache_write: cache_write.unwrap_or(0),
     };
 
-    let mut stmt = conn.prepare(
-        "SELECT day, COALESCE(model, '') AS model, \
-                SUM(input_tokens)  AS inp, SUM(output_tokens) AS out, \
-                SUM(cost_usd)      AS cost, SUM(message_count) AS n \
-         FROM daily_mart GROUP BY day, model ORDER BY day",
-    )?;
+    let mut stmt = conn.prepare(days)?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let day: String = row.get(0)?;
@@ -886,111 +872,10 @@ fn global_stats_from_marts(conn: &Connection) -> rusqlite::Result<Map<String, Va
         let out: i64 = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
         let cost: f64 = row.get::<_, Option<f64>>(4)?.unwrap_or(0.0);
         let n: i64 = row.get::<_, Option<i64>>(5)?.unwrap_or(0);
-        // "Empty-model rows carry tokens but no priced cost" — the `if model`
-        // guard, mirrored from the raw path so an unpriced row never inflates
-        // spend. The tokens still land in `daily_token_usage`.
+        // A row without a model has tokens and no price. The tokens still land
+        // in `daily_token_usage`.
         let cost = if model.is_empty() { 0.0 } else { cost };
         stats.add_tokens(&day, inp, out);
-        stats.add_cost(&day, &model, n, cost);
-    }
-    Ok(stats.into_map())
-}
-
-/// `_global_stats_raw_scan` — the pre-mart fallback, three scans of `messages`.
-///
-/// Unreachable on any backfilled store, which is why it is ported rather than
-/// stubbed: "the fallback is not ported" would be a divergence that only shows
-/// up on a fresh install, and the campaign has already been bitten once by a
-/// differ that agreed by vacuum. Proved by pointing the differ at a copy of the
-/// parity home with `daily_mart` emptied.
-fn global_stats_raw_scan(
-    state: &AppState,
-    conn: &Connection,
-) -> anyhow::Result<Map<String, Value>> {
-    let (first_ts, last_ts, cache_read, cache_write) = conn.query_row(
-        "SELECT MIN(timestamp) AS first_ts, MAX(timestamp) AS last_ts, \
-                SUM(cache_read_tokens)   AS cache_read, \
-                SUM(cache_create_tokens) AS cache_write \
-         FROM messages",
-        [],
-        |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-            ))
-        },
-    )?;
-
-    let mut stats = GlobalStats {
-        first_use_date: first_ten(first_ts.as_deref()),
-        last_use_date: first_ten(last_ts.as_deref()),
-        daily_tokens: Map::new(),
-        daily_costs: Map::new(),
-        models: Map::new(),
-        cache_read: cache_read.unwrap_or(0),
-        cache_write: cache_write.unwrap_or(0),
-    };
-
-    // Scan 2 — `daily_token_usage` is built by ITS OWN query here, not by the
-    // per-model rollup, so a day whose only rows are unpriced still appears.
-    // Kept as a separate scan for that reason, not for symmetry with the marts.
-    {
-        let mut stmt = conn.prepare(
-            "SELECT substr(timestamp,1,10) AS day, \
-                    SUM(input_tokens) AS inp, SUM(output_tokens) AS out \
-             FROM messages GROUP BY day ORDER BY day",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let day: String = row.get(0)?;
-            let mut obj = Map::new();
-            obj.insert("date".to_owned(), Value::from(day.clone()));
-            obj.insert(
-                "input".to_owned(),
-                Value::from(row.get::<_, Option<i64>>(1)?.unwrap_or(0)),
-            );
-            obj.insert(
-                "output".to_owned(),
-                Value::from(row.get::<_, Option<i64>>(2)?.unwrap_or(0)),
-            );
-            stats.daily_tokens.insert(day, Value::Object(obj));
-        }
-    }
-
-    // Scan 3 — per-(day, model, speed), which is what a price depends on. The
-    // `models` map still adds up across speeds because the public shape has no
-    // speed dimension.
-    let engine = crate::pricing::engine(conn, state.package_dir())?;
-    let mut stmt = conn.prepare(
-        "SELECT COALESCE(substr(m.timestamp,1,10),'') AS day, \
-                COALESCE(m.model,'') AS model, \
-                COALESCE(m.speed,'standard') AS speed, \
-                SUM(m.input_tokens) AS inp, SUM(m.output_tokens) AS out, \
-                SUM(m.cache_create_tokens) AS cache_create, \
-                SUM(m.cache_read_tokens) AS cache_read, \
-                COUNT(*) AS n \
-         FROM messages m \
-         GROUP BY day, model, speed ORDER BY day",
-    )?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let day: String = row.get(0)?;
-        let model: String = row.get(1)?;
-        let speed: String = row.get(2)?;
-        let inp: i64 = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
-        let out: i64 = row.get::<_, Option<i64>>(4)?.unwrap_or(0);
-        let cache_create: i64 = row.get::<_, Option<i64>>(5)?.unwrap_or(0);
-        let cache_read_row: i64 = row.get::<_, Option<i64>>(6)?.unwrap_or(0);
-        let n: i64 = row.get(7)?;
-
-        let tokens = Tokens::new(inp, out, cache_create, cache_read_row);
-        let cost = engine
-            .compute_cost(&tokens, &model, &speed, &day)
-            .total_cost;
-        // The reference does NOT touch `daily_token_usage` in this loop — scan 2
-        // already owns it — so only the cost half is accumulated here.
         stats.add_cost(&day, &model, n, cost);
     }
     Ok(stats.into_map())
@@ -1212,9 +1097,8 @@ fn compute_projects_payload(state: &AppState, params: &ProjectsParams) -> anyhow
     } else {
         let folded = fold_worktree_fragments(&mut projects, &parent_by_slug);
         if !folded.is_empty() {
-            let engine = crate::pricing::engine(&conn, state.package_dir())?;
             let fragment_cost_usd =
-                fragment_costs_usd(&conn, &engine, &folded, &mut mart_rows, &mut cost_by_pid)?;
+                fragment_costs_usd(&conn, &folded, &mut mart_rows, &mut cost_by_pid)?;
             for (parent_slug, fragments) in &folded {
                 let parent = projects
                     .iter_mut()
@@ -1292,8 +1176,7 @@ fn compute_projects_payload(state: &AppState, params: &ProjectsParams) -> anyhow
         };
         if !uncovered.is_empty() {
             lite_stats = bulk_project_lite_stats(&conn, &uncovered)?;
-            let engine = crate::pricing::engine(&conn, state.package_dir())?;
-            cost_by_pid.extend(bulk_project_cost(&conn, &engine, &uncovered)?);
+            cost_by_pid.extend(bulk_project_cost(&conn, &uncovered)?);
         }
     }
 
@@ -1518,7 +1401,6 @@ fn annotate_worktree_fragments(
 /// `_fragment_costs_usd` — mart-first, scoped bulk fallback, never a fabricated 0.0.
 fn fragment_costs_usd(
     conn: &Connection,
-    engine: &PricingEngine,
     folded: &[(String, Vec<AssembledProject>)],
     mart_rows: &mut HashMap<i64, MartRow>,
     cost_by_pid: &mut HashMap<i64, f64>,
@@ -1554,7 +1436,7 @@ fn fragment_costs_usd(
     if !missing.is_empty() {
         // MERGES, never rebinds — dropping the caller's entries would roll up
         // silent zeros that then get FX-converted like real numbers.
-        cost_by_pid.extend(bulk_project_cost(conn, engine, &missing)?);
+        cost_by_pid.extend(bulk_project_cost(conn, &missing)?);
     }
 
     let mut costs = HashMap::new();
@@ -1785,12 +1667,8 @@ fn bulk_project_lite_stats(
     let mut out = HashMap::new();
     for chunk in id_chunks(project_ids) {
         let sql = format!(
-            "SELECT s.project_id, \
-                    SUM(m.input_tokens), SUM(m.output_tokens), \
-                    SUM(m.cache_read_tokens), SUM(m.cache_create_tokens), \
-                    MIN(m.timestamp), MAX(m.timestamp), \
-                    SUM(CASE WHEN m.role = 'user' THEN 1 ELSE 0 END) AS user_msgs, \
-                    COUNT(*) AS total_msgs \
+            "SELECT s.project_id, MIN(m.timestamp), MAX(m.timestamp), \
+                    SUM(CASE WHEN m.role = 'user' THEN 1 ELSE 0 END) \
              FROM messages m \
              JOIN sessions s ON s.id = m.session_fk \
              {base_where}{scope} \
@@ -1804,13 +1682,10 @@ fn bulk_project_lite_stats(
             Ok((
                 row.get::<_, i64>(0)?,
                 LiteStats {
-                    total_input_tokens: row.get::<_, Option<i64>>(1)?.unwrap_or(0),
-                    total_output_tokens: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                    total_cache_read: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                    total_cache_write: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                    first_message_date: row.get(5)?,
-                    last_message_date: row.get(6)?,
-                    total_commands: row.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                    first_message_date: row.get(1)?,
+                    last_message_date: row.get(2)?,
+                    total_commands: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                    ..LiteStats::default()
                 },
             ))
         })?;
@@ -1818,39 +1693,39 @@ fn bulk_project_lite_stats(
             let (pid, stats) = row?;
             out.insert(pid, stats);
         }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT project_id, SUM(input_tokens), SUM(output_tokens), \
+                    SUM(cache_read_tokens), SUM(cache_create_tokens) \
+             FROM usage_events WHERE project_id IN ({}) GROUP BY project_id",
+            vec!["?"; chunk.len()].join(",")
+        ))?;
+        let mut rows = stmt.query(params.as_slice())?;
+        while let Some(row) = rows.next()? {
+            let stats = out.entry(row.get(0)?).or_default();
+            stats.total_input_tokens = row.get(1)?;
+            stats.total_output_tokens = row.get(2)?;
+            stats.total_cache_read = row.get(3)?;
+            stats.total_cache_write = row.get(4)?;
+        }
     }
     Ok(out)
 }
 
-/// What projects without a mart row yet cost, from their messages.
+/// What projects without a mart row yet cost.
 fn bulk_project_cost(
     conn: &Connection,
-    engine: &PricingEngine,
     project_ids: &[i64],
 ) -> rusqlite::Result<HashMap<i64, f64>> {
     let mut cost_by_pid: HashMap<i64, f64> = HashMap::new();
     for chunk in id_chunks(project_ids) {
         let mut stmt = conn.prepare(&format!(
-            "SELECT s.project_id, m.model, \
-                    COALESCE(m.speed, 'standard') AS speed, \
-                    COALESCE(substr(m.timestamp, 1, 10), '') AS day, \
-                    SUM(COALESCE(m.input_tokens, 0)), SUM(COALESCE(m.output_tokens, 0)), \
-                    SUM(COALESCE(m.cache_create_tokens, 0)), \
-                    SUM(COALESCE(m.cache_read_tokens, 0)) \
-             FROM messages m \
-             JOIN sessions s ON s.id = m.session_fk \
-             WHERE m.model IS NOT NULL{scope} \
-             GROUP BY s.project_id, m.model, speed, day",
-            scope = scope_clause(chunk.len())
+            "SELECT project_id, SUM(cost_usd) FROM usage_events \
+             WHERE project_id IN ({}) GROUP BY project_id",
+            vec!["?"; chunk.len()].join(",")
         ))?;
         let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
         while let Some(row) = rows.next()? {
-            let (model, speed, day): (String, String, String) =
-                (row.get(1)?, row.get(2)?, row.get(3)?);
-            let tokens = Tokens::new(row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?);
-            *cost_by_pid.entry(row.get(0)?).or_insert(0.0) += engine
-                .compute_cost(&tokens, &model, &speed, &day)
-                .total_cost;
+            cost_by_pid.insert(row.get(0)?, row.get(1)?);
         }
     }
     Ok(cost_by_pid)

@@ -144,7 +144,7 @@ pub(crate) mod testdb {
             display_name TEXT NOT NULL, UNIQUE (provider, slug));
         CREATE TABLE sessions (
             id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, session_id TEXT NOT NULL,
-            message_count INTEGER NOT NULL DEFAULT 0);
+            first_ts TEXT, last_ts TEXT, message_count INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE messages (
             id INTEGER PRIMARY KEY, session_fk INTEGER NOT NULL, seq INTEGER NOT NULL,
             timestamp TEXT, role TEXT, content_text TEXT, tools_json TEXT, raw_json TEXT);
@@ -156,7 +156,8 @@ pub(crate) mod testdb {
             input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
             cache_read_tokens INTEGER NOT NULL DEFAULT 0,
             cache_create_tokens INTEGER NOT NULL DEFAULT 0,
-            cost_usd REAL NOT NULL DEFAULT 0.0);
+            cost_usd REAL NOT NULL DEFAULT 0.0, reply_id TEXT,
+            calls INTEGER NOT NULL DEFAULT 1);
         CREATE UNIQUE INDEX uniq_events_msg ON usage_events(source_message_fk);
         CREATE TABLE daily_mart (
             day TEXT NOT NULL, project_id INTEGER NOT NULL, provider TEXT NOT NULL,
@@ -284,6 +285,12 @@ pub(crate) mod testdb {
                 tools_json,
                 raw_json
             ],
+        )
+        .unwrap();
+        // As the writer does.
+        c.execute(
+            "UPDATE sessions SET last_ts = MAX(COALESCE(last_ts, ''), ?) WHERE id = ?",
+            rusqlite::params![ts, session_fk],
         )
         .unwrap();
     }

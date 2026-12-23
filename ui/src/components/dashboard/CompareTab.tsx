@@ -37,14 +37,9 @@ const PERIODS: { id: ComparePeriod; label: string }[] = [
 
 type GroupMode = 'agent_model' | 'model_only'
 
+/** A fraction, 0..1, as a percentage. */
 function formatPercent(value: number): string {
-  // The compare service emits `one_shot_pct` as a 0..100 number and
-  // `retry_rate` / `cache_hit_rate` as 0..1 floats. Branch on magnitude so
-  // we can render both with the same helper. Anything > 1 we treat as a
-  // percentage already.
-  if (!Number.isFinite(value)) return '—'
-  const pct = value > 1 ? value : value * 100
-  return `${pct.toFixed(1)}%`
+  return Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : '—'
 }
 
 interface ColumnHeaderProps {
@@ -104,7 +99,7 @@ function CompareRow({ row, showProviderChip, currency, onSelect }: CompareRowPro
         {formatPercent(row.one_shot_pct)}
       </td>
       <td className="px-3 py-2 text-right text-sm tabular-nums text-gray-700 dark:text-gray-300">
-        {formatPercent(row.retry_rate)}
+        {row.sessions ? row.calls_per_session.toFixed(1) : '—'}
       </td>
       <td className="px-3 py-2 text-right text-sm tabular-nums text-gray-700 dark:text-gray-300">
         {formatPercent(row.cache_hit_rate)}
@@ -122,82 +117,34 @@ function CompareRow({ row, showProviderChip, currency, onSelect }: CompareRowPro
   )
 }
 
-/**
- * Collapse `(provider, model)` rows down to one row per `model`. Sums
- * sessions / calls / costs / tokens; recomputes per-row rates from the
- * summed totals so they stay self-consistent.
- *
- * The aggregator stamps `provider = "(combined)"` on every output row —
- * the caller passes `showProviderChip={false}` in this mode anyway so the
- * value never reaches the UI, but keeping it explicit makes the shape
- * round-trippable.
- */
+/** One row per model instead of one per agent and model. */
 function aggregateByModel(rows: ModelStats[]): ModelStats[] {
-  const grouped = new Map<string, {
-    sessions: number
-    calls: number
-    one_shot_sessions: number
-    assistant_msgs: number
-    cache_read_proxy: number
-    cache_total_proxy: number
-    total_cost: number
-    total_tokens: number
-  }>()
-
-  // For one-shot %, retry rate, and cache hit rate we don't have raw
-  // numerator/denominator counts on each row — only the rates. Rebuild
-  // the numerators by multiplying back into the available denominators
-  // (sessions for one-shot, sessions for retry, total cacheable proxy
-  // for cache hit). This matches the math the backend uses so combined
-  // rows stay in the same ballpark as their ungrouped components.
-  for (const r of rows) {
-    const existing = grouped.get(r.model) ?? {
-      sessions: 0,
-      calls: 0,
-      one_shot_sessions: 0,
-      assistant_msgs: 0,
-      cache_read_proxy: 0,
-      cache_total_proxy: 0,
-      total_cost: 0,
-      total_tokens: 0,
-    }
-    existing.sessions += r.sessions
-    existing.calls += r.calls
-    existing.total_cost += r.total_cost
-    existing.total_tokens += r.total_tokens
-    // one_shot_sessions ≈ one_shot_pct * sessions (rate is 0..1 float)
-    existing.one_shot_sessions += (r.one_shot_pct ?? 0) * r.sessions
-    // retry_rate = (assistant_msgs / sessions) - 1 → assistant_msgs ≈ (1 + retry_rate) * sessions
-    existing.assistant_msgs += (1 + (r.retry_rate ?? 0)) * r.sessions
-    // cache_hit_rate ≈ cache_read / cacheable. Use calls as the proxy
-    // weight so models with more traffic dominate the average — we'd need
-    // raw token counts to do this properly, but per-row weighting is
-    // strictly better than the unweighted mean.
-    existing.cache_read_proxy += (r.cache_hit_rate ?? 0) * r.calls
-    existing.cache_total_proxy += r.calls
-    grouped.set(r.model, existing)
+  const grouped = new Map<string, ModelStats[]>()
+  for (const row of rows) {
+    grouped.set(row.model, [...(grouped.get(row.model) ?? []), row])
   }
-
-  const out: ModelStats[] = []
-  for (const [model, agg] of grouped) {
-    const sessions = agg.sessions
-    const calls = agg.calls
-    out.push({
+  const ratio = (part: number, whole: number) => (whole ? part / whole : 0)
+  return [...grouped].map(([model, parts]) => {
+    const sum = (of: (row: ModelStats) => number) => parts.reduce((n, row) => n + of(row), 0)
+    const sessions = sum(r => r.sessions)
+    const calls = sum(r => r.calls)
+    const totalCost = sum(r => r.total_cost)
+    const totalTokens = sum(r => r.total_tokens)
+    return {
       model,
       provider: '(combined)',
       sessions,
       calls,
-      one_shot_pct: sessions ? agg.one_shot_sessions / sessions : 0,
-      retry_rate: sessions ? agg.assistant_msgs / sessions - 1 : 0,
-      cache_hit_rate: agg.cache_total_proxy ? agg.cache_read_proxy / agg.cache_total_proxy : 0,
-      cost_per_call: calls ? agg.total_cost / calls : 0,
-      cost_per_session: sessions ? agg.total_cost / sessions : 0,
-      total_cost: agg.total_cost,
-      total_tokens: agg.total_tokens,
-    })
-  }
-  out.sort((a, b) => b.total_cost - a.total_cost)
-  return out
+      one_shot_pct: ratio(sum(r => r.one_shot_pct * r.sessions), sessions),
+      calls_per_session: ratio(sum(r => r.calls_per_session * r.sessions), sessions),
+      // Weighted by all tokens; the few that were output make no difference.
+      cache_hit_rate: ratio(sum(r => r.cache_hit_rate * r.total_tokens), totalTokens),
+      cost_per_call: ratio(totalCost, calls),
+      cost_per_session: ratio(totalCost, sessions),
+      total_cost: totalCost,
+      total_tokens: totalTokens,
+    }
+  }).sort((a, b) => b.total_cost - a.total_cost)
 }
 
 interface GroupToggleProps {
@@ -303,7 +250,7 @@ export default function CompareTab() {
             Per-model comparison
           </h2>
           <span className="text-xs text-gray-500">
-            sessions, retry, cache, and unit economics side-by-side
+            sessions, calls, cache and cost, side by side
           </span>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
@@ -365,17 +312,17 @@ export default function CompareTab() {
                 <ColumnHeader
                   label="1-shot %"
                   align="right"
-                  hint="Sessions resolved in a single user/assistant exchange"
+                  hint="Sessions with a single reply"
                 />
                 <ColumnHeader
-                  label="Retry"
+                  label="Calls/session"
                   align="right"
-                  hint="(assistant_messages / sessions) − 1"
+                  hint="How many replies a session took on average"
                 />
                 <ColumnHeader
                   label="Cache %"
                   align="right"
-                  hint="cache_read / (cache_read + input)"
+                  hint="Share of the tokens sent that came from the cache"
                 />
                 <ColumnHeader label="$/call" align="right" />
                 <ColumnHeader label="$/session" align="right" />

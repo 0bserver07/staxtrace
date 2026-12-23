@@ -160,8 +160,6 @@ impl Row<'_> {
 /// statement walked the sessions in this order too:
 /// [`crate::stats::enricher::Builder::finish_in_time_order`] does it. Checked
 /// over a copy of a real store: 586 projects, 1,482,780 messages, 158,686 ties.
-/// `session_id` has to stay in the sessions statement for that. Without it the
-/// planner walks them by rowid.
 ///
 /// # Errors
 /// On any SQLite failure.
@@ -192,16 +190,26 @@ pub(crate) fn walk(
     }
     sql.push_str(" ORDER BY seq");
     let mut messages = conn.prepare_cached(&sql)?;
-    let mut sessions =
-        conn.prepare_cached("SELECT id, session_id FROM sessions WHERE project_id = ?")?;
+    let mut sql = "SELECT id, session_id FROM sessions WHERE project_id = ?1".to_owned();
+    if window.since.is_some() {
+        // One that ended before the window has nothing in it.
+        sql.push_str(" AND last_ts >= ?2");
+    }
+    sql.push_str(" ORDER BY session_id");
+    let mut sessions = conn.prepare_cached(&sql)?;
     let mut projects = conn.prepare_cached("SELECT provider FROM projects WHERE id = ?")?;
 
     for project_id in project_ids {
         let provider: Option<Option<String>> =
             projects.query_row([project_id], |r| r.get(0)).optional()?;
         let Some(provider) = provider else { continue };
+        sessions.raw_bind_parameter(1, project_id)?;
+        if let Some(since) = window.since {
+            sessions.raw_bind_parameter(2, since)?;
+        }
         let found: Vec<(i64, Option<String>)> = sessions
-            .query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .raw_query()
+            .mapped(|r| Ok((r.get(0)?, r.get(1)?)))
             .collect::<rusqlite::Result<_>>()?;
         for (session_fk, session_id) in found {
             messages.raw_bind_parameter(1, session_fk)?;
@@ -265,7 +273,20 @@ pub fn load(
         } => expected(conn, project_ids),
         _ => 0,
     };
-    let mut builder = Builder::with_capacity(detail, expected);
+    load_into(
+        Builder::with_capacity(detail, expected),
+        conn,
+        project_ids,
+        window,
+    )
+}
+
+fn load_into(
+    mut builder: Builder,
+    conn: &Connection,
+    project_ids: &[i64],
+    window: Window<'_>,
+) -> Result<EnrichedDataset> {
     walk(conn, project_ids, window, |row| {
         if let Some(entry) = row.entry(conn)? {
             builder.push_row(row.id, row.timestamp.as_deref(), entry);
@@ -363,7 +384,9 @@ pub fn interaction(
     project_ids: &[i64],
     interaction_id: &str,
 ) -> Result<Option<(EnrichedDataset, Interaction)>> {
-    let found = load(conn, project_ids, Detail::Lean, Window::default())?;
+    // Every line, because each is a message to read again.
+    let lines = Builder::new(Detail::Lean).line_by_line();
+    let found = load_into(lines, conn, project_ids, Window::default())?;
     // Every prompt with this id, not only the one kept: a repeated prompt lends
     // its tools to the one that is.
     let mut wanted: Vec<usize> = group(&found.records)
@@ -494,10 +517,14 @@ mod tests {
         c.execute_batch(
             "CREATE TABLE projects (id INTEGER PRIMARY KEY, path TEXT, slug TEXT, provider TEXT);
              CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER, session_id TEXT,
-                                    message_count INTEGER);
+                                    message_count INTEGER, last_ts TEXT);
+             CREATE TABLE usage_events (source_message_fk INTEGER UNIQUE, model TEXT, speed TEXT,
+                 input_tokens INTEGER, output_tokens INTEGER,
+                 cache_create_tokens INTEGER, cache_read_tokens INTEGER);
              CREATE UNIQUE INDEX by_name ON sessions(project_id, session_id);
              INSERT INTO projects VALUES (1, '/p', 'p', 'claude'), (2, '/p', 'p', 'anthropic');
-             INSERT INTO sessions VALUES (10, 1, 'zeta', 3), (11, 1, 'alpha', 3), (20, 2, 'c', 1);",
+             INSERT INTO sessions (id, project_id, session_id, message_count)
+             VALUES (10, 1, 'zeta', 3), (11, 1, 'alpha', 3), (20, 2, 'c', 1);",
         )
         .unwrap();
         for month in ["202608", "202609", "unknown"] {
@@ -525,6 +552,11 @@ mod tests {
             )
             .unwrap();
         }
+        c.execute_batch(
+            "UPDATE sessions SET last_ts =
+                (SELECT MAX(timestamp) FROM messages WHERE session_fk = sessions.id);",
+        )
+        .unwrap();
         c
     }
 

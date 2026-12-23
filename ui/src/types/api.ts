@@ -374,9 +374,7 @@ export interface ToolDistributionResponse {
 export interface CacheStats {
   total_created: number
   total_read: number
-  messages_with_cache_read: number
-  messages_with_cache_created: number
-  assistant_messages: number
+  /** Share of the tokens sent that came from the cache, 0..100. */
   hit_rate: number
   efficiency: number
   tokens_saved: number
@@ -522,9 +520,8 @@ export interface BookmarkListResponse {
 // ---------------------------------------------------------------------------
 
 /**
- * Per-model row from `GET /api/compare`.
- * Source: `services/compare.py::ModelStats` (frozen dataclass, all fields
- * required). `total_cost` is the column the API sorts by, descending.
+ * Per-model row from `GET /api/compare`, sorted by `total_cost` descending.
+ * `one_shot_pct` and `cache_hit_rate` are fractions, 0..1.
  */
 export interface ModelStats {
   model: string
@@ -532,7 +529,9 @@ export interface ModelStats {
   sessions: number
   calls: number
   one_shot_pct: number
-  retry_rate: number
+  /** Replies in the sessions this was the main model of, per session. */
+  calls_per_session: number
+  /** Share of the tokens sent that came from the cache. */
   cache_hit_rate: number
   cost_per_call: number
   cost_per_session: number

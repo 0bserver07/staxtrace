@@ -19,9 +19,12 @@
 //!
 //! `raw_extras` stays `NULL` for Claude: the `message.usage` block is captured
 //! verbatim in `raw_json` upstream.
+//!
+//! The event carries the id of its reply, because the same tokens are on every
+//! line of it ([`crate::replies`]).
 
 use super::base::{EventSpec, NormalizeContext, Normalizer, UsageEvent};
-use super::row::{MsgRow, PyRaise, int_or_zero, str_or_empty, truthy};
+use super::row::{MsgRow, PyRaise, as_nonempty_str, int_or_zero, str_or_empty, truthy};
 
 /// The `claude` normalizer.
 #[derive(Debug, Clone, Copy, Default)]
@@ -70,7 +73,8 @@ impl Normalizer for ClaudeNormalizer {
                     cache_create,
                     cost_source,
                 )
-                .model(model),
+                .model(model)
+                .reply(as_nonempty_str(row.get("raw_json")).and_then(crate::replies::id_in)),
             ),
         ])
     }
