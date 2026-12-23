@@ -15,14 +15,12 @@ Delete sections that don't apply rather than leaving them empty.
 
 How you verified this works. Check what applies:
 
-- [ ] `python -m pytest -q` passes locally
-- [ ] `ruff check stackunderflow/` is clean
+- [ ] `cargo test --workspace` passes locally
+- [ ] `cargo clippy --workspace --all-targets -- -D warnings` is clean
 - [ ] Manually exercised the affected CLI command or UI path
 - [ ] Added or updated tests covering the change
 
 ## Checklist
 
-- [ ] Tests pass locally
-- [ ] Lint is clean
-- [ ] `CHANGELOG.md` updated if the change is user-facing
+- [ ] `CHANGELOG.md` has a line under `[Unreleased]` if users will notice the change
 - [ ] Docs updated if behaviour changed (README, `docs/`, or `docs-site/`)

@@ -15,11 +15,10 @@ reasonable time for a fix before any public disclosure.
 ## Scope and model
 
 staxtrace runs entirely on your machine. It ingests the session transcripts your
-AI coding tools write on disk into a local SQLite store under `~/.staxtrace/`
-(older installs: `~/.stackunderflow/`), serves a local dashboard + JSON API, and
-can optionally sync between your own machines. Treat the store as sensitive: it
-holds your conversation transcripts and tool output in plain, unencrypted
-SQLite.
+AI coding tools write on disk into a local SQLite store under `~/.staxtrace/`,
+serves a local dashboard + JSON API, and can optionally sync between your own
+machines. Treat the store as sensitive: it holds your conversation transcripts
+and tool output in plain, unencrypted SQLite.
 
 Things worth knowing:
 
@@ -41,9 +40,11 @@ Things worth knowing:
   `Authorization: Bearer <token>`. On loopback there is no token.
 
 - **Anti-rebinding / anti-CSRF guard.** The server refuses requests whose `Host`
-  header is not loopback, and refuses cross-site state-changing requests
-  (`Sec-Fetch-Site: cross-site`/`same-site`). This blocks a malicious web page
-  from reading your store via DNS rebinding or driving the write routes. If you
+  header is not loopback, and refuses state-changing requests from another
+  site's page (`Sec-Fetch-Site: cross-site`/`same-site`, or, from a browser that
+  does not send that, an `Origin` other than the host asked for). This blocks a
+  malicious web page from reading your store via DNS rebinding or driving the
+  write routes. If you
   deliberately bind to a non-loopback address, list the host(s) you reach it by
   in `$STAX_ALLOWED_HOSTS` (comma-separated `host` or `host:port`). This guard is
   not a substitute for real authentication; do not expose the dashboard to an
@@ -59,22 +60,23 @@ Things worth knowing:
 staxtrace sends **no automatic telemetry**. It makes no outbound request unless
 you run a verb that needs one. The calls that exist, and what they send:
 
-- **Embedding / semantic recall** (`stax memory embed`, and
-  `search-past-decisions --use-embeddings`): sends your stored message text — and
-  the configured API key as `Authorization: Bearer …` — to the embedding endpoint
-  you configure (`$STAXTRACE_OLLAMA_URL` / `$STACKUNDERFLOW_OLLAMA_URL` /
-  `$OLLAMA_URL`). **This is the one path that uploads transcript content.** It
-  currently speaks **plain HTTP only** (an `https://` base is refused), so do not
-  point it at a remote endpoint over an untrusted network. A local Ollama
-  (`http://localhost:11434`) keeps the data on your machine.
+- **Semantic recall and the dashboard's chat** (`stax memory embed`, `stax memory
+  ask`, the chat sidebar): send text to the Ollama address you configure
+  (`$STAXTRACE_OLLAMA_URL` / `$OLLAMA_URL`; without one, the Ollama on this
+  machine), with the configured API key as `Authorization: Bearer …`. The first
+  two send your stored message text. The chat sends the conversation and whatever
+  its read-only lookups find in the store. **Nothing else uploads transcript
+  content.** They speak **plain HTTP only** (an `https://` address is refused), so
+  do not point them at a remote endpoint over an untrusted network. A local
+  Ollama (`http://localhost:11434`) keeps the data on your machine.
 
 - **GitHub ingest** (`stax ingest github --repo …`): calls `api.github.com` with
   the repo slug and your token (`--token` / `$STAXTRACE_GITHUB_TOKEN` /
-  `$STACKUNDERFLOW_GITHUB_TOKEN` / `$GITHUB_TOKEN`) to pull PR/CI metadata.
+  `$GITHUB_TOKEN`) to pull PR/CI metadata.
 
-- **Session grading and the dashboard Ollama proxy**: call
-  `http://localhost:11434` only (your local Ollama); the proxy forwards the
-  requests the dashboard makes.
+- **Session grading** calls `http://localhost:11434` only (your local Ollama).
+  So does the server's `/ollama-api/` route, except for the list of models, which
+  comes from the address above.
 
 - **Sync / remotes** (`stax sync`, `--at`, `stax observe`, `stax msg`): connect
   by SSH to the hosts you register. Sync shards are age-encrypted before they
