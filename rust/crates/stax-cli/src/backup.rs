@@ -561,31 +561,40 @@ pub fn verify(root: &Path, name: Option<&str>) -> Output {
         },
     };
 
+    // Only the store is always there. The others are made on first use, and a
+    // copy is not incomplete for lacking what there is nothing of.
+    let in_use = |artifact: &str| {
+        artifact == "store.db"
+            || root
+                .parent()
+                .is_some_and(|data| data.join(artifact).exists())
+    };
     let mut out = format!("  Verifying {}\n", file_name(&target));
     let mut missing: Vec<&str> = Vec::new();
+    let mut expected = 0;
     for artifact in CRITICAL_ARTIFACTS {
-        let present = contains_file_named(&target, artifact);
-        out.push_str(&format!(
-            "    {} {}\n",
-            crate::cfg::pad(artifact, 16),
-            if present { "ok" } else { "MISSING" }
-        ));
-        if !present {
+        let found = if contains_file_named(&target, artifact) {
+            expected += 1;
+            "ok"
+        } else if in_use(artifact) {
+            expected += 1;
             missing.push(artifact);
-        }
+            "MISSING"
+        } else {
+            "not in use"
+        };
+        out.push_str(&format!("    {} {found}\n", crate::cfg::pad(artifact, 16)));
     }
 
     if missing.is_empty() {
         out.push_str(&format!(
-            "  OK: all {} critical artifacts present.\n",
-            CRITICAL_ARTIFACTS.len()
+            "  OK: all {expected} critical artifacts present.\n"
         ));
         return Output::ok(out);
     }
     out.push_str(&format!(
-        "  Incomplete: missing {} of {} artifact(s): {}\n",
+        "  Incomplete: missing {} of {expected} artifact(s): {}\n",
         missing.len(),
-        CRITICAL_ARTIFACTS.len(),
         missing.join(", ")
     ));
     Output {
@@ -967,7 +976,10 @@ fn capture_state(dest: &Path, env: &Env, out: &mut Output) {
     for artifact in CRITICAL_ARTIFACTS {
         let src = env.state_dir.join(artifact);
         if !src.is_file() {
-            skipped.push(artifact);
+            // The others are made on first use, as `verify` knows.
+            if artifact == "store.db" {
+                skipped.push(artifact);
+            }
             continue;
         }
         let result = if artifact.ends_with(".db") {
@@ -1516,6 +1528,26 @@ mod tests {
     }
 
     #[test]
+    fn a_new_installs_backup_is_complete_without_what_was_never_made() {
+        let scratch = Scratch::new("verify-new");
+        let root = scratch.path().join("backups");
+        let copy = root.join("2026-07-30_120000/staxtrace-state");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join("store.db"), "x").unwrap();
+        let out = verify(&root, None);
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        assert!(
+            out.stdout.contains("tags.json        not in use\n"),
+            "{}",
+            out.stdout
+        );
+        assert!(
+            out.stdout
+                .ends_with("OK: all 1 critical artifacts present.\n")
+        );
+    }
+
+    #[test]
     fn a_missing_named_backup_names_itself() {
         let scratch = Scratch::new("verify-missing");
         let root = scratch.path().join("backups");
@@ -1534,6 +1566,9 @@ mod tests {
         let root = scratch.path().join("backups");
         std::fs::create_dir_all(root.join("2026-07-30_120000/x")).unwrap();
         std::fs::write(root.join("2026-07-30_120000/x/a.jsonl"), "hi").unwrap();
+        for used in ["search_index.db", "qa_pairs.db", "tags.json"] {
+            std::fs::write(scratch.path().join(used), "x").unwrap();
+        }
         let out = verify(&root, None);
         assert_eq!(out.code, 1);
         assert_eq!(
