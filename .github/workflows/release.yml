@@ -56,13 +56,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # `latest`, as GitHub retires the numbered ones: waiting for macos-13
+          # hung the v1.0.0 run for 24 h, and macos-14 went next. `publish` needs
+          # every leg, so one that never starts blocks the release.
           - target: aarch64-apple-darwin
-            os: macos-14
-          # Cross-built on Apple silicon: the macos-13 (Intel) runner is
-          # retired, and waiting for it hung the v1.0.0 run for 24 h. `publish`
-          # needs every leg, so a leg that never starts would block the release.
+            os: macos-latest
+          # Cross-built on Apple silicon.
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-latest
           # Static, so they run on any Linux. The v1.0.0 archives were linked
           # against the runner's glibc (2.39) and failed on Debian 12 and on
           # Ubuntu 23.10 and older.
