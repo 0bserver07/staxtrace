@@ -11,44 +11,34 @@
 //!
 //! `_ingest_options` attaches `--ingest` and `--auto-ingest/--no-auto-ingest` to
 //! every data command. [`IngestFlags`] is that decorator, flattened into each
-//! command; the refresh *decision* is [`crate::status::ensure_fresh_decision`]'s
-//! and the refresh *pass* is still unported (DIV-238) — the port fails loudly
-//! rather than silently answering from a stale store, because a skipped refresh
-//! is a changed answer.
+//! command, and [`guard_refresh`] is what it asks for.
 //!
-//! # `--provider` is a stub on BOTH sides
-//!
-//! `report`'s `--provider` is a `click.Choice` built from the live adapter
-//! registry, and the body's entire use of it is `_ = provider  # stub: wired in
-//! Plan C`. So the flag validates and then does nothing. That is ported exactly:
-//! the choice list is [`stax_adapters::registry::registered_names`] sorted (the
-//! same `sorted(a.name for a in registered())` the decorator runs), and the
-//! value is dropped. A port that quietly implemented the filter would answer
-//! differently from the reference on every `--provider claude` run.
-
 use anyhow::{Context, Result};
 use clap::Args;
 use rusqlite::Connection;
-use stax_reports::aggregate::{Report, build_report};
+use stax_etl::ingest::SystemClock;
+use stax_etl::ingest::lock::watcher_is_running;
+use stax_etl::ingest::watcher::catch_up;
+use stax_etl::normalize::NormalizeContext;
+use stax_reports::aggregate::{Report, build_report_for};
 use stax_reports::render;
 use stax_reports::scope::{Instant, Scope, parse_period};
 
 use crate::click::Output;
-use crate::status::{engine_for_cli, ensure_fresh_decision, package_dir};
+use crate::status::{engine_for_cli, needs_refresh, package_dir};
 
 /// `_ingest_options` — the two flags every data command carries.
 #[derive(Debug, Args, Clone)]
 pub struct IngestFlags {
-    /// Force a fresh ingest+backfill pass before running the command. Useful
-    /// when 'stax start' is not active.
+    /// Read new sessions before answering
     #[arg(long = "ingest", action = clap::ArgAction::SetTrue)]
     pub do_ingest: bool,
-    /// Refresh the store automatically when its newest event is older than the
-    /// staleness threshold. Default on. Disable with --no-auto-ingest.
+    /// The same, when the newest session is over six hours old and the
+    /// dashboard is not running. This is the default
     #[arg(long = "auto-ingest", action = clap::ArgAction::SetTrue,
           overrides_with = "no_auto_ingest")]
     pub auto_ingest: bool,
-    /// The `--no-auto-ingest` half of Click's `--auto-ingest/--no-auto-ingest`.
+    /// Answer from the store as it is
     #[arg(long = "no-auto-ingest", action = clap::ArgAction::SetTrue,
           overrides_with = "auto_ingest")]
     pub no_auto_ingest: bool,
@@ -87,7 +77,7 @@ pub struct ReportArgs {
     /// Exclude these project dir names (repeatable)
     #[arg(long = "exclude", value_name = "EXCLUDE", allow_hyphen_values = true)]
     pub exclude: Vec<String>,
-    /// Provider filter (stub — wired in Plan C)
+    /// Only this agent's sessions
     #[arg(long = "provider", value_name = "PROVIDER", default_value = "all",
           value_parser = provider_choices())]
     pub provider: String,
@@ -141,15 +131,15 @@ fn provider_choices() -> clap::builder::PossibleValuesParser {
 /// An unknown period (Click's `ClickException`, exit 1), a missing store, a
 /// SQLite failure, or the unported refresh pass.
 pub fn run_report(args: &ReportArgs) -> Result<Output> {
-    // `_ = provider  # stub: wired in Plan C`. Named so the drop is deliberate.
-    let _stub = &args.provider;
     let scope = match parse_period(&args.period, Instant::now_utc()) {
         Ok(scope) => scope,
         Err(message) => return Ok(click_exception(&message)),
     };
+    let provider = Some(args.provider.as_str()).filter(|name| *name != "all");
     emit(
         &args.ingest,
         &scope,
+        provider,
         &args.include,
         &args.exclude,
         &args.format,
@@ -180,6 +170,7 @@ fn run_fixed_period(args: &PeriodArgs, spec: &str) -> Result<Output> {
     emit(
         &args.ingest,
         &scope,
+        None,
         &args.include,
         &args.exclude,
         &args.format,
@@ -189,11 +180,12 @@ fn run_fixed_period(args: &PeriodArgs, spec: &str) -> Result<Output> {
 fn emit(
     ingest: &IngestFlags,
     scope: &Scope,
+    provider: Option<&str>,
     include: &[String],
     exclude: &[String],
     format: &str,
 ) -> Result<Output> {
-    let report = build(ingest, scope, include, exclude)?;
+    let report = build(ingest, scope, provider, include, exclude)?;
     Ok(emit_report(&report, format))
 }
 
@@ -227,11 +219,11 @@ pub fn console_width() -> usize {
 /// Open the store, honour the refresh decision, build the report.
 ///
 /// # Errors
-/// A missing store (DIV-239), a SQLite failure, or the unported refresh pass
-/// (DIV-238).
+/// A store that cannot be opened or read.
 pub fn build(
     ingest: &IngestFlags,
     scope: &Scope,
+    provider: Option<&str>,
     include: &[String],
     exclude: &[String],
 ) -> Result<Report> {
@@ -243,7 +235,7 @@ pub fn build(
     // `None` as "keep everything". Python's truthiness is the filter here.
     let include = (!include.is_empty()).then_some(include);
     let exclude = (!exclude.is_empty()).then_some(exclude);
-    build_report(&conn, scope, include, exclude, &engine).context("build_report")
+    build_report_for(&conn, scope, provider, include, exclude, &engine).context("build_report")
 }
 
 /// `_open_store()` — `db.connect(deps.store_path)` + `schema.apply(conn)`.
@@ -282,20 +274,35 @@ pub fn open_store() -> Result<Connection> {
     Ok(conn)
 }
 
-/// `_maybe_refresh_store` — the decision, and a loud failure where the pass
-/// would run.
+/// Read what the agents wrote since the store last did, if it is behind.
+///
+/// While the dashboard runs, its watcher does this. A read that fails is
+/// reported and the command answers from what the store has.
 ///
 /// # Errors
-/// When the decision says a pass must run (DIV-238), or when the staleness
-/// probe fails.
+/// When the store cannot be asked how old it is.
 pub fn guard_refresh(conn: &Connection, ingest: &IngestFlags) -> Result<()> {
     let now = stax_core::queries::pytime::now_micros();
-    anyhow::ensure!(
-        !ensure_fresh_decision(conn, ingest.do_ingest, ingest.auto(), now)?,
-        "this verb wants an ingest+backfill pass (the store is stale, or --ingest was given) \
-         and that pass is not ported yet — RS-8-104 / RS-8-089. Re-run with \
-         --no-auto-ingest to read the store as it stands."
-    );
+    if !needs_refresh(conn, ingest.do_ingest, ingest.auto(), now)?
+        || watcher_is_running(&stax_core::settings::app_dir().join("server.lock"))
+    {
+        return Ok(());
+    }
+    eprintln!("Reading new sessions...");
+    if let Err(err) = read_new_sessions(conn) {
+        eprintln!("Could not read new sessions: {err:#}");
+    }
+    Ok(())
+}
+
+fn read_new_sessions(conn: &Connection) -> Result<()> {
+    let engine = engine_for_cli(package_dir().as_deref())?;
+    catch_up(
+        conn,
+        &stax_adapters::registry::registered(),
+        &NormalizeContext::new(engine),
+        &SystemClock,
+    )?;
     Ok(())
 }
 

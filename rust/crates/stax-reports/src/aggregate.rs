@@ -181,13 +181,28 @@ pub fn build_report(
     exclude: Option<&[String]>,
     engine: &PricingEngine,
 ) -> rusqlite::Result<Report> {
+    build_report_for(conn, scope, None, include, exclude, engine)
+}
+
+/// [`build_report`] for the projects of one provider, or of all.
+///
+/// # Errors
+/// As [`build_report`].
+pub fn build_report_for(
+    conn: &Connection,
+    scope: &Scope,
+    provider: Option<&str>,
+    include: Option<&[String]>,
+    exclude: Option<&[String]>,
+    engine: &PricingEngine,
+) -> rusqlite::Result<Report> {
     let since = truthy(scope.since.as_deref());
     let until = truthy(scope.until.as_deref());
 
     let per_slug = if has_usage_events(conn)? {
-        per_slug_from_usage_events(conn, since, until)?
+        per_slug_from_usage_events(conn, provider, since, until)?
     } else {
-        per_slug_from_messages(conn, since, until, engine)?
+        per_slug_from_messages(conn, provider, since, until, engine)?
     };
 
     // `{k: v for k, v in per_slug.items() if k in include}` — a comprehension,
@@ -268,6 +283,9 @@ pub fn has_usage_events(conn: &Connection) -> rusqlite::Result<bool> {
     Ok(row.is_some())
 }
 
+/// A slug can belong to several providers, one project each.
+const OF_PROVIDER: &str = "AND projects.provider = ? ";
+
 /// `_per_slug_from_usage_events` — two passes over the mart.
 ///
 /// The SQL is transcribed clause for clause, including the `WHERE 1=1` the
@@ -276,6 +294,7 @@ pub fn has_usage_events(conn: &Connection) -> rusqlite::Result<bool> {
 /// `sessions`).
 fn per_slug_from_usage_events(
     conn: &Connection,
+    provider: Option<&str>,
     since: Option<&str>,
     until: Option<&str>,
 ) -> rusqlite::Result<PerSlug> {
@@ -288,6 +307,10 @@ fn per_slug_from_usage_events(
          WHERE 1=1 ",
     );
     let mut params: Vec<&str> = Vec::new();
+    if let Some(provider) = provider {
+        sql.push_str(OF_PROVIDER);
+        params.push(provider);
+    }
     if let Some(since) = since {
         sql.push_str("AND usage_events.ts >= ? ");
         params.push(since);
@@ -324,6 +347,10 @@ fn per_slug_from_usage_events(
          WHERE 1=1 ",
     );
     let mut s_params: Vec<&str> = Vec::new();
+    if let Some(provider) = provider {
+        session_sql.push_str(OF_PROVIDER);
+        s_params.push(provider);
+    }
     if let Some(since) = since {
         session_sql.push_str("AND usage_events.ts >= ? ");
         s_params.push(since);
@@ -363,6 +390,7 @@ fn per_slug_from_usage_events(
 ///   branches on key presence would not be.
 fn per_slug_from_messages(
     conn: &Connection,
+    provider: Option<&str>,
     since: Option<&str>,
     until: Option<&str>,
     engine: &PricingEngine,
@@ -382,6 +410,10 @@ fn per_slug_from_messages(
          WHERE 1=1 ",
     );
     let mut params: Vec<&str> = Vec::new();
+    if let Some(provider) = provider {
+        sql.push_str(OF_PROVIDER);
+        params.push(provider);
+    }
     if let Some(since) = since {
         sql.push_str("AND messages.timestamp >= ? ");
         params.push(since);
@@ -402,6 +434,10 @@ fn per_slug_from_messages(
          WHERE 1=1 ",
     );
     let mut s_params: Vec<&str> = Vec::new();
+    if let Some(provider) = provider {
+        session_sql.push_str(OF_PROVIDER);
+        s_params.push(provider);
+    }
     if let Some(since) = since {
         session_sql.push_str("AND messages.timestamp >= ? ");
         s_params.push(since);
@@ -482,7 +518,8 @@ mod tests {
     fn fixture(with_mart: bool) -> Connection {
         let conn = Connection::open_in_memory().expect("in-memory");
         conn.execute_batch(
-            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT NOT NULL);
+            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT NOT NULL,
+                 provider TEXT NOT NULL DEFAULT 'claude');
              CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL);
              CREATE TABLE messages (
                  id INTEGER PRIMARY KEY, session_fk INTEGER NOT NULL,
@@ -611,6 +648,44 @@ mod tests {
             stax_memory::pyjson::dumps_http(&report.to_value()),
             r#"{"scope_label":"plan-period","total_cost":0.0,"total_messages":0,"total_sessions":0,"by_project":[]}"#
         );
+    }
+
+    #[test]
+    fn one_provider_leaves_out_the_others_sessions_in_the_same_folder() {
+        for with_mart in [true, false] {
+            let conn = fixture(with_mart);
+            conn.execute_batch(
+                "INSERT INTO projects (id, slug, provider) VALUES (3, 'alpha', 'codex');
+                 INSERT INTO sessions (id, project_id) VALUES (30, 3);
+                 INSERT INTO messages (session_fk, timestamp) VALUES
+                     (10, '2026-07-01T00:00:00'), (11, '2026-07-02T00:00:00'),
+                     (30, '2026-07-01T00:00:00');",
+            )
+            .expect("rows");
+            if with_mart {
+                conn.execute_batch(
+                    "INSERT INTO usage_events (project_id, session_id, ts, cost_usd) VALUES
+                         (1, 'a', '2026-07-01T00:00:00', 1.0),
+                         (1, 'b', '2026-07-02T00:00:00', 1.0),
+                         (3, 'c', '2026-07-01T00:00:00', 4.0);",
+                )
+                .expect("mart rows");
+            }
+            let counted = |provider| {
+                let report = build_report_for(&conn, &all_time(), provider, None, None, &engine())
+                    .expect("report");
+                (
+                    report.total_messages,
+                    report.total_sessions,
+                    report.total_cost,
+                )
+            };
+            let cost = |dollars| if with_mart { dollars } else { 0.0 };
+            assert_eq!(counted(None), (3, 3, cost(6.0)));
+            assert_eq!(counted(Some("claude")), (2, 2, cost(2.0)));
+            assert_eq!(counted(Some("codex")), (1, 1, cost(4.0)));
+            assert_eq!(counted(Some("cursor")), (0, 0, 0.0));
+        }
     }
 
     #[test]

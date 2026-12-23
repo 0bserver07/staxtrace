@@ -45,15 +45,15 @@ pub struct RecommendArgs {
 pub enum RecommendVerb {
     /// Recommend the cheapest model that fits this task.
     ///
-    /// Uses your local session history (``~/.staxtrace/store.db``) —
-    /// nothing leaves the machine. ``confidence == 0.0`` means "not enough
+    /// Uses your local session history (`~/.staxtrace/store.db`) —
+    /// nothing leaves the machine. `confidence == 0.0` means "not enough
     /// similar past sessions, no opinion".
     Mode(ModeArgs),
     /// List patterns you've manually re-run that could become auto-skills.
     ///
-    /// Reads ``messages`` + on-disk skills to find workflow patterns above
-    /// ``--threshold`` occurrences that you don't yet have a skill for.
-    /// Acceptance is never automatic — each row carries an ``accept_command``
+    /// Reads `messages` + on-disk skills to find workflow patterns above
+    /// `--threshold` occurrences that you don't yet have a skill for.
+    /// Acceptance is never automatic — each row carries an `accept_command`
     /// you can paste to install the skill.
     Skills(RecommendSkillsArgs),
 }
@@ -138,9 +138,7 @@ pub fn run_recommend_with(
 fn run_mode(args: &ModeArgs, env: &SkillsEnv) -> Result<Output> {
     if !env.store.exists() {
         anyhow::bail!(
-            "no store at {} — the port does not create one (Python's `_open_store` would \
-             `db.connect` + `schema.apply` here). Run `stax start` first, or point \
-             $STAXTRACE_HOME at an existing store.",
+            "nothing has been recorded yet: {} does not exist. Run `stax init` first.",
             env.store.display()
         );
     }

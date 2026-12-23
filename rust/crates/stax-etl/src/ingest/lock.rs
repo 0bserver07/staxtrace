@@ -118,6 +118,13 @@ pub fn acquire_watcher_lock(path: &Path) -> Option<LockHandle> {
     Some(handle)
 }
 
+/// Whether a watcher holds the lock at `path`, and so reads new sessions itself.
+#[must_use]
+pub fn watcher_is_running(path: &Path) -> bool {
+    File::open(path)
+        .is_ok_and(|file| matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)))
+}
+
 /// First line of the lock file as a PID, `None` on every failure — the local
 /// twin of `stax_reports::etl_status::read_lock_holder`, re-derived here
 /// because the dependency points the other way.
@@ -174,6 +181,21 @@ mod tests {
         let second = acquire_watcher_lock(&path).expect("reacquire after release");
         drop(second);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_running_watcher_is_the_one_that_holds_the_lock() {
+        let dir = scratch("running");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server.lock");
+        assert!(!watcher_is_running(&path), "no file");
+        std::fs::write(&path, format!("{}\n", std::process::id())).unwrap();
+        assert!(!watcher_is_running(&path), "a file nobody holds");
+        let handle = acquire_watcher_lock(&path).expect("asking did not take it");
+        assert!(watcher_is_running(&path));
+        drop(handle);
+        assert!(!watcher_is_running(&path));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -270,9 +270,7 @@ pub fn detect_cwd_project_slug(conn: &Connection, cwd: &Path) -> Option<String> 
 pub fn open_store(env: &SkillsEnv) -> Result<Connection> {
     if !env.store.exists() {
         anyhow::bail!(
-            "no store at {} — the port does not create one (Python's `_open_store` would \
-             `db.connect` + `schema.apply` here). Run `stax start` first, or point \
-             $STAXTRACE_HOME at an existing store.",
+            "nothing has been recorded yet: {} does not exist. Run `stax init` first.",
             env.store.display()
         );
     }
