@@ -225,7 +225,16 @@ async fn one_reply(
     )
     .await?;
     if status >= 400 {
-        return Err(refusal(status, &mut reply).await);
+        let said = refusal(status, &mut reply).await;
+        return Err(if said.contains("does not support tools") {
+            format!(
+                "{} cannot look anything up in your sessions. Pick a model that can call tools, \
+                 such as qwen3.",
+                request["model"].as_str().unwrap_or("This model")
+            )
+        } else {
+            said
+        });
     }
     let mut whole = ModelReply::default();
     while let Some(line) = reply.line().await? {
@@ -1175,6 +1184,18 @@ mod tests {
             no_model[0]["message"],
             "Ollama answered 404: model 'x' not found"
         );
+
+        let body = r#"{"error":"registry.ollama.ai/library/old:2b does not support tools"}"#;
+        let old = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+        let (endpoint, _) = ollama(vec![old]).await;
+        let no_tools = events(state("no-tools"), endpoint, question("Hi")).await;
+        assert_eq!(kinds(&no_tools), ["error"]);
+        let said = no_tools[0]["message"].as_str().expect("text");
+        assert!(said.contains("cannot look anything up"), "{said}");
 
         let down = ("http://127.0.0.1:1".to_owned(), None);
         let down = events(state("down"), down, question("Hi")).await;

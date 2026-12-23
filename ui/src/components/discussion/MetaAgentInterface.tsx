@@ -7,16 +7,10 @@
 //     as inline ``ToolCallSurface`` blocks above the assistant bubble.
 //   * Sessions persist under a different ``localStorage`` key so the
 //     legacy chat history isn't accidentally co-mingled.
-//
-// When the user picks a model that the heuristic doesn't recognise as
-// supporting tool-calling, we still send the tools array but render a
-// pill above the composer so the user knows tool execution may be a
-// no-op.
 
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { IconAlertTriangle } from '@tabler/icons-react'
 import { ollamaApi } from '../../services/ollama'
-import { metaAgentApi, modelLikelySupportsTools } from '../../services/metaAgent'
+import { metaAgentApi } from '../../services/metaAgent'
 import type { OllamaModel } from '../../types/chat'
 import type { QADetailResponse } from '../../types/api'
 import type {
@@ -279,8 +273,6 @@ export default function MetaAgentInterface({
     updatedAt: s.updatedAt,
   }))
 
-  const toolsLikelyWork = modelLikelySupportsTools(currentModel)
-
   return (
     <div className="h-full flex flex-col bg-white dark:bg-gray-950">
       <ModelSelector
@@ -296,18 +288,6 @@ export default function MetaAgentInterface({
         onNew={createNewSession}
         onDelete={handleDeleteSession}
       />
-      {!toolsLikelyWork && currentModel && (
-        <div
-          data-testid="meta-agent-tools-warning"
-          className="mx-3 mt-2 px-2 py-1.5 bg-amber-50 dark:bg-amber-900/20 border border-amber-300 dark:border-amber-800 rounded text-[11px] text-amber-800 dark:text-amber-300 flex items-center gap-1.5"
-        >
-          <IconAlertTriangle size={12} className="shrink-0" />
-          <span>
-            Tool-calling may not work with <span className="font-mono">{currentModel}</span> — pick a
-            tools-capable model (qwen2.5-coder, llama3.2…)
-          </span>
-        </div>
-      )}
       {error && (
         <div className="mx-3 mt-2 px-3 py-2 bg-red-100 dark:bg-red-900/20 border border-red-300 dark:border-red-800 rounded text-xs text-red-700 dark:text-red-400">
           {error}
@@ -320,7 +300,7 @@ export default function MetaAgentInterface({
         >
           The chat answers with a model on this computer, through Ollama, and none was found at{' '}
           <span className="font-mono">localhost:11434</span>. Start Ollama, get a model that can
-          call tools (<span className="font-mono">ollama pull qwen2.5-coder</span>), then press the
+          call tools (<span className="font-mono">ollama pull qwen3</span>), then press the
           button above. Ollama runs elsewhere? Set{' '}
           <span className="font-mono">STAXTRACE_OLLAMA_URL</span> before{' '}
           <span className="font-mono">stax start</span>.

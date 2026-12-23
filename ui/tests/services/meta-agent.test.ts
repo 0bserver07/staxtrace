@@ -14,7 +14,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { metaAgentApi, modelLikelySupportsTools } from '../../src/services/metaAgent.ts'
+import { metaAgentApi } from '../../src/services/metaAgent.ts'
 import type { MetaAgentEvent, MetaAgentToolInvocation } from '../../src/types/metaAgent.ts'
 import {
   buildToolStatusLabel,
@@ -236,26 +236,6 @@ test('listTools: returns null on non-2xx', async () => {
   } finally {
     restore()
   }
-})
-
-// ---------------------------------------------------------------------------
-// modelLikelySupportsTools — heuristic
-// ---------------------------------------------------------------------------
-
-test('modelLikelySupportsTools: recognises recommended families', () => {
-  assert.equal(modelLikelySupportsTools('qwen2.5-coder:7b'), true)
-  assert.equal(modelLikelySupportsTools('llama3.2:latest'), true)
-  assert.equal(modelLikelySupportsTools('llama3.1:8b-instruct'), true)
-  assert.equal(modelLikelySupportsTools('firefunction-v2'), true)
-  assert.equal(modelLikelySupportsTools('mixtral:8x7b'), true)
-})
-
-test('modelLikelySupportsTools: rejects unknown models + nullish input', () => {
-  assert.equal(modelLikelySupportsTools(''), false)
-  assert.equal(modelLikelySupportsTools(undefined), false)
-  assert.equal(modelLikelySupportsTools(null), false)
-  assert.equal(modelLikelySupportsTools('gemma:2b'), false)
-  assert.equal(modelLikelySupportsTools('phi3:mini'), false)
 })
 
 // ---------------------------------------------------------------------------
