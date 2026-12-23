@@ -400,6 +400,7 @@ fn grouped_2dp(value: f64) -> String {
 fn daily_cost_points(
     conn: &Connection,
     scope: Option<&Scope>,
+    projects: Option<&[String]>,
 ) -> rusqlite::Result<Vec<(String, f64)>> {
     let day_from = scope
         .and_then(|s| s.since.as_deref())
@@ -407,7 +408,7 @@ fn daily_cost_points(
     let day_to = scope
         .and_then(|s| s.until.as_deref())
         .and_then(|iso| iso.get(..10).map(str::to_owned));
-    let rows = mart_queries::daily_global(conn, day_from.as_deref(), day_to.as_deref())?;
+    let rows = mart_queries::daily_global(conn, day_from.as_deref(), day_to.as_deref(), projects)?;
 
     let mut order: Vec<String> = Vec::new();
     let mut by_day: HashMap<String, f64> = HashMap::new();
@@ -446,10 +447,11 @@ type SessionSeries = (Vec<(String, f64)>, HashMap<String, Value>);
 fn session_cost_points(
     conn: &Connection,
     scope: Option<&Scope>,
+    projects: Option<&[String]>,
 ) -> rusqlite::Result<SessionSeries> {
     let since = scope.and_then(|s| s.since.as_deref());
     let until = scope.and_then(|s| s.until.as_deref());
-    let rows = mart_queries::session_mart_rows_for_compare(conn, since, until)?;
+    let rows = mart_queries::session_mart_rows_for_compare(conn, since, until, projects)?;
 
     let mut points = Vec::new();
     let mut extra: HashMap<String, Value> = HashMap::new();
@@ -484,7 +486,7 @@ fn session_cost_points(
 // ── public entry point ───────────────────────────────────────────────────────
 
 /// `find_cost_anomalies(conn, scope=…)` — the `"anomalies"` block of
-/// `GET /api/optimize`.
+/// `GET /api/optimize`, over some projects or the whole store.
 ///
 /// The five keys, in order: `method`, `k`, `anomalies`, `day_count`,
 /// `session_count`. `k` is a Python `float`, so it renders `3.0` and not `3`.
@@ -496,12 +498,16 @@ fn session_cost_points(
 /// # Errors
 /// Any SQLite error the two mart reads surface. A *missing* mart is not an
 /// error; it is an empty series.
-pub fn find_cost_anomalies(conn: &Connection, scope: Option<&Scope>) -> rusqlite::Result<Value> {
-    let day_points = daily_cost_points(conn, scope)?;
+pub fn find_cost_anomalies(
+    conn: &Connection,
+    scope: Option<&Scope>,
+    projects: Option<&[String]>,
+) -> rusqlite::Result<Value> {
+    let day_points = daily_cost_points(conn, scope, projects)?;
     let day_anoms = flag_outliers(&day_points, "day", MAD_K, MIN_POINTS, None);
 
     // `include_sessions` defaults to True and no caller overrides it.
-    let (sess_points, sess_extra) = session_cost_points(conn, scope)?;
+    let (sess_points, sess_extra) = session_cost_points(conn, scope, projects)?;
     let session_count = sess_points.len();
     let session_anoms = flag_outliers(
         &sess_points,
@@ -678,7 +684,7 @@ mod tests {
     #[test]
     fn a_store_with_no_marts_answers_the_five_key_empty_payload() {
         let conn = Connection::open_in_memory().expect("in-memory");
-        let payload = find_cost_anomalies(&conn, None).expect("guarded");
+        let payload = find_cost_anomalies(&conn, None, None).expect("guarded");
         assert_eq!(
             stax_memory::pyjson::dumps_http(&payload),
             r#"{"method":"none","k":3.0,"anomalies":[],"day_count":0,"session_count":0}"#
@@ -695,7 +701,7 @@ mod tests {
                  ('2026-07-02', 1.0), ('2026-07-04', 1.0), ('2026-07-05', 90.0);",
         )
         .expect("schema");
-        let points = daily_cost_points(&conn, None).expect("query");
+        let points = daily_cost_points(&conn, None, None).expect("query");
         assert_eq!(points.len(), 5);
         assert_eq!(points[0].0, "2026-07-01");
         assert!((points[0].1 - 0.75).abs() < 1e-12, "two rows folded");
@@ -716,7 +722,7 @@ mod tests {
                  ('2026-07-04', 4.0), ('2026-07-05', 5.0), ('2026-07-06', 40.0);",
         )
         .expect("schema");
-        let payload = find_cost_anomalies(&conn, None).expect("query");
+        let payload = find_cost_anomalies(&conn, None, None).expect("query");
         assert_eq!(payload["method"], Value::from("mad"));
         assert_eq!(payload["day_count"], Value::from(6));
         assert_eq!(payload["session_count"], Value::from(0));

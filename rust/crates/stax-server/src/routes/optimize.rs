@@ -334,7 +334,7 @@ fn compute_optimize(
         &optimize::lookback_iso(30),
     )
     .map_err(internal)?;
-    let anomalies = anomaly::find_cost_anomalies(&conn, Some(scope)).map_err(internal)?;
+    let anomalies = anomaly::find_cost_anomalies(&conn, Some(scope), project).map_err(internal)?;
 
     let pattern_dicts: Vec<Value> = patterns.iter().map(optimize::Finding::to_dict).collect();
 

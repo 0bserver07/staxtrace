@@ -62,12 +62,6 @@ pub const CLAUDE_MD_TOKEN_THRESHOLD: i64 = 5_000;
 const JUNK_READ_REPEAT_THRESHOLD: i64 = 5;
 /// `LOW_READ_EDIT_READ_FLOOR = 20` — Reads >= N to qualify.
 const LOW_READ_EDIT_READ_FLOOR: i64 = 20;
-/// `CACHE_OVERHEAD_RATIO = 0.5` — `cache_create / total_input`.
-const CACHE_OVERHEAD_RATIO: f64 = 0.5;
-/// `int(CACHE_OVERHEAD_RATIO * 100)` — truncation, not rounding, and a
-/// compile-time constant here because a float→int cast is a clippy warning for
-/// a value that cannot change.
-const CACHE_OVERHEAD_PERCENT: i64 = 50;
 /// `BASH_OUTPUT_BYTES_THRESHOLD = 50_000` — 50 KB output.
 const BASH_OUTPUT_BYTES_THRESHOLD: i64 = 50_000;
 /// `UNUSED_TOOL_LOOKBACK_DAYS = 30`.
@@ -1406,149 +1400,72 @@ fn detect_junk_reads(
     Ok(junk_reads_finding(engine, &hits))
 }
 
-// ── detector 6: cache overhead ───────────────────────────────────────────────
+// ── detector 6: cache written and not read back ──────────────────────────────
 
-/// `_cache_overhead_finding(bad)`.
-fn cache_overhead_finding(engine: &PricingEngine, bad: &[Value]) -> Vec<Finding> {
-    if bad.is_empty() {
-        return Vec::new();
+/// Below this a session is too short to say anything about.
+const UNUSED_CACHE_FLOOR: i64 = 10_000;
+
+/// Sessions that wrote more to the cache than they read back.
+///
+/// A cache write costs more than plain input and pays off when it is read
+/// again, so what counts is what was *not* read back.
+fn detect_unused_cache(
+    conn: &Connection,
+    engine: &PricingEngine,
+    scope: Option<&Scope>,
+    project_filter: Option<&[String]>,
+) -> rusqlite::Result<Vec<Finding>> {
+    let rows = mart_queries::sessions_with_unused_cache(
+        conn,
+        scope.and_then(|s| s.since.as_deref()),
+        scope.and_then(|s| s.until.as_deref()),
+        project_filter,
+        UNUSED_CACHE_FLOOR,
+    )?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
     }
-    let sev = if bad.len() >= 10 {
-        "high"
-    } else if bad.len() >= 3 {
-        "medium"
-    } else {
-        "low"
+    let severity = match rows.len() {
+        10.. => "high",
+        3.. => "medium",
+        _ => "low",
     };
-    // `sum(b["cache_create_tokens"] for b in bad) // 2` — FLOOR division.
-    let est_waste: i64 = bad
-        .iter()
-        .map(|b| {
-            b.get("cache_create_tokens")
-                .and_then(Value::as_i64)
-                .unwrap_or(0)
-        })
-        .sum::<i64>()
-        .div_euclid(2);
-    let count = i64::try_from(bad.len()).unwrap_or(i64::MAX);
+    let unused: i64 = rows.iter().map(|r| r.cache_create - r.cache_read).sum();
+    let count = i64::try_from(rows.len()).unwrap_or(i64::MAX);
 
     let mut details = Map::new();
     details.insert(
         "sessions".to_owned(),
-        Value::Array(bad.iter().take(10).cloned().collect()),
-    );
-    details.insert(
-        "ratio_threshold".to_owned(),
-        serde_json::Number::from_f64(CACHE_OVERHEAD_RATIO).map_or(Value::Null, Value::Number),
+        rows.iter()
+            .take(10)
+            .map(|row| {
+                let mut entry = Map::new();
+                entry.insert("session_id".to_owned(), Value::from(&*row.session_id));
+                entry.insert(
+                    "cache_create_tokens".to_owned(),
+                    Value::from(row.cache_create),
+                );
+                entry.insert("cache_read_tokens".to_owned(), Value::from(row.cache_read));
+                Value::Object(entry)
+            })
+            .collect(),
     );
 
-    vec![Finding {
+    Ok(vec![Finding {
         pattern_id: "cache_overhead",
-        severity: sev,
-        title: format!("{count} session(s) with cache thrash"),
+        severity,
+        title: format!("{count} session(s) wrote more to the cache than they read back"),
         description: format!(
-            "{count} session(s) where cache_create_tokens exceed \
-             {CACHE_OVERHEAD_PERCENT}% of total input — \
-             cache is being written but not amortised."
+            "{count} session(s) ended before the context they had cached was used again. \
+             A cache write costs more than plain input and pays off from the first read."
         ),
         affected_count: count,
-        suggested_fix: "Bundle related questions into one session so cache writes \
-                        amortise; avoid spawning fresh sessions for one-shot tasks.",
-        estimated_waste_tokens: Some(est_waste),
-        // The ONLY detector that prices as cache-creation rather than input.
-        estimated_waste_usd: tokens_to_usd(engine, Some(est_waste), WasteKind::CacheCreation),
+        suggested_fix: "Ask related questions in one session, so that what is cached is \
+                        read again; avoid a fresh session for every small task.",
+        estimated_waste_tokens: Some(unused),
+        estimated_waste_usd: tokens_to_usd(engine, Some(unused), WasteKind::CacheCreation),
         details: Value::Object(details),
-    }]
-}
-
-/// One `details.sessions` entry for the cache detector.
-fn cache_session_entry(session_fk: Value, cache: i64, inp: i64, ratio: f64) -> Value {
-    let mut obj = Map::new();
-    obj.insert("session_fk".to_owned(), session_fk);
-    obj.insert("cache_create_tokens".to_owned(), Value::from(cache));
-    obj.insert("input_tokens".to_owned(), Value::from(inp));
-    obj.insert(
-        "ratio".to_owned(),
-        serde_json::Number::from_f64(ratio).map_or(Value::Null, Value::Number),
-    );
-    Value::Object(obj)
-}
-
-/// `_detect_cache_overhead` — Pattern 6.
-fn detect_cache_overhead(
-    conn: &Connection,
-    engine: &PricingEngine,
-    scope: Option<&Scope>,
-) -> rusqlite::Result<Vec<Finding>> {
-    if mart_queries::mart_has_session_rows(conn)? {
-        let bad = mart_queries::session_mart_cache_overhead(
-            conn,
-            scope.and_then(|s| s.since.as_deref()),
-            scope.and_then(|s| s.until.as_deref()),
-            CACHE_OVERHEAD_RATIO,
-        )?;
-        let entries: Vec<Value> = bad
-            .into_iter()
-            .map(|row| {
-                cache_session_entry(
-                    row.session_id.map_or(Value::Null, Value::from),
-                    row.cache_create_tokens,
-                    row.input_tokens,
-                    row.ratio,
-                )
-            })
-            .collect();
-        return Ok(cache_overhead_finding(engine, &entries));
-    }
-
-    // Aggregator fallback — the GROUP BY over `messages`.
-    let mut sql = "SELECT session_fk, \
-                          SUM(input_tokens) AS inp, \
-                          SUM(cache_create_tokens) AS cache_create \
-                   FROM messages WHERE 1=1"
-        .to_owned();
-    let mut params: Vec<SqlValue> = Vec::new();
-    if let Some(scope) = scope {
-        if let Some(since) = scope.since.as_deref().filter(|v| !v.is_empty()) {
-            sql.push_str(" AND timestamp >= ?");
-            params.push(SqlValue::Text(since.to_owned()));
-        }
-        if let Some(until) = scope.until.as_deref().filter(|v| !v.is_empty()) {
-            sql.push_str(" AND timestamp <= ?");
-            params.push(SqlValue::Text(until.to_owned()));
-        }
-    }
-    sql.push_str(" GROUP BY session_fk");
-
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
-    let mut bad: Vec<Value> = Vec::new();
-    while let Some(row) = rows.next()? {
-        let session_fk: Option<i64> = row.get(0)?;
-        let inp = row.get::<_, Option<i64>>(1)?.unwrap_or(0);
-        let cache = row.get::<_, Option<i64>>(2)?.unwrap_or(0);
-        if inp == 0 || cache == 0 {
-            continue;
-        }
-        let total_input = inp + cache;
-        if total_input == 0 {
-            continue;
-        }
-        #[allow(
-            clippy::cast_precision_loss,
-            reason = "token counts are far below 2^53; Python does the same float divide"
-        )]
-        let ratio = cache as f64 / total_input as f64;
-        if ratio > CACHE_OVERHEAD_RATIO {
-            bad.push(cache_session_entry(
-                session_fk.map_or(Value::Null, Value::from),
-                cache,
-                inp,
-                round_half_even(ratio, 3),
-            ));
-        }
-    }
-    Ok(cache_overhead_finding(engine, &bad))
+    }])
 }
 
 // ── detector 7: oversized bash output ────────────────────────────────────────
@@ -1778,7 +1695,7 @@ pub fn find_patterns(
         project_filter,
     )?);
     findings.extend(detect_junk_reads(conn, engine, scope, project_filter)?);
-    findings.extend(detect_cache_overhead(conn, engine, scope)?);
+    findings.extend(detect_unused_cache(conn, engine, scope, project_filter)?);
     findings.extend(detect_bash_output_limits(
         conn,
         engine,
@@ -2017,28 +1934,36 @@ mod tests {
         assert!(tool_calls_with_input("not json").is_empty());
     }
 
+    /// What was written and not read back is the waste, at the write price.
     #[test]
-    fn the_cache_detector_prices_as_cache_creation_and_floor_divides_by_two() {
+    fn the_cache_finding_counts_what_was_not_read_back() {
+        let conn = Connection::open_in_memory().expect("in-memory");
+        conn.execute_batch(
+            "CREATE TABLE projects (id INTEGER, slug TEXT);
+             CREATE TABLE session_mart (session_id TEXT, project_id INTEGER, first_ts TEXT,
+                 cache_read INTEGER, cache_create INTEGER);
+             INSERT INTO projects VALUES (1, 'alpha'), (2, 'beta');
+             INSERT INTO session_mart VALUES
+                 ('busy', 1, '2026-07-01', 5000000, 100000),
+                 ('one-shot', 1, '2026-07-01', 5000, 65000),
+                 ('other', 2, '2026-07-01', 0, 50000);",
+        )
+        .expect("schema");
         let engine = engine();
-        let bad = vec![
-            cache_session_entry(Value::from("s1"), 101, 10, 0.909),
-            cache_session_entry(Value::from("s2"), 100, 10, 0.909),
-        ];
-        let findings = cache_overhead_finding(&engine, &bad);
+        let findings = detect_unused_cache(&conn, &engine, None, None).expect("query");
         assert_eq!(findings.len(), 1);
-        // (101 + 100) // 2 == 100, not 100.5
-        assert_eq!(findings[0].estimated_waste_tokens, Some(100));
+        assert_eq!(findings[0].estimated_waste_tokens, Some(60_000 + 50_000));
         assert_eq!(findings[0].severity, "low", "2 < 3");
-        assert!(
-            findings[0]
-                .description
-                .contains("exceed 50% of total input"),
-            "{}",
-            findings[0].description
-        );
-        // Priced on the cache-creation slot, which is dearer than input.
-        let as_input = tokens_to_usd(&engine, Some(100), WasteKind::Input);
+        let as_input = tokens_to_usd(&engine, Some(110_000), WasteKind::Input);
         assert!(findings[0].estimated_waste_usd > as_input);
+
+        let alpha = ["alpha".to_owned()];
+        let findings = detect_unused_cache(&conn, &engine, None, Some(&alpha)).expect("query");
+        assert_eq!(
+            findings[0].details["sessions"],
+            serde_json::json!([{"session_id": "one-shot", "cache_create_tokens": 65_000,
+                                "cache_read_tokens": 5_000}])
+        );
     }
 
     #[test]
