@@ -36,6 +36,7 @@ use rusqlite::Connection;
 use stax_core::queries::paths::py_repr;
 use stax_core::queries::pyjson::Value;
 use stax_core::queries::pytime;
+use stax_core::title::session_title;
 use stax_etl::stats::aggregator::round_py;
 
 /// `CACHE_TTL_HOURS`.
@@ -177,8 +178,8 @@ pub struct PastSession {
     pub primary_model: String,
     /// `COALESCE(session_mart.cost_usd, 0.0)`.
     pub cost_usd: f64,
-    /// The session's first user turn.
-    pub first_user_text: String,
+    /// What the session is about.
+    pub title: String,
 }
 
 /// `_table_exists`.
@@ -196,16 +197,11 @@ fn fetch_past_sessions(conn: &Connection, limit: i64) -> Result<Vec<PastSession>
     if !table_exists(conn, "session_mart") {
         return Ok(Vec::new());
     }
-    // The inner `seq` lets SQLite stop at the first message: see
-    // `benchmark::load_facts`, which asks the same.
     let mut statement = conn.prepare(
         "SELECT s.session_id AS session_id, \
                 sm.primary_model AS primary_model, \
                 COALESCE(sm.cost_usd, 0.0) AS cost_usd, \
-                (SELECT content_text FROM ( \
-                    SELECT m.seq, m.content_text FROM messages m \
-                    WHERE m.session_fk = s.id AND m.role = 'user' \
-                    ORDER BY m.seq ASC LIMIT 1)) AS first_user_text \
+                s.id AS id \
          FROM sessions s \
          JOIN session_mart sm ON sm.session_id = s.session_id \
          WHERE sm.primary_model IS NOT NULL \
@@ -219,24 +215,22 @@ fn fetch_past_sessions(conn: &Connection, limit: i64) -> Result<Vec<PastSession>
                 row.get::<_, Option<String>>("session_id")?,
                 row.get::<_, Option<String>>("primary_model")?,
                 row.get::<_, Option<f64>>("cost_usd")?,
-                row.get::<_, Option<String>>("first_user_text")?,
+                row.get::<_, i64>("id")?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(session_id, model, cost, text)| {
-            // `if not text: continue` — Python truthiness, so `""` is skipped
-            // exactly as `NULL` is.
-            let text = text.filter(|value| !value.is_empty())?;
-            Some(PastSession {
+    let mut past = Vec::new();
+    for (session_id, model, cost, id) in rows {
+        if let Some(title) = session_title(conn, id)? {
+            past.push(PastSession {
                 session_id: session_id.unwrap_or_default(),
                 primary_model: model.unwrap_or_default(),
                 cost_usd: cost.unwrap_or(0.0),
-                first_user_text: text,
-            })
-        })
-        .collect())
+                title,
+            });
+        }
+    }
+    Ok(past)
 }
 
 /// `find_similar_past_sessions`.
@@ -251,7 +245,7 @@ pub fn find_similar_past_sessions(
     let candidates = fetch_past_sessions(conn, PAST_SESSION_SCAN_LIMIT)?;
     let mut matched: Vec<PastSession> = Vec::new();
     for candidate in candidates {
-        let candidate_features = extract_features(&candidate.first_user_text);
+        let candidate_features = extract_features(&candidate.title);
         if candidate_features.intent != features.intent
             || candidate_features.token_band != features.token_band
         {

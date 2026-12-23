@@ -41,7 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **What-if and the advice on cheaper models** compare with the models vendors offer today. The advice never came for Claude Code or Codex, because it looked for a vendor by the agent's name.
 - **Stored costs follow the prices**, at the next `stax start` or `stax etl backfill`. It used to need `etl backfill --force`.
 - **Every screen gives the same cost.** Sessions, projects, teams, worktrees, exports and Compare read one stored total. Some worked it out again, with the price of another model or day.
-- **Prompts are what you typed.** Tool results, hook output, messages between agents and notes like "Request interrupted" no longer count as prompts, name a session or pass for your words in a memory search.
+- **Prompts are what you typed.** Tool results, hook output, notices of background tasks, notes about attached pictures, messages between agents and notes like "Request interrupted" no longer count as prompts, name a session or pass for your words in a memory search. They were about half of the prompts of a project with a team of agents.
 - **A prompt's cost, steps and tools come from its own session**, not from another that ran at the same time.
 - **Error, interruption, one-shot, cache and tool-use rates, and the hours of the day** are worked out from what happened in your sessions, and are right.
 - **Messages of recent Claude Code versions are counted once.** Its logs repeat every message it sends in a second kind of line, and each was stored as a message of its own. That inflated message, command and tool counts, and doubled search results and the calls in Playback. A store that has them is cleaned once, at the next `stax start`.
@@ -74,6 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The Commands tab lists your prompts** with their cost, steps and tools.
 - **The Q&A tab shows your questions and what was answered.** Most of its questions were the output of a tool, and most answers the name of one. Press Reindex once to collect them again.
 - **Tags say what you asked for.** Topics and intents came from everything the agent read as well.
+- **`stax benchmark` and `stax recommend mode` go by what you asked for** in a session, not by the note that `/clear` leaves at the start of its log.
 - **Reindex on the Search and Q&A tabs** shows the new result when it is done, or why it failed.
 - **Findings, cost alerts, Compare and Yield on a project's page are about that project.** They covered all of them.
 - **It says whether sessions are being read**, and how far it is. A second dashboard takes over the reading when the first one stops.

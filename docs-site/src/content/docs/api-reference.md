@@ -762,8 +762,13 @@ The prompts, with what each one cost.
 }
 ```
 
-A prompt costs what the replies to it cost. `steps` are the replies, `had_error` says that a
-tool failed on the way.
+A prompt is what the user typed, or a slash command that the model answers. Text that a
+program or another agent writes in the user's name isn't one. A prompt costs what the replies
+to it cost, up to the next prompt of the session. `steps` are the replies, `had_error` says
+that a tool failed on the way.
+
+What a session did in which nobody typed anything, such as a teammate's, isn't in this list.
+`GET /api/jsonl-files` has it.
 
 ### GET /api/commands/daily
 

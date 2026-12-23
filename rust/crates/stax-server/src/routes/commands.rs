@@ -24,6 +24,7 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use rusqlite::Connection;
 use serde_json::{Map, Value};
+use stax_core::prompt::as_typed;
 use stax_etl::pricing::costs::PricingEngine;
 // CPython's `sum()` over floats — one home, in the crate that owns the
 // CPython-numeric ports. This file used to carry a private copy.
@@ -279,7 +280,7 @@ fn interaction_to_command(
         interaction_id: ix.interaction_id.clone(),
         session_id: ix.session_id.to_string(),
         timestamp: ix.start_time.clone(),
-        prompt_preview: preview(command.map_or("", |rec| rec.content.as_str()), 200),
+        prompt_preview: preview(&as_typed(command.map_or("", |rec| &rec.content)), 200),
         cost,
         tokens,
         tools_used: i64::try_from(ix.tool_count).unwrap_or(i64::MAX),

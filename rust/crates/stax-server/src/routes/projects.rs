@@ -1646,7 +1646,7 @@ fn bulk_project_lite_stats(
     for chunk in id_chunks(project_ids) {
         let sql = format!(
             "SELECT s.project_id, MIN(m.timestamp), MAX(m.timestamp), \
-                    SUM(CASE WHEN m.role = 'user' THEN 1 ELSE 0 END) \
+                    SUM(m.role = 'user' AND m.content_text != '') \
              FROM messages m \
              JOIN sessions s ON s.id = m.session_fk \
              {base_where}{scope} \

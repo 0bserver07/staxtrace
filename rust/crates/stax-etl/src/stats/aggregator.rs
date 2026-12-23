@@ -63,6 +63,7 @@
 //!   `command`. Same shape, same counter.
 
 use serde_json::{Map, Value};
+use stax_core::prompt::as_typed;
 use stax_core::title::Title;
 
 use super::enricher::{EnrichedDataset, Interaction, Record, TokenBag, ToolRef};
@@ -913,7 +914,7 @@ impl CommandCostCollector {
         row.insert("timestamp".into(), Value::String(ix.start_time.clone()));
         row.insert(
             "prompt_preview".into(),
-            Value::String(preview(&ds.records[ix.command].content, 200)),
+            Value::String(preview(&as_typed(&ds.records[ix.command].content), 200)),
         );
         row.insert("cost".into(), cost.to_json());
         row.insert("tokens".into(), tokens.to_json());
@@ -1140,7 +1141,7 @@ fn interaction_to_outlier_command(
     row.insert("timestamp".into(), Value::String(ix.start_time.clone()));
     row.insert(
         "prompt_preview".into(),
-        Value::String(preview(&ds.records[ix.command].content, 200)),
+        Value::String(preview(&as_typed(&ds.records[ix.command].content), 200)),
     );
     row.insert("tool_count".into(), jz(ix.tool_count));
     row.insert("step_count".into(), jz(ix.assistant_steps));

@@ -81,7 +81,6 @@ pub mod playback_fs;
 pub mod said;
 pub mod session_compare;
 pub mod static_analysis;
-pub mod titles;
 
 // ── the rulings pass: `routes/cost.py`'s cross-request memo ───────────────────
 //

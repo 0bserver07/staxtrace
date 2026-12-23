@@ -39,6 +39,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use stax_adapters::claude::is_request_copy;
+use stax_core::prompt::is_typed;
 
 use super::classifier::{INTERRUPT_API, INTERRUPT_PREFIX, RawEntry, TaggedEntry, tag_one};
 use super::pytext::{py_char_prefix, py_lstrip, py_str, py_strip, py_truthy};
@@ -260,6 +261,8 @@ pub struct Record {
     pub is_interruption: bool,
     /// `_has_result_block(msg)`.
     pub has_tool_result: bool,
+    /// Of a line in the user's name: the user wrote what it says.
+    pub typed: bool,
     /// The fields only the message list prints, on [`Detail::Full`] builds.
     pub wire: Option<Box<Wire>>,
     /// `te.provider`.
@@ -298,12 +301,12 @@ pub struct Wire {
 }
 
 impl Record {
-    /// A turn the user typed, which starts an interaction: kind `user`, and neither
-    /// a tool's result reported back in the user's name nor the agent's note that
-    /// it was stopped.
+    /// A turn the user typed, which starts an interaction. The other lines in the
+    /// user's name are a tool's result, the agent's note that it was stopped, or
+    /// text that the agent, a hook or another agent wrote.
     #[must_use]
     pub fn is_prompt(&self) -> bool {
-        self.kind == "user" && !self.has_tool_result && !self.content_is_interrupt
+        self.typed && self.kind == "user" && !self.content_is_interrupt
     }
 
     /// It says that the reply to the session's last prompt was cut short: the
@@ -782,7 +785,8 @@ fn parse_entry(
     };
     let has_tool_result = has_result_block(msg);
     let kind = kind_name(&te.kind);
-    let prompt = kind == "user" && !has_tool_result && !content_is_interrupt;
+    let typed = kind == "user" && !has_tool_result && is_typed(&raw, &content);
+    let prompt = typed && !content_is_interrupt;
     let content = match detail {
         Detail::Full => content,
         _ if !prompt => String::new(),
@@ -839,6 +843,7 @@ fn parse_entry(
         failed_tool_ids,
         is_interruption: te.is_interruption,
         has_tool_result,
+        typed,
         wire,
         provider,
         speed,
@@ -1252,10 +1257,14 @@ mod tests {
             entry(json!({"type": "human", "timestamp": "t1", "message": {"content": "ask"}})),
             entry(json!({"type": "human", "timestamp": "t2", "message": {
                 "content": "[Request interrupted by user]"}})),
-            entry(json!({"type": "assistant", "timestamp": "t3", "message": {"content": "late"}})),
+            entry(
+                json!({"type": "human", "timestamp": "t3", "isMeta": true, "message": {
+                "content": "Continue."}}),
+            ),
+            entry(json!({"type": "assistant", "timestamp": "t4", "message": {"content": "late"}})),
         ]));
         assert_eq!(ds.interactions.len(), 1);
-        assert_eq!(ds.interactions[0].responses, [2]);
+        assert_eq!(ds.interactions[0].responses, [3]);
     }
 
     #[test]

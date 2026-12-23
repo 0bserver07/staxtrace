@@ -12,10 +12,10 @@ use rusqlite::{Connection, OptionalExtension, Params};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use stax_core::subagent::WORK_OF;
+use stax_core::title::session_title;
 use stax_etl::stats::aggregator::round_py;
 
 use crate::pyops::{char_prefix, sql_value};
-use crate::services::titles::session_title;
 
 /// How much of the first prompt stands for its session, in characters.
 const TITLE_CHARS: usize = 150;

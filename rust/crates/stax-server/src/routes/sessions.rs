@@ -53,9 +53,10 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use rusqlite::Connection;
 use serde_json::{Map, Value};
+use stax_core::prompt::is_typed_row;
 use stax_core::subagent::{LISTED, ROLE, WORK_OF};
+use stax_core::title::session_title;
 use stax_etl::stats::aggregator::round_py;
-use stax_etl::stats::classifier::INTERRUPT_PREFIX;
 use stax_etl::stats::line::line;
 use stax_etl::stats::pydatetime::{PyDateTime, parse_ts};
 
@@ -66,7 +67,6 @@ use crate::json::{
 use crate::pyops::{char_prefix, path_name};
 use crate::qs::Query;
 use crate::services::session_compare::{self, CompareError};
-use crate::services::titles::session_title;
 use crate::state::AppState;
 
 /// `title_text[:150]` — a CPython `str` slice, so 150 **code points**.
@@ -172,8 +172,7 @@ fn placeholders(count: usize) -> String {
 /// What was said and called in a session.
 #[derive(Debug, Clone, Default)]
 struct SessionAggregate {
-    /// What the user typed: neither a tool's result nor the agent's note that it
-    /// was stopped.
+    /// What the user typed.
     prompts: i64,
     model: Option<String>,
     tool_calls: i64,
@@ -190,27 +189,29 @@ fn bulk_session_aggregates(
     }
     let projects = placeholders(project_ids.len());
     let mut out: HashMap<(i64, String), SessionAggregate> = HashMap::new();
+    // The line itself is read only where a user speaks: it can be megabytes.
     let mut stmt = conn.prepare(&format!(
-        "SELECT session_fk, \
-         SUM(role = 'user' AND content_text != '' \
-             AND substr(content_text, 1, {}) != '{INTERRUPT_PREFIX}'), \
-         MAX(NULLIF(model, '')), \
-         SUM(json_array_length(tools_json)) \
+        "SELECT session_fk, NULLIF(model, ''), json_array_length(tools_json), \
+                CASE WHEN role = 'user' AND content_text != '' THEN content_text END, \
+                CASE WHEN role = 'user' AND content_text != '' THEN raw_json END \
          FROM messages \
-         WHERE session_fk IN (SELECT id FROM sessions WHERE project_id IN ({projects})) \
-         GROUP BY session_fk",
-        INTERRUPT_PREFIX.len(),
+         WHERE session_fk IN (SELECT id FROM sessions WHERE project_id IN ({projects}))"
     ))?;
-    let said: HashMap<i64, SessionAggregate> = stmt
-        .query_map(rusqlite::params_from_iter(project_ids), |row| {
-            let aggregate = SessionAggregate {
-                prompts: row.get::<_, Option<i64>>(1)?.unwrap_or(0),
-                model: row.get(2)?,
-                tool_calls: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
-            };
-            Ok((row.get(0)?, aggregate))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(project_ids))?;
+    let mut said: HashMap<i64, SessionAggregate> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let log = said.entry(row.get(0)?).or_default();
+        let model = row.get_ref(1)?.as_str_or_null()?;
+        if model > log.model.as_deref() {
+            log.model = model.map(str::to_owned);
+        }
+        log.tool_calls += row.get::<_, Option<i64>>(2)?.unwrap_or(0);
+        if let Some(text) = row.get_ref(3)?.as_str_or_null()?
+            && is_typed_row(text, row.get_ref(4)?.as_str_or_null()?)
+        {
+            log.prompts += 1;
+        }
+    }
     let mut stmt = conn.prepare(&format!(
         "SELECT id, project_id, {WORK_OF}, agent_role IS '{ROLE}' \
          FROM sessions WHERE project_id IN ({projects})"

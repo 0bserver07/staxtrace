@@ -74,6 +74,7 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::Connection;
 use rusqlite::types::ValueRef;
 use serde_json::{Map, Value};
+use stax_core::title::session_title;
 use stax_etl::stats::aggregator::{PyNum, neumaier_sum, round_py};
 
 use crate::benchmark_stats as bs;
@@ -791,10 +792,6 @@ pub fn load_facts(
         return Vec::new();
     }
 
-    // `first_user_text` selects `seq` as well, one level in: `messages` is a view
-    // over monthly tables, and only then can SQLite merge them in order and stop
-    // at the first row. Without it, each session read the whole store, 0.7 s
-    // times every session there is.
     let mut sql = String::from(
         "SELECT sm.session_id AS session_id, sm.project_id AS project_id, \
                 sm.primary_model AS primary_model, \
@@ -803,10 +800,7 @@ pub fn load_facts(
                 COALESCE(sm.output_tokens, 0) AS output_tokens, \
                 COALESCE(sm.assistant_message_count, 0) AS assistant_message_count, \
                 COALESCE(sm.is_one_shot, 0) AS is_one_shot, \
-                (SELECT content_text FROM ( \
-                    SELECT m.seq, m.content_text FROM messages m \
-                    WHERE m.session_fk = s.id AND m.role = 'user' \
-                    ORDER BY m.seq ASC LIMIT 1)) AS first_user_text \
+                s.id AS id \
          FROM session_mart sm \
          JOIN sessions s ON s.session_id = sm.session_id \
          WHERE sm.primary_model IS NOT NULL AND sm.primary_model != '' ",
@@ -843,7 +837,7 @@ pub fn load_facts(
             output_tokens: int_or_zero(row.get_ref(6)?),
             assistant_message_count: int_or_zero(row.get_ref(7)?),
             is_one_shot: int_or_zero(row.get_ref(8)?) != 0,
-            first_user_text: text_or_empty(row.get_ref(9)?),
+            id: row.get(9)?,
         })
     });
     let Ok(rows) = rows else { return Vec::new() };
@@ -863,7 +857,10 @@ pub fn load_facts(
     let mut facts = Vec::with_capacity(rows.len());
     for row in rows {
         let sid = row.session_id;
-        let intent = classify_intent(&row.first_user_text);
+        // What the session is about says what kind of work it was.
+        let title = session_title(conn, row.id).ok().flatten();
+        let title = title.unwrap_or_default();
+        let intent = classify_intent(&title);
         let size_band = band_for_token_count(row.input_tokens + row.output_tokens);
         // `static_lang.get(sid) or dominant_language(text)` — truthiness, so an
         // empty language string falls through to the text hint.
@@ -871,7 +868,7 @@ pub fn load_facts(
             .get(&sid)
             .filter(|s| !s.is_empty())
             .cloned()
-            .or_else(|| dominant_language(&row.first_user_text).map(str::to_owned));
+            .or_else(|| dominant_language(&title).map(str::to_owned));
         let turns = row.assistant_message_count;
         let (success, tier) = compose_success(
             &sid,
@@ -915,7 +912,7 @@ struct MartRow {
     output_tokens: i64,
     assistant_message_count: i64,
     is_one_shot: bool,
-    first_user_text: String,
+    id: i64,
 }
 
 /// `_load_grades` — `session_id → grades.success`.
@@ -2318,6 +2315,22 @@ mod tests {
     use super::*;
 
     // ── the classifier ───────────────────────────────────────────────────────
+
+    #[test]
+    fn the_kind_of_work_is_what_the_user_asked_for() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(FIXTURE_SQL).unwrap();
+        // What `/clear` leaves at the start of the next session.
+        conn.execute(
+            "INSERT INTO messages (session_fk, seq, role, content_text) VALUES \
+             (23, 0, 'user', '<local-command-caveat>Don''t build an answer to this.')",
+            [],
+        )
+        .unwrap();
+        let facts = load_facts(&conn, None, None);
+        let fact = facts.iter().find(|fact| fact.session_id == "f-alpha-0");
+        assert_eq!(fact.unwrap().intent, "fix");
+    }
 
     #[test]
     fn intent_priority_beats_declaration_order() {

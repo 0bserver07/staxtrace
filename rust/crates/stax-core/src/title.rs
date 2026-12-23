@@ -1,5 +1,8 @@
 //! What a session is about, for lists: the first thing its user typed.
 
+use rusqlite::Connection;
+
+use crate::prompt::{as_typed, inside};
 use crate::queries::outcome::is_injected_user_text;
 
 /// Finds a session's title in what was said in the user's name, given in order.
@@ -21,10 +24,9 @@ impl Title {
         }
         let text = text.trim();
         if !is_injected_user_text(text) {
-            let pasted = inside(text, "pasted_content").filter(|_| text.starts_with('<'));
-            let title = pasted.unwrap_or(text);
+            let title = as_typed(text);
             if !title.is_empty() {
-                self.typed = Some(title.to_owned());
+                self.typed = Some(title.into_owned());
             }
         } else if let Some(command) = inside(text, "command-name") {
             match inside(text, "command-args") {
@@ -49,17 +51,46 @@ impl Title {
     }
 }
 
-/// What stands in the first `<tag …>` of `text`.
-fn inside<'t>(text: &'t str, tag: &str) -> Option<&'t str> {
-    let (_, rest) = text.split_once(&format!("<{tag}"))?;
-    let (_, rest) = rest.split_once('>')?;
-    let end = rest.find(&format!("</{tag}>")).unwrap_or(rest.len());
-    Some(rest[..end].trim())
+/// How many of a session's first user texts are looked at.
+const LOOK_AT: i64 = 50;
+
+/// The title of a stored session, by `sessions.id`.
+///
+/// # Errors
+/// On a SQLite failure.
+pub fn session_title(conn: &Connection, session_fk: i64) -> rusqlite::Result<Option<String>> {
+    // `seq` is read so that SQLite can stop at the first row.
+    let mut stmt = conn.prepare_cached(
+        "SELECT seq, content_text FROM messages \
+         WHERE session_fk = ? AND role = 'user' AND content_text != '' \
+         ORDER BY seq LIMIT ?",
+    )?;
+    let mut rows = stmt.query([session_fk, LOOK_AT])?;
+    let mut title = Title::default();
+    while let Some(row) = rows.next()? {
+        if title.read(row.get_ref(1)?.as_str()?) {
+            break;
+        }
+    }
+    Ok(title.found())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_text_in_the_users_name_is_read_first() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (session_fk INTEGER, seq INTEGER, role TEXT, content_text TEXT);
+             INSERT INTO messages VALUES (1, 900, 'user', 'and test it'), (1, 0, 'assistant', 'hi'),
+               (1, 5, 'user', ''), (1, 6, 'user', 'fix it'), (2, 0, 'user', 'other');",
+        )
+        .unwrap();
+        assert_eq!(session_title(&conn, 1).unwrap().as_deref(), Some("fix it"));
+        assert_eq!(session_title(&conn, 3).unwrap(), None);
+    }
 
     fn title(texts: &[&str]) -> Option<String> {
         let mut title = Title::default();
