@@ -69,7 +69,7 @@ pub struct DoctorArgs {
           allow_hyphen_values = true, value_parser = crate::memory::py_int,
           overrides_with = "limit")]
     pub limit: PyInt,
-    /// Exit non-zero when a hard defect is found (billable unpriced model or unknown row with nonzero cost) — for CI gating.
+    /// Exit with an error if a model that is used has no price, or a cost no known source.
     #[arg(long = "strict", default_value_t = false)]
     pub strict: bool,
 }

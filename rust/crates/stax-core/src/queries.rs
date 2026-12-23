@@ -3596,6 +3596,11 @@ pub(crate) struct SubAgents(HashMap<i64, (i64, String)>);
 
 impl SubAgents {
     pub(crate) fn of(conn: &Connection) -> rusqlite::Result<Self> {
+        let told_apart =
+            conn.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'agent_role'")?;
+        if !{ told_apart }.exists([])? {
+            return Ok(Self(HashMap::new()));
+        }
         conn.prepare(
             "SELECT a.id, s.id, s.session_id FROM sessions a \
              JOIN sessions s ON s.project_id = a.project_id \

@@ -83,7 +83,7 @@ pub struct PlanSetArgs {
     /// Monthly budget in USD (required for 'custom', overrides preset otherwise).
     #[arg(long = "monthly-usd", value_name = "FLOAT")]
     pub monthly_usd: Option<f64>,
-    /// Day of month the budget resets (default 1).
+    /// Day of the month on which the budget starts anew.
     #[arg(long = "reset-day", value_name = "INTEGER", default_value_t = 1,
           value_parser = clap::value_parser!(i64).range(1..=31))]
     pub reset_day: i64,

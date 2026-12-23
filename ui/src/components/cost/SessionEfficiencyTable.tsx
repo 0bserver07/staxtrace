@@ -114,6 +114,8 @@ function SortHeader({
 interface SessionEfficiencyTableProps {
   data: SessionEfficiency[] | null | undefined
   loading?: boolean
+  /** What each session is about, by its id. */
+  titles?: Map<string, string>
 }
 
 type BadgeColor = 'blue' | 'green' | 'yellow' | 'red' | 'purple' | 'gray'
@@ -166,7 +168,7 @@ function classificationCounts(rows: SessionEfficiency[]): Record<string, number>
   return counts
 }
 
-export default function SessionEfficiencyTable({ data, loading }: SessionEfficiencyTableProps) {
+export default function SessionEfficiencyTable({ data, loading, titles }: SessionEfficiencyTableProps) {
   const rows = useMemo(() => data ?? [], [data])
   const [filter, setFilter] = useState<ClassificationFilter>('all')
   const [showAll, setShowAll] = useState(false)
@@ -269,7 +271,7 @@ export default function SessionEfficiencyTable({ data, loading }: SessionEfficie
                   activeKey={sortKeyStr}
                   dir={sortDir}
                   onClick={() => setSort('session_id')}
-                  className="px-3 py-2 w-28"
+                  className="px-3 py-2"
                 />
                 <SortHeader
                   label="Class"
@@ -361,8 +363,12 @@ export default function SessionEfficiencyTable({ data, loading }: SessionEfficie
                       aria-label={`Open session ${s.session_id}`}
                       data-testid={`session-efficiency-row-${s.session_id}`}
                     >
-                      <td className="px-3 py-2 text-gray-700 dark:text-gray-300 font-mono text-xs">
-                        {shortSession(s.session_id)}
+                      <td className="px-3 py-2 text-gray-700 dark:text-gray-300 text-xs">
+                        {titles?.has(s.session_id) ? (
+                          <div className="truncate max-w-xs" title={titles.get(s.session_id)}>{titles.get(s.session_id)}</div>
+                        ) : (
+                          <span className="font-mono">{shortSession(s.session_id)}</span>
+                        )}
                       </td>
                       <td className="px-3 py-2">
                         <Badge color={color}>{s.classification}</Badge>

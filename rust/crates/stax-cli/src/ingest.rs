@@ -59,9 +59,8 @@ pub struct GithubArgs {
     /// The GitHub repository slug (e.g. 'octocat/hello-world').
     #[arg(long, value_name = "OWNER/REPO")]
     pub repo: String,
-    /// GitHub PAT. Falls back to $STAXTRACE_GITHUB_TOKEN, then
-    /// $GITHUB_TOKEN. Public repos work without one but rate-limit much
-    /// faster.
+    /// A GitHub token. Default: $STAXTRACE_GITHUB_TOKEN, else $GITHUB_TOKEN. A
+    /// public repository needs none, but GitHub then allows far fewer requests.
     #[arg(long)]
     pub token: Option<String>,
     /// PR state filter passed to the GitHub API.
@@ -71,7 +70,7 @@ pub struct GithubArgs {
     #[arg(long = "max-pages", default_value_t = 10,
           value_parser = clap::value_parser!(u32).range(1..=50))]
     pub max_pages: u32,
-    /// Skip the workflow-runs fetch — useful for quick PR-only refreshes.
+    /// Leave out the CI runs.
     #[arg(long = "no-ci")]
     pub no_ci: bool,
     /// Output format.
@@ -107,8 +106,7 @@ pub struct ServeArgs {
     /// Port to bind the receiver on.
     #[arg(long, default_value_t = 8096)]
     pub port: u16,
-    /// Bind address. Default 127.0.0.1 (loopback only). Override to 0.0.0.0 if
-    /// you're tunneling from a public webhook URL.
+    /// Address to listen on. By default only this machine can reach it.
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
 }

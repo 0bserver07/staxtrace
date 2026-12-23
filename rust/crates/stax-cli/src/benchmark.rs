@@ -76,7 +76,7 @@ pub enum BenchmarkVerb {
 /// `benchmark show`.
 #[derive(Debug, Args)]
 pub struct ShowArgs {
-    /// today | week | month | all
+    /// today, week, month or all
     #[arg(
         long = "period",
         value_name = "PERIOD",

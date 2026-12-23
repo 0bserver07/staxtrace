@@ -90,9 +90,8 @@ pub struct MemoryOptions {
     /// Shortcut for --format json.
     #[arg(long = "json", overrides_with = "as_json")]
     pub as_json: bool,
-    /// Project to search, by the name the reports show or its folder. Default:
-    /// the current directory's project; from a directory no recorded project
-    /// contains, nothing is searched. Pass '' to search every project.
+    /// Project to search, by the name the reports show or its folder; '' for
+    /// every project. Default: the project of the current directory.
     // Every slug starts with `-`, hence `allow_hyphen_values`.
     #[arg(long, allow_hyphen_values = true, overrides_with = "project")]
     pub project: Option<String>,
@@ -108,8 +107,8 @@ pub struct MemoryOptions {
         overrides_with = "limit"
     )]
     pub limit: PyInt,
-    /// Token budget for the output. Default:
-    /// STAXTRACE_DISCOVERY_BUDGET_TOKENS or 2000. Pass 0 to disable.
+    /// How many tokens the results may take, by estimate; 0 for no limit.
+    /// Default: 2000, or the setting `discovery_budget_tokens`.
     #[arg(
         long = "context-budget",
         value_name = "TOKENS",
@@ -207,13 +206,12 @@ pub enum MemoryVerb {
         #[command(flatten)]
         options: MemoryOptions,
     },
-    /// Backfill vector embeddings for your existing indexed messages.
+    /// Prepare what is stored for the search by meaning that `memory ask` does.
     ///
-    /// `memory ask` embeds NEW messages as they're ingested; this one-time
-    /// backfill embeds everything already in the search index so semantic recall
-    /// works over your whole history. Needs a reachable Ollama — cloud
-    /// (`STAXTRACE_OLLAMA_URL` + `STAXTRACE_OLLAMA_API_KEY`) or
-    /// local; with neither it explains how to enable one and exits.
+    /// New messages are prepared as they are read; this does it once for those
+    /// that were there before. It needs Ollama, on this machine or at
+    /// `STAXTRACE_OLLAMA_URL` (with `STAXTRACE_OLLAMA_API_KEY`), and says how to
+    /// get it if there is none.
     // Appended at the tail of this enum rather than filed next to its siblings:
     // three agents edit `stax-cli` concurrently and the add-only rule applies
     // here for the same reason it applies to `lib.rs`. This note is a `//`
@@ -223,19 +221,14 @@ pub enum MemoryVerb {
     // that on this node's first run; the `Ingest` variant learned it one leg
     // earlier, and the lesson only transferred because the differ ran.
     Embed(crate::memory_embed::EmbedArgs),
-    /// Ask a natural-language question of the local store.
+    /// Ask the store a question in your own words.
     ///
-    /// `ask` runs a **hybrid** retrieval: a keyword search over past
-    /// decisions fused (reciprocal-rank fusion) with a local semantic vector
-    /// search. The vector half uses a small local embedding model served by
-    /// Ollama; when Ollama is not running it is silently skipped and `ask`
-    /// degrades to the keyword search alone — so the command always works,
-    /// and gets sharper (finds sessions you didn't have the exact words for)
-    /// when a local Ollama is available. Every result carries its provenance:
-    /// session id, date (`last_ts`) and cost (`cost_usd`).
+    /// It looks for the words that say what the question is about and, if Ollama
+    /// runs on this machine, for messages that mean the same. The best matches
+    /// come first, each with its session, when that was last active (`last_ts`)
+    /// and what it cost (`cost_usd`).
     Ask {
-        /// The question. Hybrid retrieval: keyword search fused with a local
-        /// semantic vector search, which is skipped when Ollama is not running.
+        /// The question, in your own words.
         #[arg(allow_hyphen_values = true)]
         question: String,
         /// The six shared options.

@@ -29,11 +29,9 @@ pub struct AuditArgs {
     #[arg(long, value_name = "N")]
     pub window: Option<i64>,
 
-    /// A host that is yours (exact, or `*.suffix`), so a transcript that
-    /// copied to it is not an exfiltration finding. Repeatable; also read
-    /// from STAXTRACE_AUDIT_ALLOW_HOSTS (comma-separated) and the
-    /// `audit_allow_hosts` list in config.json. Private networks, the
-    /// tailnet and localhost never need listing.
+    /// A host of yours, by name or as `*.example.com`: copying something to it
+    /// is no finding. Repeatable. Private networks and this machine always are
+    /// yours.
     #[arg(long = "allow-host", value_name = "HOST")]
     pub allow_hosts: Vec<String>,
 }

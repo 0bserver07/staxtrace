@@ -7,7 +7,6 @@ import {
   IconCode,
   IconEye,
   IconHash,
-  IconMessage,
   IconSearch,
   IconTool,
   IconUser,
@@ -27,6 +26,7 @@ import SessionEfficiencyTable from '../cost/SessionEfficiencyTable'
 import { formatModelName } from '../../services/format'
 import SessionCompareView from '../cost/SessionCompareView'
 import { NAV_EVENT, getParam, clearParam, type NavDetail } from '../../services/navigation'
+import { countTurns, getContent, getRole, isNoise } from '../../services/transcript'
 import { useIncrementalRender } from '../../hooks/useIncrementalRender'
 
 interface SessionsTabProps {
@@ -88,6 +88,10 @@ function fmtDate(ts: string | number | null): string {
   }
 }
 
+function count(n: number, one: string, many = `${one}s`): string {
+  return `${n.toLocaleString()} ${n === 1 ? one : many}`
+}
+
 function relativeTime(ts: number): string {
   const diff = (Date.now() / 1000) - ts
   if (diff < 3600) return `${Math.round(diff / 60)}m ago`
@@ -104,62 +108,6 @@ const ROLE_STYLES: Record<string, { icon: typeof IconUser; color: string; bg: st
   assistant: { icon: IconRobot, color: 'text-emerald-400', bg: 'bg-emerald-500/10', label: 'Assistant' },
   tool_use:  { icon: IconTool,  color: 'text-purple-400', bg: 'bg-purple-500/10',  label: 'Tool Call' },
   tool_result: { icon: IconCode, color: 'text-amber-400', bg: 'bg-amber-500/10',  label: 'Tool Result' },
-}
-
-// Types we skip entirely in conversation view
-const NOISE_TYPES = new Set(['progress', 'file-history-snapshot', 'pr-link', 'queue-operation', 'last-prompt', 'system'])
-
-function isNoise(line: Record<string, unknown>): boolean {
-  return NOISE_TYPES.has(String(line.type ?? ''))
-}
-
-function isToolReturn(line: Record<string, unknown>): boolean {
-  // "user" messages that contain tool_result blocks are tool returns, not real prompts
-  if (line.type !== 'user' && line.type !== 'human') return false
-  const msg = line.message as Record<string, unknown> | undefined
-  const content = msg?.content
-  if (!Array.isArray(content)) return false
-  return content.some((b: unknown) =>
-    typeof b === 'object' && b !== null && (b as Record<string, unknown>).type === 'tool_result'
-  )
-}
-
-function getRole(line: Record<string, unknown>): string {
-  if (isToolReturn(line)) return 'tool_result'
-  if (line.type === 'user' || line.type === 'human') return 'human'
-  if (line.type === 'assistant') return 'assistant'
-  return String(line.type ?? 'unknown')
-}
-
-function getContent(line: Record<string, unknown>): string {
-  // Claude JSONL structure: { type, message: { role, content, ... }, ... }
-  const msg = line.message as Record<string, unknown> | undefined
-  const body = msg?.content ?? line.content ?? line.summary
-
-  if (typeof body === 'string') return body
-  if (Array.isArray(body)) {
-    const parts: string[] = []
-    for (const block of body) {
-      if (typeof block === 'string') { parts.push(block); continue }
-      if (!block || typeof block !== 'object') continue
-      const b = block as Record<string, unknown>
-      if (b.type === 'text') parts.push(String(b.text ?? ''))
-      else if (b.type === 'tool_use') parts.push(`**Tool: ${b.name}**\n\`\`\`json\n${JSON.stringify(b.input, null, 2)}\n\`\`\``)
-      else if (b.type === 'tool_result') {
-        const inner = b.content
-        if (typeof inner === 'string') parts.push(inner)
-        else if (Array.isArray(inner)) {
-          for (const sub of inner) {
-            if (typeof sub === 'string') parts.push(sub)
-            else if (sub && typeof sub === 'object' && (sub as Record<string, unknown>).type === 'text')
-              parts.push(String((sub as Record<string, unknown>).text ?? ''))
-          }
-        }
-      }
-    }
-    return parts.join('\n')
-  }
-  return ''
 }
 
 function getTimestamp(line: Record<string, unknown>): string | null {
@@ -297,22 +245,22 @@ const SessionCard = memo(function SessionCard({
             <IconClock size={11} />
             {fmtDuration(durationMins > 0.5 ? durationMins : null)}
           </span>
-          {file.messages != null && (
-            <span className="flex items-center gap-1">
-              <IconMessage size={11} />
-              {file.messages} msgs
-            </span>
-          )}
-          {file.user_messages != null && (
+          {file.prompts != null && (
             <span className="flex items-center gap-1">
               <IconUser size={11} className="text-blue-400/70" />
-              {file.user_messages} prompts
+              {count(file.prompts, 'prompt')}
+            </span>
+          )}
+          {file.replies != null && (
+            <span className="flex items-center gap-1">
+              <IconRobot size={11} className="text-emerald-400/70" />
+              {count(file.replies, 'reply', 'replies')}
             </span>
           )}
           {file.tool_calls != null && file.tool_calls > 0 && (
             <span className="flex items-center gap-1">
               <IconTool size={11} className="text-purple-400/70" />
-              {file.tool_calls} tools
+              {count(file.tool_calls, 'tool call')}
             </span>
           )}
           {totalTokens > 0 && (
@@ -561,6 +509,7 @@ function SessionViewer({
   }, [data.lines])
 
   const meta = data.metadata
+  const turns = useMemo(() => countTurns(data.lines), [data.lines])
 
   return (
     <div className="space-y-4">
@@ -576,9 +525,8 @@ function SessionViewer({
 
         {/* Stats badges */}
         <div className="flex items-center gap-3 text-xs text-gray-500">
-          <span className="flex items-center gap-1"><IconMessage size={12} /> {data.total_lines} messages</span>
-          <span className="flex items-center gap-1"><IconUser size={12} className="text-blue-400" /> {data.user_count}</span>
-          <span className="flex items-center gap-1"><IconRobot size={12} className="text-emerald-400" /> {data.assistant_count}</span>
+          <span className="flex items-center gap-1"><IconUser size={12} className="text-blue-400" /> {count(turns.prompts, 'prompt')}</span>
+          <span className="flex items-center gap-1"><IconRobot size={12} className="text-emerald-400" /> {count(turns.replies, 'reply', 'replies')}</span>
           {meta.duration_minutes && (
             <span className="flex items-center gap-1"><IconClock size={12} /> {fmtDuration(meta.duration_minutes)}</span>
           )}
@@ -827,6 +775,10 @@ export default function SessionsTab({ projectName }: SessionsTabProps) {
   // no-op button that looks like it reordered nothing, so it's only offered
   // when the payload actually carries sizes (and the per-row "0 B" stat below
   // is likewise suppressed rather than reported as fact).
+  const titles = useMemo(
+    () => new Map(allFiles.flatMap((f): [string, string][] => (f.title ? [[toSessionId(f.name), f.title]] : []))),
+    [allFiles],
+  )
   const hasFileSizes = useMemo(() => allFiles.some((f) => (f.size ?? 0) > 0), [allFiles])
   const visibleFiles = useMemo(() => {
     // Model filter is client-side — the backend route doesn't accept ?model=
@@ -908,7 +860,7 @@ export default function SessionsTab({ projectName }: SessionsTabProps) {
   return (
     <div className="space-y-4" data-testid="sessions-tab">
       {/* Session efficiency table — analytics-expansion spec §2.5 */}
-      <SessionEfficiencyTable data={costQuery.data?.session_efficiency} loading={costQuery.isLoading} />
+      <SessionEfficiencyTable data={costQuery.data?.session_efficiency} loading={costQuery.isLoading} titles={titles} />
 
       {/* Compare panel — rendered above the session list when 2 sessions are checked */}
       {compareMode && bothSelected && aId && bId && (

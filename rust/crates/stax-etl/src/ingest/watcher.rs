@@ -529,8 +529,9 @@ pub fn bring_up_to_date(
 }
 
 /// One pass over every log of every adapter: those whose `(mtime, size)` is
-/// recorded are skipped and the rest read, then the marts refresh if anything was
-/// added.
+/// recorded are skipped and the rest read, then the marts refresh. They can be
+/// behind with nothing to read, after an upgrade that has one counted again or a
+/// stop between the two steps; if they are not, it costs a few lookups.
 fn catch_up(
     conn: &Connection,
     adapters: &[Box<dyn SourceAdapter>],
@@ -547,13 +548,11 @@ fn catch_up(
         notes: ingest.notes,
         ..CycleReport::default()
     };
-    if report.messages_added() > 0 {
-        match crate::marts::watermark::refresh_all_marts(conn, &clock.iso_utc()) {
-            Ok(marts) => report.marts = marts,
-            Err(err) => report
-                .notes
-                .push(format!("etl.watcher: refresh_all_marts failed: {err}")),
-        }
+    match crate::marts::watermark::refresh_all_marts(conn, &clock.iso_utc()) {
+        Ok(marts) => report.marts = marts,
+        Err(err) => report
+            .notes
+            .push(format!("etl.watcher: refresh_all_marts failed: {err}")),
     }
     report.elapsed = started.elapsed();
     Ok(report)
@@ -882,8 +881,18 @@ mod tests {
 
         let second = catch_up(&conn, &adapters, &testdb::ctx(), &clock, &mut |_, _| {}).unwrap();
         assert_eq!(second.messages_added(), 0);
-        assert!(second.marts.is_empty(), "nothing new, nothing refreshed");
+        assert!(second.marts.iter().all(|(_, events)| *events == 0));
         assert_eq!(testdb::count(&conn, "messages"), 1);
+
+        // An upgrade can have one summary counted again.
+        conn.execute(
+            "DELETE FROM mart_watermark WHERE mart_name = 'message_tool'",
+            [],
+        )
+        .unwrap();
+        let third = catch_up(&conn, &adapters, &testdb::ctx(), &clock, &mut |_, _| {}).unwrap();
+        assert_eq!(third.messages_added(), 0);
+        assert!(third.marts.contains(&("message_tool".to_owned(), 1)));
     }
 
     #[test]

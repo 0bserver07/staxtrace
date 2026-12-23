@@ -168,18 +168,22 @@ async fn the_work_of_a_sub_agent_is_part_of_its_session() {
     let helped = 2.0 * price(OTHER_MODEL);
     let near = |value: &Value, expected: f64| (value.as_f64().unwrap() - expected).abs() < 1e-4;
 
-    // Two sessions, not three, and the first one cost what both did in it.
+    // Two sessions, not three, and what both did in the first one is its work.
     let sessions = get("/api/jsonl-files?project=-w-app").await;
     let sessions = sessions["files"].as_array().unwrap();
     let found: Vec<_> = sessions
         .iter()
-        .map(|session| (&session["name"], &session["title"], &session["messages"]))
+        .map(|session| {
+            let count = |of: &str| session[of].as_i64().unwrap();
+            let counts = [count("prompts"), count("replies"), count("tool_calls")];
+            (&session["name"], &session["title"], counts)
+        })
         .collect();
     assert_eq!(
         json!(found),
         json!([
-            ["one.jsonl", "fix the build", 4],
-            ["two.jsonl", "write the notes", 2]
+            ["one.jsonl", "fix the build", [1, 4, 2]],
+            ["two.jsonl", "write the notes", [1, 1, 0]]
         ])
     );
     assert!(near(&sessions[0]["estimated_cost"], own + helped));

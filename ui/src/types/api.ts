@@ -87,8 +87,10 @@ export interface JsonlFile {
   modified: number
   size: number
   messages?: number
-  user_messages?: number
-  assistant_messages?: number
+  /** What the user typed. */
+  prompts?: number
+  /** Replies of the model, those of sub-agents too. */
+  replies?: number
   input_tokens?: number
   output_tokens?: number
   model?: string | null
@@ -133,8 +135,6 @@ export interface JsonlFilesResponse {
 export interface JsonlContentResponse {
   lines: Record<string, unknown>[]
   total_lines: number
-  user_count: number
-  assistant_count: number
   metadata: {
     session_id: string
     file_size: number

@@ -53,8 +53,9 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use rusqlite::Connection;
 use serde_json::{Map, Value};
-use stax_core::subagent::LISTED;
+use stax_core::subagent::{LISTED, ROLE, WORK_OF};
 use stax_etl::stats::aggregator::round_py;
+use stax_etl::stats::classifier::INTERRUPT_PREFIX;
 use stax_etl::stats::line::line;
 use stax_etl::stats::pydatetime::{PyDateTime, parse_ts};
 
@@ -166,72 +167,66 @@ fn placeholders(count: usize) -> String {
     out
 }
 
-/// `_session_fk_subquery` — §6b's list subquery, not a join predicate.
-///
-/// Measured on the July campaign: joining `sessions` to the partitioned
-/// `messages` view forces the planner to materialise the whole UNION-ALL;
-/// constraining `session_fk` to a subquery lets each monthly arm seek its
-/// `(session_fk, seq)` index. Port the shape.
-fn session_fk_subquery(project_count: usize) -> String {
-    format!(
-        "session_fk IN (SELECT id FROM sessions s WHERE project_id IN ({}) AND {LISTED})",
-        placeholders(project_count)
-    )
-}
-
 // ── GET /api/jsonl-files ─────────────────────────────────────────────────────
 
-/// `_bulk_session_aggregates`' row.
+/// What was said and called in a session.
 #[derive(Debug, Clone, Default)]
 struct SessionAggregate {
-    user_messages: i64,
-    assistant_messages: i64,
+    /// What the user typed: neither a tool's result nor the agent's note that it
+    /// was stopped.
+    prompts: i64,
     model: Option<String>,
     tool_calls: i64,
 }
 
-/// `_bulk_session_aggregates` — one grouped pass over the project's messages.
+/// What was said and called in each session of the projects, by project and
+/// session id. The calls of its sub-agents are the session's.
 fn bulk_session_aggregates(
     conn: &Connection,
     project_ids: &[i64],
-) -> rusqlite::Result<HashMap<i64, SessionAggregate>> {
+) -> rusqlite::Result<HashMap<(i64, String), SessionAggregate>> {
     if project_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let sql = format!(
+    let projects = placeholders(project_ids.len());
+    let mut out: HashMap<(i64, String), SessionAggregate> = HashMap::new();
+    let mut stmt = conn.prepare(&format!(
         "SELECT session_fk, \
-         SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS user_messages, \
-         SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) AS assistant_messages, \
-         MAX(CASE WHEN model IS NOT NULL AND model != '' THEN model END) AS model, \
-         COALESCE(SUM(json_array_length(tools_json)), 0) AS tool_calls \
+         SUM(role = 'user' AND content_text != '' \
+             AND substr(content_text, 1, {}) != '{INTERRUPT_PREFIX}'), \
+         MAX(NULLIF(model, '')), \
+         SUM(json_array_length(tools_json)) \
          FROM messages \
-         WHERE {} \
+         WHERE session_fk IN (SELECT id FROM sessions WHERE project_id IN ({projects})) \
          GROUP BY session_fk",
-        session_fk_subquery(project_ids.len())
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let params: Vec<&dyn rusqlite::ToSql> = project_ids
-        .iter()
-        .map(|id| id as &dyn rusqlite::ToSql)
-        .collect();
-    let rows = stmt.query_map(params.as_slice(), |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            SessionAggregate {
-                // `SUM` over zero rows is NULL, and the handler's `or 0`
-                // catches it. A group always has rows here, but the shape is
-                // reproduced rather than assumed.
-                user_messages: row.get::<_, Option<i64>>(1)?.unwrap_or(0),
-                assistant_messages: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                model: row.get(3)?,
-                tool_calls: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
-            },
-        ))
-    })?;
-    let mut out = HashMap::new();
-    for row in rows {
-        let (fk, aggregate) = row?;
-        out.insert(fk, aggregate);
+        INTERRUPT_PREFIX.len(),
+    ))?;
+    let said: HashMap<i64, SessionAggregate> = stmt
+        .query_map(rusqlite::params_from_iter(project_ids), |row| {
+            let aggregate = SessionAggregate {
+                prompts: row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                model: row.get(2)?,
+                tool_calls: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+            };
+            Ok((row.get(0)?, aggregate))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, project_id, {WORK_OF}, agent_role IS '{ROLE}' \
+         FROM sessions WHERE project_id IN ({projects})"
+    ))?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(project_ids))?;
+    while let Some(row) = rows.next()? {
+        let (id, helper): (i64, bool) = (row.get(0)?, row.get(3)?);
+        let (Some(said), Some(session)) = (said.get(&id), row.get::<_, Option<String>>(2)?) else {
+            continue;
+        };
+        let work = out.entry((row.get(1)?, session)).or_default();
+        work.tool_calls += said.tool_calls;
+        if !helper {
+            work.prompts = said.prompts;
+            work.model.clone_from(&said.model);
+        }
     }
     Ok(out)
 }
@@ -239,6 +234,8 @@ fn bulk_session_aggregates(
 /// What a session used and what that cost.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct SessionUsage {
+    /// Replies of the model.
+    replies: i64,
     input_tokens: i64,
     output_tokens: i64,
     cost_usd: f64,
@@ -255,7 +252,7 @@ fn bulk_session_usage(
     }
     let mut stmt = conn.prepare(&format!(
         "SELECT project_id, session_id, \
-                SUM(input_tokens), SUM(output_tokens), SUM(cost_usd) \
+                SUM(input_tokens), SUM(output_tokens), SUM(cost_usd), SUM(calls) \
          FROM usage_events WHERE project_id IN ({}) \
          GROUP BY project_id, session_id",
         placeholders(project_ids.len())
@@ -265,6 +262,7 @@ fn bulk_session_usage(
             input_tokens: row.get(2)?,
             output_tokens: row.get(3)?,
             cost_usd: row.get(4)?,
+            replies: row.get(5)?,
         };
         Ok(((row.get(0)?, row.get(1)?), usage))
     })?
@@ -370,15 +368,10 @@ fn jsonl_files_payload(
 
     let mut files: Vec<(f64, Value)> = Vec::with_capacity(sessions.len());
     for session in &sessions {
-        // A session row with zero message rows takes the all-zero shape the
-        // old per-session `get_session_stats` returned.
-        let aggregate = aggregates.get(&session.id).cloned().unwrap_or_default();
         let title = session_title(&conn, session.id)?.map(|text| char_prefix(&text, TITLE_CHARS));
-
-        let usage = usage
-            .get(&(session.project_id, session.session_id.clone()))
-            .copied()
-            .unwrap_or_default();
+        let key = (session.project_id, session.session_id.clone());
+        let aggregate = aggregates.get(&key).cloned().unwrap_or_default();
+        let usage = usage.get(&key).copied().unwrap_or_default();
 
         let created = iso_to_ts(session.first_ts.as_deref());
         let mut obj = Map::new();
@@ -398,14 +391,8 @@ fn jsonl_files_payload(
         // "not tracked in the store" — a literal 0, not a file stat.
         obj.insert("size".to_owned(), Value::from(0));
         obj.insert("messages".to_owned(), Value::from(session.message_count));
-        obj.insert(
-            "user_messages".to_owned(),
-            Value::from(aggregate.user_messages),
-        );
-        obj.insert(
-            "assistant_messages".to_owned(),
-            Value::from(aggregate.assistant_messages),
-        );
+        obj.insert("prompts".to_owned(), Value::from(aggregate.prompts));
+        obj.insert("replies".to_owned(), Value::from(usage.replies));
         obj.insert("input_tokens".to_owned(), Value::from(usage.input_tokens));
         obj.insert("output_tokens".to_owned(), Value::from(usage.output_tokens));
         obj.insert(
@@ -681,7 +668,6 @@ async fn get_jsonl_content(
 /// One `messages` row, narrowed to the columns this endpoint reads.
 struct ContentRow {
     timestamp: Option<String>,
-    role: String,
     line: Option<Value>,
 }
 
@@ -732,14 +718,13 @@ fn jsonl_content_payload(
     // `queries.get_session_messages` — every row, `ORDER BY seq`.
     let mut messages: Vec<ContentRow> = {
         let mut stmt = conn.prepare(
-            "SELECT seq, id, timestamp, role, raw_json \
+            "SELECT seq, id, timestamp, raw_json \
              FROM messages WHERE session_fk = ? ORDER BY seq",
         )?;
         stmt.query_map([session_fk], |row| {
-            let raw: Option<String> = row.get(4)?;
+            let raw: Option<String> = row.get(3)?;
             Ok(ContentRow {
                 timestamp: row.get(2)?,
-                role: row.get(3)?,
                 line: line(&conn, provider, row.get(1)?, raw.as_deref())?,
             })
         })?
@@ -748,8 +733,6 @@ fn jsonl_content_payload(
     drop(conn);
 
     let mut lines: Vec<Value> = Vec::with_capacity(messages.len());
-    let mut user_count = 0_i64;
-    let mut assistant_count = 0_i64;
     let mut cwd = Value::Null;
 
     for (index, message) in messages.iter_mut().enumerate() {
@@ -771,11 +754,6 @@ fn jsonl_content_payload(
             cwd = parsed.get("cwd").cloned().unwrap_or_else(|| "".into());
         }
         lines.push(parsed);
-        if message.role == "user" {
-            user_count += 1;
-        } else if message.role == "assistant" {
-            assistant_count += 1;
-        }
     }
 
     let first_ts = messages.first().and_then(|row| row.timestamp.clone());
@@ -810,8 +788,6 @@ fn jsonl_content_payload(
     let mut obj = Map::new();
     obj.insert("lines".to_owned(), Value::Array(lines));
     obj.insert("total_lines".to_owned(), Value::from(total_lines));
-    obj.insert("user_count".to_owned(), Value::from(user_count));
-    obj.insert("assistant_count".to_owned(), Value::from(assistant_count));
     obj.insert("metadata".to_owned(), Value::Object(metadata));
     Ok(Value::Object(obj))
 }
@@ -968,17 +944,6 @@ fn path_stem(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_list_subquery_shape_is_the_one_6b_pins() {
-        // Not a join predicate. §6b measured 912ms vs 9ms on the difference.
-        assert_eq!(
-            session_fk_subquery(2),
-            format!(
-                "session_fk IN (SELECT id FROM sessions s WHERE project_id IN (?,?) AND {LISTED})"
-            )
-        );
-    }
 
     #[test]
     fn an_aware_timestamp_is_its_instant_and_a_missing_one_is_zero() {

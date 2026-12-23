@@ -65,8 +65,8 @@ pub struct SyncInitArgs {
     /// providers)
     #[arg(long = "endpoint", value_name = "ENDPOINT_URL")]
     pub endpoint_url: Option<String>,
-    /// Replace an existing sync key on this device (destroys access to data
-    /// encrypted under the old key — back it up first)
+    /// Replace this machine's key. What was encrypted with the old one can't be
+    /// read without it, so save that first.
     #[arg(long, default_value_t = false)]
     pub force: bool,
 }

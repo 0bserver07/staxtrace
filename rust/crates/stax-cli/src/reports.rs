@@ -76,10 +76,10 @@ pub struct ReportArgs {
     // absolute path with each non-alphanumeric character replaced), so
     // `--project -Users-…` is the normal call and clap's default would read it
     // as an unknown flag. Click has no such rule for an option's VALUE.
-    /// Include only these project dir names (repeatable)
+    /// Include only this project, by the name shown or its folder (repeatable)
     #[arg(long = "project", value_name = "PROJECT", allow_hyphen_values = true)]
     pub include: Vec<String>,
-    /// Exclude these project dir names (repeatable)
+    /// Exclude this project, by the name shown or its folder (repeatable)
     #[arg(long = "exclude", value_name = "EXCLUDE", allow_hyphen_values = true)]
     pub exclude: Vec<String>,
     /// Only this agent's sessions

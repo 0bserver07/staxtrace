@@ -61,8 +61,8 @@ pub struct ContextReplayArgs {
     #[arg(long = "limit", value_name = "LIMIT", default_value_t = PyInt::from(100),
           value_parser = crate::memory::py_int, allow_hyphen_values = true)]
     pub limit: PyInt,
-    /// Token budget for --json results: events are kept in order until ~this
-    /// many estimated tokens are used. Pass 0 to disable.
+    /// How many tokens the JSON may take, by estimate: the events after that are
+    /// left out. 0 for no limit.
     #[arg(long = "context-budget", value_name = "CONTEXT_BUDGET",
           value_parser = crate::memory::py_int, allow_hyphen_values = true)]
     pub context_budget: Option<PyInt>,

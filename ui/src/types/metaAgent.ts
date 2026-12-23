@@ -105,7 +105,6 @@ export interface MetaAgentMessage {
 
 export interface MetaAgentSession {
   id: string
-  contextLabel: string
   createdAt: Date
   updatedAt: Date
   messages: MetaAgentMessage[]

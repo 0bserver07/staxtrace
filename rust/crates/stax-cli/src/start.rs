@@ -70,21 +70,20 @@ pub struct StartArgs {
     /// Don't open the browser
     #[arg(long)]
     pub headless: bool,
-    /// Clear disk cache first
+    /// Empty the cache folder first
     #[arg(long)]
     pub fresh: bool,
     /// Do not follow the session folders; new sessions wait for the next start
     #[arg(long = "no-watcher")]
     pub no_watcher: bool,
-    /// Skip the singleton watcher lock (server.lock in the data folder).
-    /// Headless / test scenarios only — letting two instances run watchers
-    /// against the same store will race on ingest+marts.
+    /// Read new sessions even while another staxtrace does. For tests: two
+    /// readers of one store get in each other's way.
     #[arg(long = "no-lock")]
     pub no_lock: bool,
-    /// Serve a dataset from somewhere other than the default data folder
-    /// (~/.staxtrace) — a store copied from another machine or out of a
-    /// backup. New sessions of this machine are added to it unless
-    /// --no-watcher is given. Same as setting STAXTRACE_HOME.
+    /// Use the data in this folder instead of ~/.staxtrace: a store copied from
+    /// another machine or taken out of a backup. New sessions of this machine
+    /// are added to it unless --no-watcher is given. The same as
+    /// STAXTRACE_HOME.
     #[arg(long = "data-dir", value_name = "DIRECTORY")]
     pub data_dir: Option<PathBuf>,
 }

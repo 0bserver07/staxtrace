@@ -607,10 +607,9 @@ pub fn hybrid_search(
     let index_path = env.index_path.as_deref()?;
     let conn = open_read_only(index_path)?;
 
-    let safe_query = sanitize_fts_query(query);
     let (where_sql, params) = build_filter_clauses(project, None, None, None, None);
 
-    let fts_ids = fts_ranked_ids(&conn, &safe_query, &where_sql, &params, CANDIDATE_K);
+    let fts_ids = keyword_ids(&conn, query, &where_sql, &params);
     let vector_ids = vector_ranked_ids(env, query, CANDIDATE_K);
     let vector_used = !vector_ids.is_empty();
 
@@ -644,6 +643,62 @@ pub fn hybrid_search(
         results,
         vector_used,
     })
+}
+
+/// Words that make a question of what is asked about. The message that answers it
+/// says "we cache prices because…", and not "why did we".
+const FILLER: &str = " a about after again all am an and any are as at be because been before \
+    being between but by can could did do does doing done down ever every for from get got had \
+    happen happened happens has have having he her here him his how i if in into is it its just \
+    me more most my no nor not of off on once only or other our out over own she should so some \
+    such than that the their them then there these they this those through to too under until up \
+    us very was we were what when where which while who whom whose why will with would you your ";
+
+/// The words of a question that say what it is about; all of them if none does.
+fn telling_words(question: &str) -> Vec<String> {
+    let words = word_runs(question);
+    let telling: Vec<String> = words
+        .iter()
+        .filter(|word| !FILLER.contains(&format!(" {} ", word.to_lowercase())))
+        .cloned()
+        .collect();
+    if telling.is_empty() { words } else { telling }
+}
+
+/// The messages that hold the [`telling_words`] of a question, best first. If
+/// none has all of them, those with at least three in five, so that one word
+/// the answer puts differently doesn't hide it.
+fn keyword_ids(conn: &Connection, question: &str, where_sql: &str, params: &[String]) -> Vec<i64> {
+    let words = telling_words(question);
+    let all = sanitize_fts_query(&words.join(" "));
+    let found = fts_ranked_ids(conn, &all, where_sql, params, CANDIDATE_K);
+    if !found.is_empty() || words.len() < 3 {
+        return found;
+    }
+
+    let each: Vec<String> = words.iter().map(|word| sanitize_fts_query(word)).collect();
+    let any = each.join(" OR ");
+    let mut found = fts_ranked_ids(conn, &any, where_sql, params, 4 * CANDIDATE_K);
+    let mut held: HashMap<i64, usize> = found.iter().map(|id| (*id, 0)).collect();
+    for word in &each {
+        let counted = conn
+            .prepare_cached("SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?")
+            .and_then(|mut stmt| {
+                let mut rows = stmt.query([word])?;
+                while let Some(row) = rows.next()? {
+                    if let Some(count) = held.get_mut(&row.get(0)?) {
+                        *count += 1;
+                    }
+                }
+                Ok(())
+            });
+        if counted.is_err() {
+            return Vec::new();
+        }
+    }
+    found.retain(|id| held[id] * 5 >= words.len() * 3);
+    found.truncate(usize::try_from(CANDIDATE_K).unwrap_or(usize::MAX));
+    found
 }
 
 /// `SearchService._sanitize_fts_query` — every `\w+` run becomes a quoted
@@ -1712,6 +1767,36 @@ mod tests {
         // all — the LIKE base could never have found it.
         assert_eq!(sids, vec!["s-keyword".to_owned(), "s-semantic".to_owned()]);
         handle.join().expect("the fake daemon exits cleanly");
+    }
+
+    #[test]
+    fn a_question_finds_the_message_that_answers_it_in_other_words() {
+        let scratch = Scratch::new("questions");
+        let index = scratch.path("search_index.db");
+        let said = [
+            "We decided to cache the prices for five minutes.",
+            "The cart shows the prices of the shop.",
+            "Retired the export server: the command line is the one interface.",
+            "Why did we do it? Because of what they were to do with it.",
+        ];
+        let rows: Vec<_> = (1..)
+            .zip(said)
+            .map(|(id, text)| (id, "s", "-p", text, "2026-01-01T00:00:00Z"))
+            .collect();
+        build_index(&index, &rows);
+        let conn = open_read_only(&index).expect("the index");
+        let ask = |question: &str| keyword_ids(&conn, question, "", &[]);
+
+        assert_eq!(ask("Why did we cache prices?"), [1]);
+        // Three of five words, and two are not enough.
+        assert_eq!(
+            ask("What replaced the export server and its interface?"),
+            [3]
+        );
+        assert!(ask("Which server exports the reports to the customer?").is_empty());
+        // Nothing but filler is looked for as it stands.
+        assert_eq!(ask("why did we do it"), [4]);
+        assert!(ask("???").is_empty());
     }
 
     // ── endpoint resolution ─────────────────────────────────────────────────

@@ -53,10 +53,8 @@ pub const HISTORY_PLUGIN_DIRNAME: &str = "history-plugins";
 /// `stax import`.
 #[derive(Debug, Args)]
 pub struct ImportArgs {
-    /// A named history source (resolved under
-    /// ~/.staxtrace/history-plugins/ only) or a path to a
-    /// staxtrace-history-plugin.json manifest (file or its directory). A repo's
-    /// own plugin needs a path, e.g. ./history-plugins/NAME.
+    /// The staxtrace-history-plugin.json that names the command, or its folder.
+    /// A name alone is looked for in ~/.staxtrace/history-plugins/.
     //
     // The line breaks fall at word boundaries on purpose: clap joins a doc
     // comment's lines with a SPACE, so wrapping mid-path would print

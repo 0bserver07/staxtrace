@@ -57,20 +57,15 @@ pub struct InitArgs {
     /// Clear the disk cache first.
     #[arg(long = "clear-cache")]
     pub clear_cache: bool,
-    /// Copy every shipped Claude Code skill (discovered from the packaged
-    /// skills/ tree) into the skills destination (default ~/.claude/skills/)
-    /// before starting the dashboard. Idempotent: byte-identical files are
-    /// skipped silently.
+    /// First install the skills that come with staxtrace, as `stax skills
+    /// install` does.
     #[arg(long = "install-skills")]
     pub install_skills: bool,
-    /// Destination directory for --install-skills. Defaults to
-    /// ~/.claude/skills/. Useful for testing and advanced setups where Claude
-    /// Code reads skills from a non-standard location.
+    /// Where --install-skills puts them. Default: ~/.claude/skills/.
     #[arg(long = "skills-dest", value_name = "DIRECTORY")]
     pub skills_dest: Option<PathBuf>,
-    /// With --install-skills, overwrite destination SKILL.md files that differ
-    /// from the shipped copy. Default behaviour preserves local edits — a
-    /// modified destination is skipped with a warning.
+    /// With --install-skills, also replace a SKILL.md that was changed after it
+    /// was installed.
     #[arg(long = "skills-force")]
     pub skills_force: bool,
 }

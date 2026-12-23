@@ -12,7 +12,6 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 import { ollamaApi } from '../../services/ollama'
 import { metaAgentApi } from '../../services/metaAgent'
 import type { OllamaModel } from '../../types/chat'
-import type { QADetailResponse } from '../../types/api'
 import type {
   MetaAgentEvent,
   MetaAgentMessage,
@@ -25,8 +24,6 @@ import ChatInput from './ChatInput'
 import ChatSessionManager from './ChatSessionManager'
 
 interface MetaAgentInterfaceProps {
-  currentQA: QADetailResponse | null
-  currentSessionFile: string | null
   selectedProject: string | null
 }
 
@@ -63,25 +60,7 @@ function saveSessions(sessions: MetaAgentSession[]) {
   }
 }
 
-function getContextLabel(
-  qa: QADetailResponse | null,
-  sessionFile: string | null,
-  project: string | null,
-): string {
-  if (qa) {
-    const preview = qa.question_text.substring(0, 40)
-    return preview.length < qa.question_text.length ? `${preview}...` : preview
-  }
-  if (sessionFile) return sessionFile.replace('.jsonl', '').substring(0, 30)
-  if (project) return project
-  return 'General'
-}
-
-export default function MetaAgentInterface({
-  currentQA,
-  currentSessionFile,
-  selectedProject,
-}: MetaAgentInterfaceProps) {
+export default function MetaAgentInterface({ selectedProject }: MetaAgentInterfaceProps) {
   const [sessions, setSessions] = useState<MetaAgentSession[]>(loadSessions)
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null)
   const [isGenerating, setIsGenerating] = useState(false)
@@ -121,10 +100,8 @@ export default function MetaAgentInterface({
   }, [sessions])
 
   const createNewSession = useCallback(() => {
-    const label = getContextLabel(currentQA, currentSessionFile, selectedProject)
     const newSession: MetaAgentSession = {
       id: generateId(),
-      contextLabel: label,
       createdAt: new Date(),
       updatedAt: new Date(),
       messages: [],
@@ -133,7 +110,7 @@ export default function MetaAgentInterface({
     setSessions((prev) => [newSession, ...prev])
     setCurrentSessionId(newSession.id)
     return newSession.id
-  }, [currentQA, currentSessionFile, selectedProject])
+  }, [selectedProject])
 
   const handleSend = useCallback(
     async (content: string) => {
@@ -269,7 +246,8 @@ export default function MetaAgentInterface({
 
   const sessionSummaries = sessions.map((s) => ({
     id: s.id,
-    contextLabel: s.contextLabel,
+    // Called by its first question.
+    label: s.messages.find((m) => m.role === 'user')?.content ?? 'New conversation',
     updatedAt: s.updatedAt,
   }))
 

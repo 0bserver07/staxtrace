@@ -148,7 +148,7 @@ pub struct InPathArgs {
         overrides_with = "limit"
     )]
     pub limit: PyInt,
-    /// Token budget for the output. Pass 0 to disable.
+    /// How many tokens the results may take, by estimate; 0 for no limit.
     #[arg(
         long = "context-budget",
         value_name = "TOKENS",
@@ -185,7 +185,7 @@ pub struct TouchingFileArgs {
         overrides_with = "limit"
     )]
     pub limit: PyInt,
-    /// Token budget for the output. Pass 0 to disable.
+    /// How many tokens the results may take, by estimate; 0 for no limit.
     #[arg(
         long = "context-budget",
         value_name = "TOKENS",
@@ -234,7 +234,7 @@ pub struct PastDecisionsArgs {
         overrides_with = "limit"
     )]
     pub limit: PyInt,
-    /// Token budget for the output. Pass 0 to disable.
+    /// How many tokens the results may take, by estimate; 0 for no limit.
     #[arg(
         long = "context-budget",
         value_name = "TOKENS",

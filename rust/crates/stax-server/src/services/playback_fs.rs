@@ -257,6 +257,22 @@ fn apply_write(state: &mut FileState, new_content: &str, op_label: &str, ts: &st
     state.operations_applied.push(op_label.to_owned());
 }
 
+/// Whether `old` is in the file. What an agent reads is shown without the line
+/// break at the file's end, and an edit can name it: then it is put back.
+fn is_in(content: &mut String, old: &str) -> bool {
+    if content.contains(old) {
+        return true;
+    }
+    let Some(last) = old.strip_suffix('\n') else {
+        return false;
+    };
+    let is_the_end = !content.is_empty() && content.ends_with(last);
+    if is_the_end {
+        content.push('\n');
+    }
+    is_the_end
+}
+
 /// `_apply_edit` — one substitution against the current content.
 fn apply_edit(
     state: &mut FileState,
@@ -268,7 +284,7 @@ fn apply_edit(
 ) -> Vec<String> {
     state.operations_applied.push(op_label.to_owned());
     state.last_modified_ts = Some(ts.to_owned());
-    let Some(content) = state.content.clone() else {
+    let Some(mut content) = state.content.clone() else {
         // Partial reconstruction: no Read/Write was seen, so `new_string` is
         // the best-effort working content.
         state.content = Some(new_string.to_owned());
@@ -287,7 +303,7 @@ fn apply_edit(
             state.path
         )];
     }
-    if !content.contains(old_string) {
+    if !is_in(&mut content, old_string) {
         return vec![format!(
             "{}: {op_label} old_string did not match — substitution skipped",
             state.path
@@ -355,7 +371,7 @@ fn apply_multi_edit(
         };
         // `bool(e.get("replace_all", False))` — Python truthiness over any type.
         let replace_all = map.get("replace_all").is_some_and(py_truthy);
-        let Some(content) = state.content.clone() else {
+        let Some(mut content) = state.content.clone() else {
             // The first sub-edit with no prior content seeds `new_string`;
             // later sub-edits in the SAME MultiEdit then apply normally.
             state.content = Some(new.clone());
@@ -374,7 +390,7 @@ fn apply_multi_edit(
             ));
             continue;
         }
-        if !content.contains(old.as_str()) {
+        if !is_in(&mut content, old) {
             warnings.push(format!(
                 "{}: {op_label} edit[{index}] old_string did not match — skipped",
                 state.path
@@ -873,6 +889,19 @@ mod tests {
         assert_eq!(state.content.as_deref(), Some("y x x"));
         assert!(apply_edit(&mut state, "x", "z", "Edit#1", "t", true).is_empty());
         assert_eq!(state.content.as_deref(), Some("y z z"));
+    }
+
+    #[test]
+    fn an_edit_of_the_last_line_can_name_its_line_break() {
+        let mut state = FileState::new("/a");
+        state.content = Some(strip_read_line_numbers("1\tone\n2\ttwo"));
+        assert!(apply_edit(&mut state, "two\n", "two\nthree\n", "Edit#0", "t", false).is_empty());
+        assert_eq!(state.content.as_deref(), Some("one\ntwo\nthree\n"));
+        // Only at the end: "one" with a break of its own is not in there twice.
+        assert_eq!(
+            apply_edit(&mut state, "one\n\n", "", "Edit#1", "t", false).len(),
+            1
+        );
     }
 
     #[test]

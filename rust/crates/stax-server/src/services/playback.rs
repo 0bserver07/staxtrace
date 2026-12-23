@@ -158,7 +158,8 @@ pub struct PlaybackEvent {
     pub target_path: Option<String>,
     /// UTF-8 **byte** length of the result text (or of what was written).
     pub byte_count: Option<i64>,
-    /// `captured_events` first, then the transcript's `is_error`, else unknown.
+    /// Whether it worked, by `captured_events` or else by its result. `None` when
+    /// there is no result.
     pub success: Option<bool>,
     /// `int((result_ts - call_ts).total_seconds() * 1000)`, when non-negative.
     pub duration_ms: Option<i64>,
@@ -302,8 +303,8 @@ pub struct ResultInfo {
     pub text: String,
     /// How long it was, if the store has only a part of it.
     pub size: Option<i64>,
-    /// The error flag, where the transcript has one.
-    pub is_error: Option<bool>,
+    /// Whether the tool failed. Agents often say so only when it did.
+    pub is_error: bool,
     /// When the message with the result was written.
     pub ts: Option<String>,
 }
@@ -314,9 +315,8 @@ pub struct ResultInfo {
 /// A result comes after its call, so the look starts at `from`, the `seq` of the
 /// first call, and ends with the last result.
 ///
-/// The Claude Code `toolUseResult` field on the same user message supplies the
-/// error flag **only** when the block itself carries no boolean `is_error`; the
-/// block's `content` is always the canonical text.
+/// `toolUseResult`, which Claude Code adds to the message, says whether it failed
+/// only where the block itself doesn't.
 ///
 /// # Errors
 /// Any SQLite failure.
@@ -364,16 +364,13 @@ pub fn find_results<T>(
             else {
                 continue;
             };
-            let is_error = match map.get("is_error") {
-                Some(Value::Bool(flag)) => Some(*flag),
-                _ => tur_is_error,
-            };
+            let is_error = map.get("is_error").and_then(Value::as_bool);
             found(
                 call,
                 ResultInfo {
                     text: stringify_result_content(map.get("content")),
                     size: map.get("size").and_then(Value::as_i64),
-                    is_error,
+                    is_error: is_error.or(tur_is_error).unwrap_or(false),
                     ts: row.get(0)?,
                 },
             );
@@ -1067,7 +1064,6 @@ impl<'a> Events<'a> {
                 summary: "(unparseable)".to_owned(),
                 target_path: None,
                 byte_count: None,
-                // captured_events (authoritative) > transcript is_error > unknown.
                 success: (failed && tname.is_some()).then_some(false),
                 duration_ms: None,
                 payload_excerpt: String::new(),
@@ -1109,9 +1105,7 @@ impl<'a> Events<'a> {
         event.byte_count = result
             .and_then(|info| info.size)
             .or_else(|| byte_count(&event.tool_name, input, text));
-        event.success = event
-            .success
-            .or_else(|| result.and_then(|info| info.is_error).map(|error| !error));
+        event.success = event.success.or_else(|| result.map(|info| !info.is_error));
         event.duration_ms =
             duration_ms(Some(&event.ts), result.and_then(|info| info.ts.as_deref()));
         if self.include_payload {
@@ -1645,8 +1639,8 @@ mod tests {
         assert_eq!(events[0].summary, "Read b/c.py");
         assert_eq!(events[0].byte_count, Some(9));
         assert_eq!(events[0].duration_ms, Some(2000));
-        // No `is_error` on the block and no `toolUseResult` → unknown.
-        assert_eq!(events[0].success, None);
+        // It has a result, and nothing says that it failed.
+        assert_eq!(events[0].success, Some(true));
         assert_eq!(events[1].summary, "Bash: pytest");
         assert_eq!(events[1].success, Some(false));
         assert_eq!(events[1].session_id, "sess");

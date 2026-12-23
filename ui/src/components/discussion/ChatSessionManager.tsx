@@ -2,7 +2,7 @@ import { IconPlus, IconTrash } from '@tabler/icons-react'
 
 interface ChatSessionSummary {
   id: string
-  contextLabel: string
+  label: string
   updatedAt: Date
 }
 
@@ -28,11 +28,11 @@ export default function ChatSessionManager({
   return (
     <div className="border-b border-gray-200 dark:border-gray-800">
       <div className="flex items-center justify-between px-3 py-1.5">
-        <span className="text-[10px] text-gray-500 uppercase tracking-wider">Sessions</span>
+        <span className="text-[10px] text-gray-500 uppercase tracking-wider">Conversations</span>
         <button
           onClick={onNew}
           className="p-0.5 text-gray-500 hover:text-blue-400 transition-colors"
-          title="New chat session"
+          title="New conversation"
         >
           <IconPlus size={14} />
         </button>
@@ -49,7 +49,7 @@ export default function ChatSessionManager({
               }`}
               onClick={() => onSwitch(session.id)}
             >
-              <span className="flex-1 truncate">{session.contextLabel}</span>
+              <span className="flex-1 truncate" title={session.label}>{session.label}</span>
               <span className="text-[10px] text-gray-600 dark:text-gray-400 shrink-0">{formatDate(session.updatedAt)}</span>
               <button
                 onClick={(e) => {
@@ -57,7 +57,7 @@ export default function ChatSessionManager({
                   onDelete(session.id)
                 }}
                 className="p-0.5 text-gray-600 dark:text-gray-400 hover:text-red-400 opacity-0 group-hover:opacity-100 transition-all shrink-0"
-                title="Delete session"
+                title="Delete this conversation"
               >
                 <IconTrash size={12} />
               </button>

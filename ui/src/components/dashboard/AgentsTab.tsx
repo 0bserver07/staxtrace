@@ -30,6 +30,7 @@ import {
   writeAgentTeamSelection,
 } from '../../services/api'
 import { formatCost, formatModelName, formatNumber } from '../../services/format'
+import { formatProjectName } from '../../services/nameMode'
 import { openTranscript } from '../../services/navigation'
 import LoadingSpinner from '../common/LoadingSpinner'
 import EmptyState from '../common/EmptyState'
@@ -217,7 +218,7 @@ export default function AgentsTab({ projectName }: AgentsTabProps = {}) {
                   </span>
                 </div>
                 <div className="text-xs text-gray-500 mt-0.5 truncate">
-                  {projectName ? shortId(t.session_id) : t.project_display_name} · {fmtTs(t.last_ts)}
+                  {projectName ? shortId(t.session_id) : formatProjectName(t.project_display_name)} · {fmtTs(t.last_ts)}
                 </div>
               </button>
             )
@@ -347,7 +348,7 @@ function AgentDetailPane({ graph, member }: AgentDetailPaneProps) {
       <header className="flex items-start justify-between gap-3 border-b border-gray-200 dark:border-gray-800 pb-3">
         <div className="min-w-0">
           <div className="text-xs uppercase tracking-wider text-gray-500">
-            {[graph.team_name, graph.project_display_name].filter(Boolean).join(' · ')}
+            {[graph.team_name, formatProjectName(graph.project_display_name)].filter(Boolean).join(' · ')}
           </div>
           <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100 mt-0.5">
             {member.is_lead ? leadLabel(graph) : member.agent_name}

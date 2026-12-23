@@ -26,7 +26,7 @@ use crate::click::Output;
 #[derive(Debug, Args)]
 pub struct ClearCacheArgs {
     /// Has no effect
-    #[arg(value_name = "PROJECT")]
+    #[arg(value_name = "PROJECT", hide = true)]
     pub project: Option<String>,
 }
 

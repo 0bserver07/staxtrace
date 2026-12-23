@@ -116,9 +116,7 @@ pub enum BackupVerb {
         /// Max backups to retain (oldest pruned)
         #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
         keep: u64,
-        /// Also replicate the finished backup to ssh://[user@]host[:port]/abs/path.
-        /// One-way whole-artifact copy — for peer sync of aggregates use
-        /// `stax sync` instead.
+        /// Also copy the finished backup to ssh://[user@]host[:port]/abs/path.
         #[arg(long = "to", value_name = "TO")]
         to_url: Option<String>,
     },

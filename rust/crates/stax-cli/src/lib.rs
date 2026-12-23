@@ -218,8 +218,8 @@ pub enum Command {
     ClearCache(ClearCacheArgs),
     /// Compare per-model metrics side-by-side over a window.
     ///
-    /// Renders one row per model with sessions, calls, one-shot %, retry
-    /// rate, cache hit %, $/call, $/session, and total $.
+    /// One row per model: sessions, calls, sessions answered in one go, calls
+    /// per session, cache hits, and what a call and a session cost.
     #[command(hide = true)]
     Compare(CompareArgs),
     /// The older spelling of `cfg`: show, set, unset.
@@ -316,9 +316,8 @@ pub enum Command {
     ///
     /// Returns the ordered message sequence (role, preview, tool calls, per-turn
     /// token estimate) with a running token total, so you can watch the context
-    /// grow. Read-only and advisory: an unknown session yields an empty result,
-    /// never an error. MVP semantics = the session's message sequence up to --at
-    /// (harness-side context eviction is a future refinement).
+    /// grow. What the agent had already dropped from its context by then is not
+    /// known. An unknown session yields an empty result, not an error.
     #[command(name = "context-replay")]
     #[command(hide = true)]
     ContextReplay(ContextReplayArgs),

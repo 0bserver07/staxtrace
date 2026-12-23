@@ -38,7 +38,7 @@ const COMPARE_CONSOLE_WIDTH: usize = 160;
 /// `stax compare`.
 #[derive(Debug, Args)]
 pub struct CompareArgs {
-    /// Window over which to compare (default: month).
+    /// The time to compare over.
     #[arg(short = 'p', long = "period", value_name = "PERIOD", default_value = "month",
           value_parser = ["today", "week", "month", "all"])]
     pub period: String,
