@@ -63,6 +63,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`stax memory file` finds the file.** It looked for paths where the store keeps only tool names, so it never reported past edits or failures, and read the whole history to say so. It judges every edit: one that broke the build counts although a later one was right, and so does one that was taken back with git. A "no" somewhere in a long message is no longer a complaint.
 - **Memory search finds new sessions again**, and what sub-agents did. Nothing had been adding to the index behind the `stax memory` commands since the Rust port.
 - **`stax memory` stays in the project you are in.** Run from a folder with no recorded sessions, it used to search every project. It now finds nothing unless you pass `--project ''`.
+- **`stax memory sessions` lists the project's own sessions.** It took those of every folder above as well, so sessions started in the home folder could push all of the project's out.
 - **`stax memory sessions` finds a folder with a dash, dot or underscore in its path.** It found nothing there, or listed the sessions of a folder above. Results show the real folder. The hooks find such folders too.
 - **Memory commands and the Claude Code hooks no longer read the whole history** to answer about one file, project or session. On a 1.5M-message store `memory ask` went from 35 s to under 1, and the Stop hook from 33 to 0.01.
 

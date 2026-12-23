@@ -424,8 +424,9 @@ fn foreign_key_rows(conn: &Connection, tables: &[String]) -> rusqlite::Result<Ve
 }
 
 fn watermark_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, i64)>> {
-    let mut stmt = conn.prepare("SELECT mart_name, last_event_id FROM mart_watermark")?;
-    stmt.query_map([], |row| {
+    let mut stmt =
+        conn.prepare("SELECT mart_name, last_event_id FROM mart_watermark WHERE mart_name != ?")?;
+    stmt.query_map([stax_etl::marts::dims::COUNTED_BY], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
     })?
     .collect()
@@ -1161,6 +1162,26 @@ mod tests {
             junk,
             "the garbage file is untouched"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_summary_cannot_be_ahead_of_the_events() {
+        let dir = std::env::temp_dir().join(format!("stax-doctor-w-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = dir.join("store.db");
+        let conn = Connection::open(&store).expect("a store");
+        stax_core::schema::apply(&conn).expect("schema");
+        // How the messages were counted is kept there too, as a number of its own.
+        conn.execute(
+            "INSERT INTO mart_watermark VALUES (?, 3, ''), ('daily', 9, '')",
+            [stax_etl::marts::dims::COUNTED_BY],
+        )
+        .expect("watermarks");
+        drop(conn);
+        let findings = run_store_health_checks(&store, WHOLE_UP_TO).findings;
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].message.contains("'daily'"), "{findings:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

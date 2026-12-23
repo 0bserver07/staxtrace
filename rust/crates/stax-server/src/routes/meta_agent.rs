@@ -159,7 +159,7 @@ const TOOL_CATALOG_JSON: &str = r#"
             "type": "function",
             "function": {
                 "name": "find_sessions_in_path",
-                "description": "List the user's staxtrace sessions whose project filesystem path is ``path`` or any ancestor of it. Useful for 'show me what happened in this repo' / 'recent activity in this directory' questions.",
+                "description": "List the user's staxtrace sessions of the project that ``path`` is in: the innermost folder with sessions. Useful for 'show me what happened in this repo' / 'recent activity in this directory' questions.",
                 "parameters": {
                     "type": "object",
                     "properties": {
