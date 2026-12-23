@@ -86,7 +86,7 @@ pub struct StartArgs {
     /// Clear disk cache first
     #[arg(long)]
     pub fresh: bool,
-    /// Disable the Wave 2C ETL filesystem watcher (headless / debugging).
+    /// Do not follow the session folders; new sessions wait for the next start
     #[arg(long = "no-watcher")]
     pub no_watcher: bool,
     /// Skip the singleton watcher lock (server.lock in the data folder).

@@ -56,14 +56,30 @@ use crate::pyval;
 /// The provider every imported row is written under (`CUSTOM_PROVIDER`).
 pub const CUSTOM_PROVIDER: &str = "custom";
 
-/// The stream + manifest schema tag (`custom_jsonl.SCHEMA`).
+/// The stream + manifest schema tag (`custom_jsonl.SCHEMA`), as it is stored and
+/// hashed into the ids of imported sessions, so it keeps its first name.
 ///
 /// The trailing `v1` is a maintainer-only bump — see the project version rule —
 /// never widened by an agent.
 pub const SCHEMA: &str = "stackunderflow-history-jsonl-v1";
 
-/// The canonical manifest filename (`custom_jsonl.MANIFEST_FILENAME`).
-pub const MANIFEST_FILENAME: &str = "stackunderflow-history-plugin.json";
+/// What a manifest calls it. The first name is still read.
+pub const SCHEMA_NAME: &str = "staxtrace-history-jsonl-v1";
+
+/// What a manifest is called.
+pub const MANIFEST_FILENAME: &str = "staxtrace-history-plugin.json";
+
+/// What it was called before the rename. Still read.
+const OLD_MANIFEST_FILENAME: &str = "stackunderflow-history-plugin.json";
+
+/// The manifest in `dir`, under either name.
+#[must_use]
+pub fn manifest_in(dir: &Path) -> Option<PathBuf> {
+    [MANIFEST_FILENAME, OLD_MANIFEST_FILENAME]
+        .iter()
+        .map(|name| py_path(&dir.join(name)))
+        .find(|path| path.is_file())
+}
 
 /// Where the opaque per-source cursor lives, relative to the state dir
 /// (`_CURSOR_SUBDIR`).
@@ -220,7 +236,7 @@ impl ParsedStream {
 ///
 /// Accepted, in order: an existing file; an existing directory holding the
 /// canonical filename; a named source under one of `search_roots`
-/// (`<root>/<name>/stackunderflow-history-plugin.json`).
+/// (`<root>/<name>/staxtrace-history-plugin.json`).
 ///
 /// # Errors
 /// `ManifestError`'s message, verbatim, when nothing matches.
@@ -237,15 +253,11 @@ pub fn resolve_manifest_path(
     if candidate.is_file() {
         return Ok(candidate);
     }
-    if candidate.is_dir() {
-        let inner = py_path(&candidate.join(MANIFEST_FILENAME));
-        if inner.is_file() {
-            return Ok(inner);
-        }
+    if let Some(inner) = manifest_in(&candidate) {
+        return Ok(inner);
     }
     for root in search_roots {
-        let inner = py_path(&root.join(name).join(MANIFEST_FILENAME));
-        if inner.is_file() {
+        if let Some(inner) = manifest_in(&root.join(name)) {
             return Ok(inner);
         }
     }
@@ -1092,13 +1104,16 @@ mod tests {
             "{err}"
         );
         assert!(
-            err.contains("plugins/amp/stackunderflow-history-plugin.json"),
+            err.contains("plugins/amp/staxtrace-history-plugin.json"),
             "{err}"
         );
 
         // A named source under a search root.
         let nested = roots[0].join("amp");
         std::fs::create_dir_all(&nested).expect("mkdir");
+        let old = nested.join(OLD_MANIFEST_FILENAME);
+        std::fs::write(&old, "{}").expect("write");
+        assert_eq!(resolve_manifest_path("amp", &roots, None), Ok(old));
         let manifest = nested.join(MANIFEST_FILENAME);
         std::fs::write(&manifest, "{}").expect("write");
         assert_eq!(

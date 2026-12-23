@@ -919,7 +919,7 @@ pub fn resolve(
             }
             crate::bucket::Destination::S3 { .. } => {
                 return Err(SyncError::Other(
-                    "s3:// destinations need an S3 client this build does not carry — DIV-213"
+                    "s3:// destinations are not supported; use ssh://[user@]host[:port]/abs/path"
                         .to_owned(),
                 ));
             }

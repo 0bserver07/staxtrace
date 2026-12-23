@@ -62,8 +62,8 @@ pub struct PricingArgs {
 pub enum PricingVerb {
     /// Report pricing health: unpriced models, stale rates, unknown cost rows.
     ///
-    /// Reads the live store (``~/.staxtrace/store.db``) and renders the
-    /// same payload ``GET /api/pricing/doctor`` returns. Works without a
+    /// Reads the live store (`~/.staxtrace/store.db`) and renders the
+    /// same payload `GET /api/pricing/doctor` returns. Works without a
     /// running server. Strictly read-only — no DB writes, no network.
     Doctor(DoctorArgs),
 }
@@ -76,11 +76,6 @@ pub struct DoctorArgs {
           value_parser = ["text", "json"])]
     pub format: String,
     /// Flag the rate overlay stale when older than this many days.
-    ///
-    /// `click.option(type=int)` — so `allow_hyphen_values` plus the campaign's
-    /// `PyInt` parser, because `--stale-days -1` is a legal Click invocation
-    /// and clap would otherwise read `-1` as a flag (the wave-1 lesson, and the
-    /// tranche-5 finding that only a test transfers it).
     #[arg(long = "stale-days", value_name = "INTEGER",
           default_value_t = PyInt::from(DEFAULT_STALE_DAYS),
           allow_hyphen_values = true, value_parser = crate::memory::py_int,

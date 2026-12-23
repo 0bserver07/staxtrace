@@ -442,7 +442,7 @@ fn extract_sections(
             let slug = heading_slug(&heading_line);
             let pointer = format!(
                 "> Body moved to docs/claude-md/{slug}.md (~{body_tokens} tokens) — \
-                 slimmed by StackUnderflow; move the original text there before \
+                 slimmed by staxtrace; move the original text there before \
                  adopting this file."
             );
             out.push(block.clone());

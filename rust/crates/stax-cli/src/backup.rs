@@ -100,12 +100,12 @@ pub enum BackupVerb {
     },
     /// Create an incremental backup of every agent's session data.
     ///
-    /// ``~/.claude`` (sessions, file history, plans, tasks, todos, settings,
+    /// `~/.claude` (sessions, file history, plans, tasks, todos, settings,
     /// shell snapshots, prompt history) mirrors at the backup root, exactly as
     /// before, so existing restores keep working. Every OTHER registered
     /// adapter's source roots — self-declared by each adapter via
-    /// ``source_roots()`` / ``watch_paths()``, never listed here — copy under
-    /// ``sources/<adapter>/`` with a ``sources/manifest.json`` mapping each
+    /// `source_roots()` / `watch_paths()`, never listed here — copy under
+    /// `sources/<adapter>/` with a `sources/manifest.json` mapping each
     /// subdir back to its original absolute path. Excludes debug logs and
     /// plugin binaries to save space.
     ///

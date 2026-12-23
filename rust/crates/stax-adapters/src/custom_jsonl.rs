@@ -73,7 +73,10 @@ use crate::custom_import::{FileTouchRecord, MessageRecord, ParsedStream, StreamS
 use crate::pydecode;
 use crate::pyval;
 
-pub use crate::custom_import::{MANIFEST_FILENAME, SCHEMA, SOURCE_ID_MAX_LEN, is_safe_source_id};
+use crate::custom_import::manifest_in;
+pub use crate::custom_import::{
+    MANIFEST_FILENAME, SCHEMA, SCHEMA_NAME, SOURCE_ID_MAX_LEN, is_safe_source_id,
+};
 
 /// The env var the runner sets so the export command can resume from where it
 /// left off (`CURSOR_ENV_VAR`).
@@ -207,7 +210,7 @@ pub struct HistoryPluginManifest {
 pub fn load_manifest(path: &Path) -> Result<HistoryPluginManifest> {
     let mut p = path.to_path_buf();
     if p.is_dir() {
-        p = p.join(MANIFEST_FILENAME);
+        p = manifest_in(&p).unwrap_or_else(|| p.join(MANIFEST_FILENAME));
     }
     let bytes = std::fs::read(&p).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -262,12 +265,12 @@ pub fn parse_manifest(data: &Value, path: Option<&Path>) -> Result<HistoryPlugin
     // `data.get("schema")` — absent and explicit `null` are the same `None`.
     let schema = map.get("schema").filter(|value| !value.is_null());
     if let Some(schema) = schema
-        && schema.as_str() != Some(SCHEMA)
+        && ![Some(SCHEMA), Some(SCHEMA_NAME)].contains(&schema.as_str())
     {
         return Err(HistorySourceError::Manifest(format!(
             "manifest{where_} declares schema {}; this build speaks {}",
             pyval::py_repr(schema),
-            pyval::py_repr(&Value::from(SCHEMA)),
+            pyval::py_repr(&Value::from(SCHEMA_NAME)),
         )));
     }
 
@@ -1138,6 +1141,10 @@ mod tests {
         let mut bare = manifest_value();
         bare.as_object_mut().expect("object").remove("schema");
         assert!(parse_manifest(&bare, None).is_ok());
+        for name in [SCHEMA_NAME, SCHEMA] {
+            bare["schema"] = json!(name);
+            assert!(parse_manifest(&bare, None).is_ok(), "{name}");
+        }
     }
 
     #[test]
@@ -1172,12 +1179,12 @@ mod tests {
             (
                 json!({"schema": "other-v9", "source_id": "a", "command": ["x"]}),
                 "manifest declares schema 'other-v9'; this build speaks \
-                 'stackunderflow-history-jsonl-v1'",
+                 'staxtrace-history-jsonl-v1'",
             ),
             (
                 json!({"schema": 7, "source_id": "a", "command": ["x"]}),
                 "manifest declares schema 7; this build speaks \
-                 'stackunderflow-history-jsonl-v1'",
+                 'staxtrace-history-jsonl-v1'",
             ),
             (
                 json!({"command": ["x"]}),

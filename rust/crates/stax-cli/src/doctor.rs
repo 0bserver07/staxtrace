@@ -88,7 +88,7 @@ pub struct DoctorArgs {
     )]
     pub fail_on_gap: bool,
     /// Verify the installation itself (binary, siblings, signatures, data
-    /// dir) instead of the store. Additive: the store report is parity-pinned.
+    /// dir) instead of the store.
     #[arg(long)]
     pub install: bool,
 }

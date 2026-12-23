@@ -260,12 +260,12 @@ pub enum DiscoveryVerb {
     ///
     /// Demoted sessions drop out of default discovery ranking (their
     /// cite-rate ranking term is zeroed) but stay reachable via direct
-    /// lookup. ``--dry-run`` reports the candidates without touching them.
+    /// lookup. `--dry-run` reports the candidates without touching them.
     #[command(name = "demote-uncited")]
     DemoteUncited(DemoteArgs),
     /// Show discovery telemetry: loaded/cited counters + cite-rate per session.
     ///
-    /// ``cite_rate`` = cited_count / loaded_count (0.0 if never loaded).
+    /// `cite_rate` = cited_count / loaded_count (0.0 if never loaded).
     /// Rows sorted by most-recently-surfaced first.
     Telemetry(TelemetryArgs),
 }

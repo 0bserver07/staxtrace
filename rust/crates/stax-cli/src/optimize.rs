@@ -51,8 +51,7 @@ use crate::status::{engine_for_cli, package_dir};
 /// `stax optimize`.
 #[derive(Debug, Args)]
 pub struct OptimizeArgs {
-    /// The window. Free text, not a `Choice` — `parse_period` validates it and
-    /// raises a `ClickException` (exit 1), where a `Choice` would be exit 2.
+    /// today, week, month, 7days, 30days or all
     #[arg(
         short = 'p',
         long = "period",

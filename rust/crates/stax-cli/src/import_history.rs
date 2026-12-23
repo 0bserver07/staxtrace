@@ -9,7 +9,7 @@
 //! # Resolution: a bare NAME only ever means the user's own plugin
 //!
 //! ```text
-//! $STAXTRACE_HOME/history-plugins/<NAME>/stackunderflow-history-plugin.json
+//! $STAXTRACE_HOME/history-plugins/<NAME>/staxtrace-history-plugin.json
 //! ```
 //!
 //! A value that looks like a path (`./x`, `/abs/x`, `~/x`, `dir/x`) takes the
@@ -55,8 +55,8 @@ pub const HISTORY_PLUGIN_DIRNAME: &str = "history-plugins";
 pub struct ImportArgs {
     /// A named history source (resolved under
     /// ~/.staxtrace/history-plugins/ only) or a path to a
-    /// stackunderflow-history-plugin.json manifest (file or its directory).
-    /// A repo's own plugin needs a path, e.g. ./.stackunderflow/history-plugins/NAME.
+    /// staxtrace-history-plugin.json manifest (file or its directory). A repo's
+    /// own plugin needs a path, e.g. ./history-plugins/NAME.
     //
     // The line breaks fall at word boundaries on purpose: clap joins a doc
     // comment's lines with a SPACE, so wrapping mid-path would print

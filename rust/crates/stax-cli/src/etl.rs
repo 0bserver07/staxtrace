@@ -70,9 +70,9 @@ pub enum EtlVerb {
     /// Convert all existing messages into usage_events, then refresh marts.
     ///
     /// Default mode is incremental: messages already converted on a prior
-    /// run are skipped via the ``uniq_events_msg`` UNIQUE index.
+    /// run are skipped via the `uniq_events_msg` UNIQUE index.
     ///
-    /// ``--force`` first wipes ``usage_events`` + ``mart_watermark``,
+    /// `--force` first wipes `usage_events` + `mart_watermark`,
     /// rebuilds every mart from scratch, and then runs the normalize
     /// pass fresh — useful after a normalizer change or a model rate
     /// update.
@@ -80,8 +80,8 @@ pub enum EtlVerb {
     /// Show ETL pipeline health: watcher, marts, events, lag.
     ///
     /// Reads the live store and renders a one-screen snapshot — the same
-    /// payload ``GET /api/etl/status`` returns. Works without a running
-    /// server (the CLI opens its own connection to ``~/.staxtrace/store.db``).
+    /// payload `GET /api/etl/status` returns. Works without a running
+    /// server (the CLI opens its own connection to `~/.staxtrace/store.db`).
     Status(StatusArgs),
 }
 

@@ -48,12 +48,6 @@ pub struct ContextReplayArgs {
     #[arg(value_name = "SESSION_ID", allow_hyphen_values = true)]
     pub session_id: String,
     /// seq cutoff (inclusive). Omit for the whole session's context.
-    ///
-    /// [`PyInt`] and `allow_hyphen_values`, as `memory`'s numeric options carry:
-    /// Click's `type=int` is `int(value)`, which takes `' 5'`, `1_000`, `٧` and
-    /// a bignum, and its parser pops the next token whatever it looks like — so
-    /// `--at -1` is an exit-0 invocation on the reference and was an exit-2
-    /// parse rejection here until this attribute landed.
     #[arg(long = "at", value_name = "AT", value_parser = crate::memory::py_int,
           allow_hyphen_values = true)]
     pub at_seq: Option<PyInt>,
