@@ -21,10 +21,9 @@
 //! `DELETE FROM usage_events` (backfill), currency/alias corruption, reindex
 //! storms, etc. We refuse any state-changing method (not GET/HEAD/OPTIONS/TRACE)
 //! whose `Sec-Fetch-Site` is `cross-site` or `same-site`. That header is set by
-//! the browser and cannot be forged from JS; absent means a non-browser client
-//! (not a CSRF vector) or a browser too old to send it, so absent is allowed.
-//! A per-install auth token would close the residual old-browser gap; this is
-//! the no-token, no-UI-change defence.
+//! the browser and cannot be forged from JS. A browser too old to send it still
+//! sends `Origin` with these requests, and that has to name the host the request
+//! is for. A request with neither does not come from a web page.
 //!
 //! Mounted only on the main [`crate::app`], never on
 //! [`crate::webhook_receiver_app`] — webhooks legitimately arrive with an
@@ -35,7 +34,7 @@ use std::sync::OnceLock;
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
 
@@ -103,6 +102,22 @@ fn is_cross_site(value: &str) -> bool {
     site == "cross-site" || site == "same-site"
 }
 
+/// Does the browser say that another site's page sent this?
+fn is_foreign(headers: &HeaderMap) -> bool {
+    let text = |name| {
+        headers
+            .get(name)
+            .map(|value: &HeaderValue| value.to_str().unwrap_or("not text"))
+    };
+    if let Some(site) = text(HeaderName::from_static("sec-fetch-site")) {
+        return is_cross_site(site);
+    }
+    text(header::ORIGIN).is_some_and(|origin| {
+        let page = origin.split_once("://").map_or(origin, |(_, page)| page);
+        !text(header::HOST).is_some_and(|host| host.eq_ignore_ascii_case(page))
+    })
+}
+
 /// Reject a rebound `Host` (any method) or a cross-site state-changing request.
 /// Runs as the outermost layer, before CORS, path and method handling.
 pub async fn guard(req: Request, next: Next) -> Response {
@@ -116,15 +131,8 @@ pub async fn guard(req: Request, next: Next) -> Response {
              $STAX_ALLOWED_HOSTS.\n",
         );
     }
-    // 2. Anti-CSRF. Sec-Fetch-Site is browser-set and JS cannot forge it; absent
-    //    means a non-browser client, which is not a CSRF vector.
-    if is_state_changing(req.method())
-        && req
-            .headers()
-            .get("sec-fetch-site")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(is_cross_site)
-    {
+    // 2. Anti-CSRF.
+    if is_state_changing(req.method()) && is_foreign(req.headers()) {
         return reject(
             "Cross-site state-changing requests are refused. Use the dashboard \
              on this origin.\n",
@@ -202,5 +210,28 @@ mod tests {
         // same-origin and user-initiated navigation are legitimate.
         assert!(!is_cross_site("same-origin"));
         assert!(!is_cross_site("none"));
+    }
+
+    #[test]
+    fn a_browser_without_fetch_metadata_is_judged_by_its_origin() {
+        let from = |lines: &[(&'static str, &'static str)]| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in lines {
+                headers.insert(*name, HeaderValue::from_static(value));
+            }
+            is_foreign(&headers)
+        };
+        let host = ("host", "localhost:8095");
+        assert!(from(&[host, ("origin", "http://attacker.example")]));
+        assert!(from(&[host, ("origin", "http://localhost:3000")]));
+        assert!(from(&[host, ("origin", "null")]));
+        assert!(!from(&[host, ("origin", "http://localhost:8095")]));
+        assert!(!from(&[host, ("origin", "http://LOCALHOST:8095")]));
+        // Not a browser.
+        assert!(!from(&[host]));
+        // What the browser says outright wins: a proxy may have changed `Host`.
+        let proxied = ("origin", "https://stax.example");
+        assert!(!from(&[host, proxied, ("sec-fetch-site", "same-origin")]));
+        assert!(from(&[host, ("sec-fetch-site", "cross-site")]));
     }
 }

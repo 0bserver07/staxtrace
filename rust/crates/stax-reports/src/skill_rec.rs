@@ -507,6 +507,25 @@ pub fn recommend_skills(
         return Ok(cached);
     }
 
+    let mut result = scan(conn, project, threshold, window_days, env)?;
+    if use_cache {
+        result.cache_status = "miss";
+    }
+    save_cached_recommendations(&result, &cache_path, Some(project), threshold, window_days);
+    Ok(result)
+}
+
+/// [`recommend_skills`] without its cache: this writes nothing.
+///
+/// # Errors
+/// When a query fails.
+pub fn scan(
+    conn: &Connection,
+    project: &str,
+    threshold: i64,
+    window_days: i64,
+    env: &RecommendEnv,
+) -> Result<RecommendationResult> {
     // `f"{window_days}d" if window_days != 90 else "90d"` — one string, two
     // spellings of it.
     let since = format!("{window_days}d");
@@ -538,17 +557,15 @@ pub fn recommend_skills(
         ));
     }
 
-    let result = RecommendationResult {
+    Ok(RecommendationResult {
         recommendations: fresh,
         project: Some(project.to_string()),
         threshold,
         window_days,
         generated_at: env.now,
-        cache_status: if use_cache { "miss" } else { "bypassed" },
+        cache_status: "bypassed",
         filtered_already_installed: filtered,
-    };
-    save_cached_recommendations(&result, &cache_path, Some(project), threshold, window_days);
-    Ok(result)
+    })
 }
 
 #[cfg(test)]

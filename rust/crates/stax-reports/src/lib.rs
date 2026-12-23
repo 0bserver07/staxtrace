@@ -77,6 +77,8 @@ pub mod pricing_doctor;
 pub mod pyops;
 pub mod risk;
 pub mod scope;
+pub mod skill_rec;
+pub mod skill_synth;
 pub mod worktrees;
 pub mod yield_tracker;
 

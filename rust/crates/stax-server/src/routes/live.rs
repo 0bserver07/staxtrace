@@ -417,10 +417,10 @@ pub fn stream_cycle(
 /// `Infallible` is the error type because the loop never yields an error frame
 /// — Python's generator either yields a `str` or returns, and a returned
 /// generator is a clean end-of-body on both sides.
-struct FrameStream {
+pub(crate) struct FrameStream {
     /// Fed by [`stream_loop`]; dropped when the client goes away, which is how
     /// the loop learns to stop.
-    rx: mpsc::Receiver<String>,
+    pub(crate) rx: mpsc::Receiver<String>,
 }
 
 impl Stream for FrameStream {

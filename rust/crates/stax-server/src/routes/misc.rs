@@ -54,6 +54,7 @@ use axum::routing::{get, post};
 use serde_json::{Map, Value};
 
 use crate::json::{JSON_CONTENT_TYPE, JsonBody};
+use crate::services::meta_agent;
 use crate::services::ollama_proxy::{self, ProxyOutcome};
 use crate::services::pricing_refresh::{PricingService, rate_card_payload};
 use crate::state::AppState;
@@ -360,6 +361,14 @@ async fn forward_to_ollama(path: String, request: Request) -> Response {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     let method = request.method().clone();
+    // The chat uses the server the settings name, so its models are the ones to
+    // choose from. Only this one read goes there: the key goes with it.
+    if method == axum::http::Method::GET && path == "tags" {
+        return match meta_agent::models(&meta_agent::endpoint()).await {
+            Ok(models) => JsonBody::ok(models).into_response(),
+            Err(_) => ollama_unavailable(),
+        };
+    }
     let headers = ollama_proxy::forwarded_headers(request.headers());
     // An undeclared (chunked) entity past the cap fails the read and gets the
     // same 502 as a client that disconnects mid-upload.

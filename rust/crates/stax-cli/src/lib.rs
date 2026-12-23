@@ -34,7 +34,6 @@ mod hooks;
 mod ingest;
 mod init;
 mod memory;
-pub mod mode_rec;
 /// `stax msg` — the agent telephone (`cli.py`'s `msg` group).
 ///
 /// Appended rather than filed alphabetically: three agents edit this file
@@ -49,8 +48,6 @@ mod reports;
 mod resume;
 mod risk;
 pub mod settings;
-pub mod skill_rec;
-pub mod skill_synth;
 mod skills;
 mod spend;
 mod start;
@@ -75,6 +72,9 @@ mod remote;
 // ── track1-reposition — appended at the tail, per the lib.rs law ─────────────
 mod audit_transcripts;
 mod doctor_install;
+
+/// The recommenders, shared with the dashboard's chat.
+pub use stax_reports::{mode_recommender as mode_rec, skill_rec, skill_synth};
 
 use std::process::ExitCode;
 

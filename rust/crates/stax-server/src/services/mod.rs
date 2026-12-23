@@ -75,6 +75,7 @@ pub mod messages;
 pub mod agent_teams;
 pub mod etl_backfill;
 pub mod live;
+pub mod meta_agent;
 pub mod ollama_proxy;
 pub mod playback;
 pub mod playback_fs;

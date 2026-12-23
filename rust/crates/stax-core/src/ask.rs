@@ -187,6 +187,21 @@ pub fn resolve_endpoints(
     endpoints
 }
 
+/// [`resolve_endpoints`] from this process's environment: `STAXTRACE_OLLAMA_URL`
+/// (or `OLLAMA_URL`) with its key, then the Ollama on this machine.
+#[must_use]
+pub fn endpoints_from_env() -> Vec<(String, Option<String>)> {
+    let set = |value: &String| !value.is_empty();
+    let api_key = crate::settings::env_var("OLLAMA_API_KEY")
+        .filter(set)
+        .or_else(|| std::env::var("OLLAMA_API_KEY").ok().filter(set));
+    resolve_endpoints(
+        std::env::var("OLLAMA_URL").ok().as_deref(),
+        crate::settings::env_var("OLLAMA_URL").as_deref(),
+        api_key.as_deref(),
+    )
+}
+
 /// `embeddings.active_endpoint()` — the first endpoint whose `/api/tags` says 200.
 #[must_use]
 pub fn active_endpoint(
@@ -1091,7 +1106,8 @@ fn http_request(
 }
 
 /// `http://host[:port][/prefix]` → `(host, port, prefix)`; `None` otherwise.
-fn split_http_base(base: &str) -> Option<(String, u16, String)> {
+#[must_use]
+pub fn split_http_base(base: &str) -> Option<(String, u16, String)> {
     let rest = base.strip_prefix("http://")?;
     let (authority, prefix) = match rest.find('/') {
         Some(index) => (&rest[..index], rest[index..].trim_end_matches('/')),

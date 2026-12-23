@@ -111,6 +111,14 @@ async fn get_plan_status(State(state): State<AppState>) -> HandlerResult {
 
 /// The whole handler body, off the event loop.
 fn build_payload(state: &AppState) -> HandlerResult {
+    plan_payload(state).map(JsonBody::ok)
+}
+
+/// The plan, what it has used, and where it is heading.
+///
+/// # Errors
+/// When the settings hold a plan that cannot be read, or a query fails.
+pub(crate) fn plan_payload(state: &AppState) -> Result<Value, HttpError> {
     // `currency = active_currency_payload()` runs FIRST, before the plan lookup,
     // so a currency failure is reported even when there is no plan at all.
     let currency = active_currency_payload(&state.config().currency);
@@ -127,7 +135,7 @@ fn build_payload(state: &AppState) -> HandlerResult {
         payload.insert("usage".to_owned(), Value::Null);
         payload.insert("projection".to_owned(), Value::Null);
         payload.insert("currency".to_owned(), currency);
-        return Ok(JsonBody::ok(Value::Object(payload)));
+        return Ok(Value::Object(payload));
     };
 
     // First call resolves the period window; the `used=0` argument is a
@@ -169,7 +177,7 @@ fn build_payload(state: &AppState) -> HandlerResult {
         projection_block(&projection_usd, rate),
     );
     payload.insert("currency".to_owned(), currency);
-    Ok(JsonBody::ok(Value::Object(payload)))
+    Ok(Value::Object(payload))
 }
 
 /// `{"name": …, "monthly_usd": …, "reset_day": …}`.

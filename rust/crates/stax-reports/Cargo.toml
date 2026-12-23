@@ -11,8 +11,10 @@ publish.workspace = true
 # this crate exists at all (tranche-1 filed the deviation; this is its fix).
 [dependencies]
 anyhow = { workspace = true }
+regex = "1.12"
 rusqlite = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10.9"
 # `grading` reads the wall clock through `stax_adapters::pytime::Clock`, the
 # injected-clock type wave 2 made law. Already in the lock as a dependency of
 # `stax-etl`; no new third-party code enters the tree with this crate.
