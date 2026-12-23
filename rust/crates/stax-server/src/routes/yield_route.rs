@@ -143,9 +143,6 @@ fn compute(
     now: Instant,
 ) -> Result<(Value, Vec<Value>), HttpError> {
     let conn = state.connect().map_err(|err| any_500(&err))?;
-    // LAW 2: the engine is injected from the store's `price_book`, never
-    // `default_engine()`. It only reaches the empty-mart fallback path, but that
-    // is the path that re-prices `messages` — the one DIV-056 mispriced by 2%.
     let engine = crate::pricing::engine(&conn, state.package_dir()).map_err(|err| any_500(&err))?;
 
     let entries =

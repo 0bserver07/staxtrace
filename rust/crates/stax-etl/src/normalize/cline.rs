@@ -4,9 +4,8 @@
 //! **One transform, three registry keys.** `KiloCodeNormalizer` and
 //! `RooCodeNormalizer` are `class X(ClineNormalizer)` bodies that override
 //! nothing but `provider_name`, so this module is one struct carrying the key
-//! as a field rather than three copies of the parser. The key is not cosmetic:
-//! it is the pricer key `_compute_cost_usd` routes through
-//! (`provider=self.provider_name`), and it is the `provider` column's fallback.
+//! as a field rather than three copies of the parser. The key is the `provider`
+//! column's fallback.
 //!
 //! The token source of truth is the `api_req_started.text` blob — a
 //! JSON-*stringified* `{tokensIn, tokensOut, cacheWrites, cacheReads, cost}`
@@ -52,8 +51,7 @@ impl ClineNormalizer {
         Self { provider: "cline" }
     }
 
-    /// `class KiloCodeNormalizer(ClineNormalizer)` — same transform, own key,
-    /// own pricer route (the pricer map sends `kilocode` to Anthropic).
+    /// `class KiloCodeNormalizer(ClineNormalizer)` — same transform, own key.
     #[must_use]
     pub const fn kilocode() -> Self {
         Self {
@@ -98,7 +96,7 @@ impl Normalizer for ClineNormalizer {
             empty if empty.is_empty() => DEFAULT_MODEL.to_string(),
             model => model,
         };
-        let cost_source = ctx.rate_card_or_unknown(&model);
+        let cost_source = ctx.price_source(&model);
         let raw_extras = extras_from_raw_json(row.get("raw_json"));
 
         Ok(vec![
@@ -271,12 +269,10 @@ mod tests {
         for other in [&kilo, &roo] {
             assert_eq!(other[0].input_tokens, cline[0].input_tokens);
             assert_eq!(other[0].output_tokens, cline[0].output_tokens);
-            // Cline-family extensions all run against the user's Anthropic key,
-            // so the pricer map routes all three to the same rates.
             assert_eq!(other[0].cost_usd.to_bits(), cline[0].cost_usd.to_bits());
         }
         // The provider column comes off the ROW, so it agrees here; the
-        // difference the keys make is the pricer route and the fallback.
+        // difference the keys make is the fallback.
         assert_eq!(
             ClineNormalizer::kilocode()
                 .normalize(&ctx, &row.clone().with("provider", PyValue::Null))

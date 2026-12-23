@@ -6,20 +6,11 @@
 //! | `RS-5-057` | `GET` | `/api/commands/daily`    | `/api/commands/daily`    | ported |
 //! | `RS-5-058` | `GET` | `/api/tool-distribution` | `/api/tool-distribution` | ported |
 //!
-//! # The three traps in `_interaction_to_command`
+//! # What a command costs
 //!
-//! 1. **`compute_cost` is called with no `provider`.** The signature defaults to
-//!    `"anthropic"`, so every command row in this endpoint is priced as
-//!    Anthropic regardless of which adapter produced it — a cursor or codex
-//!    interaction bills through the Anthropic pricer here while
-//!    `/api/cost-data`'s aggregator path passes the real provider. That is a
-//!    live divergence *inside Python* and it is inherited verbatim (DIV-067).
-//! 2. **`sum()` over the per-`(model, speed)` costs is Neumaier-compensated**
-//!    (gh-100425). A `+=` chain drifts 1-2 ULP past a few thousand buckets, and
-//!    `cost` is also the default sort key, so the drift can reorder the page.
-//! 3. **`tokens` is a `Counter`, and a `Counter` that never saw a record
-//!    serialises as `{}`** — not as four zeros. [`TokenBag::touched`] is exactly
-//!    that bit, and an interaction with no responses and no tool results hits it.
+//! The replies that answered it, each at its own model's price. A command nobody
+//! answered costs `0`, an integer, where every other cost is a float; and its
+//! `tokens` are `{}`, not four zeros.
 //!
 //! The `_STATS_CACHE` / `_DATASET_CACHE` memos are not ported, for the reason
 //! DIV-055 already records for `routes/data.py`: they are latency devices whose
@@ -39,7 +30,7 @@ use stax_etl::pricing::costs::PricingEngine;
 // CPython-numeric ports. This file used to carry a private copy.
 use stax_etl::stats::aggregator::neumaier_sum;
 use stax_etl::stats::dataset::{Window, load};
-use stax_etl::stats::enricher::{Detail, EnrichedDataset, Interaction, Record, TokenBag};
+use stax_etl::stats::enricher::{Detail, EnrichedDataset, Interaction, TokenBag};
 
 use crate::currency::active_currency_payload;
 use crate::json::{HandlerResult, HttpError, JsonBody, join_failure, validation_422_field_only};
@@ -232,19 +223,14 @@ fn build_command_rows(state: &AppState, path: &str) -> Result<Option<Vec<Command
     ))
 }
 
-/// `_interaction_to_command` — see the module docs for the three traps.
+/// `_interaction_to_command`.
 fn interaction_to_command(
     dataset: &EnrichedDataset,
     ix: &Interaction,
     engine: &PricingEngine,
 ) -> CommandRow {
     let mut tokens = TokenBag::default();
-    // `by_model` is a plain dict keyed `(model, speed)`, so it is
-    // INSERTION-ordered and the compensated sum below walks it in that order.
-    // A `HashMap` would randomise the summation order, which changes the last
-    // ULP of `cost`, which is the default sort key.
-    let mut by_model_order: Vec<(String, &'static str)> = Vec::new();
-    let mut by_model: Vec<TokenBag> = Vec::new();
+    let mut costs: Vec<f64> = Vec::new();
     let mut had_error = false;
     let mut models_used: HashSet<String> = HashSet::new();
 
@@ -258,46 +244,13 @@ fn interaction_to_command(
             had_error = true;
         }
         tokens.add(&record.tokens);
-        // `r.kind == "assistant" and r.model and r.model != "N/A"` — truthiness
-        // on a field that is `None` for every non-assistant record.
-        if record.kind == "assistant"
-            && let Some(model) = model_str(record)
-            && model != "N/A"
-        {
-            models_used.insert(model.clone());
-            let key = (model, record.speed);
-            match by_model_order.iter().position(|existing| existing == &key) {
-                Some(idx) => by_model[idx].add(&record.tokens),
-                None => {
-                    by_model_order.push(key);
-                    let mut bag = TokenBag::default();
-                    bag.add(&record.tokens);
-                    by_model.push(bag);
-                }
-            }
+        if record.is_reply() {
+            models_used.extend(record.model.as_str().map(str::to_owned));
+            costs.push(record.cost(engine).total_cost);
         }
     }
 
-    // TRAP 1: no `provider` argument, so `compute_cost`'s default applies.
-    // TRAP 2: `sum()` over the generator is compensated.
-    // TRAP 4, which the differ found and reading did not: `sum()` over an EMPTY
-    // generator returns the **int** `0`, so a command with no priced assistant
-    // response ships `"cost":0` while every other command ships a float. An
-    // `f64` zero renders `0.0` and diverges on exactly those rows — 6 of the 14
-    // red cases in the first full run, on a project whose user turns are mostly
-    // tool-result-only. `None` here IS Python's int.
-    let cost = (!by_model_order.is_empty()).then(|| {
-        neumaier_sum(
-            by_model_order
-                .iter()
-                .zip(by_model.iter())
-                .map(|((model, speed), bag)| {
-                    engine
-                        .compute_cost(&bag.raw(), model, "anthropic", speed, None)
-                        .total_cost
-                }),
-        )
-    });
+    let cost = (!costs.is_empty()).then(|| neumaier_sum(costs));
 
     let mut models: Vec<String> = models_used.into_iter().collect();
     models.sort();
@@ -314,14 +267,6 @@ fn interaction_to_command(
         steps: i64::try_from(ix.assistant_steps).unwrap_or(i64::MAX),
         models_used: models,
         had_error,
-    }
-}
-
-/// `rec.model` as a string, or `None` for the falsy cases Python's `and` skips.
-fn model_str(record: &Record) -> Option<String> {
-    match &record.model {
-        Value::String(model) if !model.is_empty() => Some(model.clone()),
-        _ => None,
     }
 }
 
@@ -569,11 +514,6 @@ fn tool_distribution(
     }
     let project_ids: Vec<i64> = rows.into_iter().map(|(id, _)| id).collect();
 
-    // The primed price-book engine, not `default_engine`'s manifest — see the
-    // note in `routes/data.rs::compute_stats`. Nothing this route *returns* is
-    // priced, but the sweep it runs is the same one `/api/stats` runs, and two
-    // callers of one pipeline pricing from two rate sources is how that gap
-    // survives a fix to only one of them.
     let engine = crate::pricing::engine(&conn, state.package_dir())
         .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
     // The THIRD consumer of DIV-055's shared entry — `commands.py` line 311.

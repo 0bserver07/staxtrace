@@ -44,16 +44,12 @@
 //! * **`_table_exists` here is the WIDE guard** (`type IN ('table','view')`) —
 //!   the store's `messages` is a partitioned routing VIEW, so a `type='table'`
 //!   check would read a full store as empty. LAW 7 / DIV-148.
-//! * **Pricing goes through the injected engine** (LAW 2). A `default_engine()`
-//!   prices from the in-code manifest while the running server prices from the
-//!   primed `price_book`, and the two disagree by ~2% (DIV-056) — on the one
-//!   module whose whole job is attributing dollars to sidechains.
 
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::Connection;
 use serde_json::{Map, Value};
-use stax_etl::pricing::RawTokens;
+use stax_etl::pricing::Tokens;
 use stax_etl::pricing::costs::PricingEngine;
 use stax_etl::stats::aggregator::{Neumaier, PyNum, jf, ji, round_py};
 
@@ -72,8 +68,8 @@ pub const MIN_BRANCH_COST_USD: f64 = 0.01;
 /// `@dataclass(frozen=True, slots=True) class _Msg`, narrowed to the fields the
 /// DAG walk reads.
 ///
-/// `provider`, `role`, `model` and `speed` are consumed during the load — they
-/// decide the per-row price and nothing else — so they are not carried.
+/// `role`, `model` and `speed` are consumed during the load — they decide the
+/// per-row price and nothing else — so they are not carried.
 ///
 /// `uuid` / `parent_uuid` are `Option`, and an EMPTY string is normalised to
 /// `None` at load: every use in Python is `if m.uuid:` / `if pu:` truthiness,
@@ -187,23 +183,8 @@ fn load_messages(
     if project_ids.is_some_and(<[i64]>::is_empty) {
         return Vec::new();
     }
-    // Without `projects` there is no provider column, so everything prices as
-    // anthropic (compute_cost's default) rather than returning nothing.
-    let have_projects = table_or_view_exists(conn, "projects");
-    let provider_select = if have_projects {
-        "projects.provider AS provider"
-    } else {
-        "'anthropic' AS provider"
-    };
-    let provider_join = if have_projects {
-        "JOIN projects ON projects.id = sessions.project_id"
-    } else {
-        ""
-    };
-
-    let mut sql = format!(
+    let mut sql = String::from(
         "SELECT sessions.session_id AS session_id, \
-                {provider_select}, \
                 messages.uuid AS uuid, \
                 messages.parent_uuid AS parent_uuid, \
                 messages.role AS role, \
@@ -217,8 +198,7 @@ fn load_messages(
                 COALESCE(messages.cache_read_tokens, 0) AS cache_read_tokens \
          FROM messages \
          JOIN sessions ON sessions.id = messages.session_fk \
-         {provider_join} \
-         WHERE 1=1 "
+         WHERE 1=1 ",
     );
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
     // `if project_ids:` — truthiness, so an empty list adds no clause (and is
@@ -271,40 +251,29 @@ fn load_messages(
 /// One `_load_messages` row → a priced [`Msg`].
 fn row_to_msg(row: &rusqlite::Row<'_>, engine: &PricingEngine) -> rusqlite::Result<Msg> {
     let session_id: String = row.get::<_, Option<String>>(0)?.unwrap_or_default();
-    let provider: Option<String> = row.get(1)?;
-    let uuid: Option<String> = row.get(2)?;
-    let parent_uuid: Option<String> = row.get(3)?;
-    let role: Option<String> = row.get(4)?;
-    let model: String = row.get::<_, Option<String>>(5)?.unwrap_or_default();
-    let speed: Option<String> = row.get(6)?;
-    let is_sidechain: Option<i64> = row.get(7)?;
-    let timestamp: Option<String> = row.get(8)?;
-    let input_t: i64 = row.get::<_, Option<i64>>(9)?.unwrap_or(0);
-    let output_t: i64 = row.get::<_, Option<i64>>(10)?.unwrap_or(0);
-    let cc: i64 = row.get::<_, Option<i64>>(11)?.unwrap_or(0);
-    let cr: i64 = row.get::<_, Option<i64>>(12)?.unwrap_or(0);
+    let uuid: Option<String> = row.get(1)?;
+    let parent_uuid: Option<String> = row.get(2)?;
+    let role: Option<String> = row.get(3)?;
+    let model: String = row.get::<_, Option<String>>(4)?.unwrap_or_default();
+    let speed: Option<String> = row.get(5)?;
+    let is_sidechain: Option<i64> = row.get(6)?;
+    let timestamp: Option<String> = row.get(7)?;
+    let input_t: i64 = row.get::<_, Option<i64>>(8)?.unwrap_or(0);
+    let output_t: i64 = row.get::<_, Option<i64>>(9)?.unwrap_or(0);
+    let cc: i64 = row.get::<_, Option<i64>>(10)?.unwrap_or(0);
+    let cr: i64 = row.get::<_, Option<i64>>(11)?.unwrap_or(0);
 
     let token_total = input_t + output_t + cc + cr;
-    // `provider = r["provider"] or "anthropic"` — truthiness, so `""` too.
-    let provider = provider
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "anthropic".to_owned());
-    let speed_value = speed
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "standard".to_owned());
-
+    let timestamp = timestamp.unwrap_or_default();
     let mut cost = 0.0_f64;
-    if role.as_deref() == Some("assistant") && !model.is_empty() {
-        // Python wraps this in `except Exception: cost = 0.0` so a pricing
-        // failure never sinks the report; the Rust engine's `compute_cost` is
-        // infallible, so that leg is unreachable here and is not written.
+    if role.as_deref() == Some("assistant") {
+        let tokens = Tokens::new(input_t, output_t, cc, cr);
         cost = engine
             .compute_cost(
-                &RawTokens::canonical(input_t, output_t, cc, cr),
+                &tokens,
                 &model,
-                &provider,
-                &speed_value,
-                None,
+                speed.as_deref().unwrap_or_default(),
+                &timestamp,
             )
             .total_cost;
     }
@@ -314,7 +283,7 @@ fn row_to_msg(row: &rusqlite::Row<'_>, engine: &PricingEngine) -> rusqlite::Resu
         uuid: uuid.filter(|value| !value.is_empty()),
         parent_uuid: parent_uuid.filter(|value| !value.is_empty()),
         is_sidechain: is_sidechain.is_some_and(|value| value != 0),
-        timestamp: timestamp.unwrap_or_default(),
+        timestamp,
         cost_usd: cost,
         token_total,
     })
@@ -994,14 +963,10 @@ pub fn analyze_forks(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
     fn engine() -> PricingEngine {
-        let package = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
-        PricingEngine::from_manifest_path(&crate::pricing::manifest_path(&package))
-            .expect("the shipped manifest")
+        PricingEngine::embedded()
     }
 
     /// A free message — the DAG shape is what most of these pin.

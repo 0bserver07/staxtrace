@@ -18,13 +18,10 @@
 //! much. The `sums.txt` file carries per-table `SUM()` of every numeric column,
 //! also bit-exact.
 //!
-//! # The DIV-016 precondition
+//! # The same events on both sides
 //!
-//! The rebuild never touches `usage_events` and never invokes a pricer: mart
-//! costs are frozen at normalisation time (DIV-001), so they arrive
-//! pre-computed. `dump` therefore also emits the `price_book` fingerprint and
-//! the `usage_events` cost sum, which is how "both sides ran against the same
-//! price-book seam state" stops being an assertion and becomes a measurement.
+//! The rebuild never touches `usage_events`, whose costs were settled when they
+//! were normalised, so `dump` also emits their cost sum.
 
 use std::io::Write;
 
@@ -126,22 +123,7 @@ fn dump(path: &str, outdir: &str) -> Result<()> {
         sums.push_str(&table_sums);
     }
 
-    // The DIV-016 precondition, measured on both sides.
-    sums.push_str(&format!(
-        "price_book\trows\t{}\n",
-        scalar_i64(&conn, "SELECT COUNT(*) FROM price_book")?
-    ));
-    sums.push_str(&format!(
-        "price_book\tfingerprint\t{}\n",
-        scalar_text(
-            &conn,
-            "SELECT COALESCE(GROUP_CONCAT(f, '|'), '') FROM (\
-               SELECT provider || ':' || model || ':' || effective_from || ':' || source || ':' \
-               || CAST(input AS TEXT) || ',' || CAST(output AS TEXT) || ',' \
-               || CAST(cache_write AS TEXT) || ',' || CAST(cache_read AS TEXT) AS f \
-               FROM price_book ORDER BY provider, model, effective_from, source)"
-        )?
-    ));
+    // The same events on both sides.
     sums.push_str(&format!(
         "usage_events\trows\t{}\n",
         scalar_i64(&conn, "SELECT COUNT(*) FROM usage_events")?
@@ -260,9 +242,5 @@ fn scalar_i64(conn: &Connection, sql: &str) -> Result<i64> {
 }
 
 fn scalar_f64(conn: &Connection, sql: &str) -> Result<f64> {
-    Ok(conn.query_row(sql, [], |r| r.get(0))?)
-}
-
-fn scalar_text(conn: &Connection, sql: &str) -> Result<String> {
     Ok(conn.query_row(sql, [], |r| r.get(0))?)
 }

@@ -25,6 +25,7 @@ use std::process::ExitCode;
 use rusqlite::Connection;
 use stax_etl::normalize::NormalizeContext;
 use stax_etl::normalize::pass;
+use stax_etl::pricing::PricingEngine;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -78,7 +79,7 @@ fn run_pass(
     manifest: &Path,
     incremental: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let ctx = NormalizeContext::unprimed(manifest)?;
+    let ctx = NormalizeContext::new(PricingEngine::from_manifest_path(manifest)?);
     let conn = Connection::open(store)?;
     // The pass writes; WAL keeps the copy honest about what the real thing does.
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;

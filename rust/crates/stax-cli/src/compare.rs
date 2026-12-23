@@ -21,16 +21,6 @@
 //! the CLI inherits it as **DIV-370** and the matrix carries only the `text`
 //! rows, which never print the field. The JSON shape is unit-tested instead.
 //!
-//! # The pricing engine is the manifest's, not the store's price book
-//!
-//! `routes/compare.rs` injects `crate::pricing::engine` under LAW 2 because
-//! `server.py`'s lifespan calls `use_price_book_store` + `prime_price_book_cache`.
-//! `cli.py` calls neither — measured, `grep -rn use_price_book_store` hits
-//! exactly `server.py` — so the CLI verb prices through
-//! [`crate::status::engine_for_cli`], the bare manifest, which is what CPython
-//! does here. Using the primed engine would have been "more correct" and would
-//! have answered differently from the reference on `claude-opus-5` by a factor
-//! of 5/3 (DIV-085's own measurement).
 
 use anyhow::Result;
 use clap::Args;

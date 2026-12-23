@@ -26,17 +26,9 @@
 //! `stax-cli` are peers that both consume it. The functions are the same
 //! functions; only the address changed.
 //!
-//! # Pricing: the manifest, never the price book
+//! # Prices
 //!
-//! `server.py`'s lifespan calls `use_price_book_store` + `prime_price_book_cache`
-//! before serving; **`cli.py` does not**. So a CLI process prices from
-//! `data/models.toml` and a server process prices from the `price_book` table
-//! (the RS-3-082 seam). [`engine_for_cli`] therefore builds the manifest engine
-//! directly rather than reusing `stax_reports::pricing::engine`, which reads the
-//! table. On the maintainer's store this is unreachable — `usage_events` is
-//! populated, so `build_report` takes the mart path and never prices anything —
-//! but "unreachable today" is how a 2% mispricing gets shipped (law 2 /
-//! DIV-056), so it is wired correctly rather than left to the default.
+//! [`engine_for_cli`] reads the same price table and aliases as the server.
 //!
 //! `status` reads new sessions first, as the other reports do: see
 //! [`crate::reports::guard_refresh`].
@@ -47,7 +39,7 @@ use anyhow::{Context, Result};
 use clap::Args;
 use rusqlite::Connection;
 use stax_core::queries::pytime;
-use stax_etl::pricing::costs::PricingEngine;
+use stax_etl::pricing::PricingEngine;
 use stax_reports::aggregate::{Report, build_report};
 use stax_reports::scope::{Instant, parse_period};
 
@@ -159,34 +151,13 @@ pub fn is_stale(conn: &Connection, now_micros: i64) -> rusqlite::Result<bool> {
 
 // ── pricing + the package directory ──────────────────────────────────────────
 
-/// The CLI's pricing engine: `data/models.toml` from disk when a package
-/// directory is known, the embedded copy when none is.
-///
-/// `None` is the installed-binary case — no `$STACKUNDERFLOW_PACKAGE_DIR`, no
-/// checkout above the cwd or the executable. Before this fell back to
-/// [`stax_etl::pricing::EMBEDDED_MANIFEST`], it guessed `<cwd>/stackunderflow`
-/// and hard-errored on the guess, which made `status` / `today` / `month` fail
-/// on every machine without the Python tree — the exact case wave 10's
-/// packaging pass embedded the manifest for (PACKAGING-STANDALONE.md: "disk
-/// first, binary when there is no file"). The embedded copy is drift-tested
-/// against the checked-in file, so this is not the two-truths hazard the old
-/// walk-up comment warned about.
+/// The price table of the package directory, or the compiled-in one, with the
+/// user's model aliases.
 ///
 /// # Errors
-/// When a NAMED package dir's manifest is missing or unparseable — an explicit
-/// override or a found checkout stays a hard failure, exactly as before; only
-/// the absence of any package dir stops being one.
+/// When the package directory has a table that cannot be used.
 pub fn engine_for_cli(package_dir: Option<&Path>) -> Result<PricingEngine> {
-    let Some(package_dir) = package_dir else {
-        let manifest = stax_etl::pricing::embedded_manifest()
-            .map_err(|error| anyhow::anyhow!("{error}"))
-            .context("parsing the embedded models.toml (a build-time bug)")?;
-        return Ok(PricingEngine::from_manifest(manifest));
-    };
-    let path = package_dir.join("data").join("models.toml");
-    PricingEngine::from_manifest_path(&path)
-        .map_err(|error| anyhow::anyhow!("{error}"))
-        .with_context(|| format!("loading {}", path.display()))
+    stax_reports::pricing::engine_in(package_dir, Some(&stax_core::settings::app_dir()))
 }
 
 /// `deps.BASE_DIR` — the installed package directory, when one exists.
@@ -195,8 +166,7 @@ pub fn engine_for_cli(package_dir: Option<&Path>) -> Result<PricingEngine> {
 /// working directory, then from the executable, looking for a checkout that
 /// carries the manifest. `$STACKUNDERFLOW_PACKAGE_DIR` wins when set, which is
 /// how a packaged install points at its own copy. `None` means "no disk copy
-/// anywhere" — the caller prices from the embedded manifest rather than from a
-/// guessed path that cannot exist.
+/// anywhere".
 #[must_use]
 pub fn package_dir() -> Option<PathBuf> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -404,9 +374,7 @@ mod tests {
 
     #[test]
     fn no_package_dir_prices_from_the_embedded_manifest() {
-        // The installed-binary case: no env, no checkout. This used to be the
-        // hard error `loading <cwd>/stackunderflow/data/models.toml`, which
-        // broke status/today/month on every machine without the Python tree.
+        // An installed binary: no variable, no checkout.
         engine_for_cli(None).expect("the embedded manifest builds an engine");
     }
 

@@ -164,17 +164,16 @@ impl SessionRef {
     }
 }
 
-/// Anthropic's service tier, as carried on a [`Record`] (`base.py:108`).
+/// Whether a reply ran in Claude's fast mode, as carried on a [`Record`].
 ///
-/// `"fast"` is the priority tier, which bills Opus at ~6× standard. Only the
-/// Anthropic pricer reads it; every other adapter leaves it at
-/// [`Speed::Standard`].
+/// Fast mode costs a multiple of the standard price. Every other adapter leaves it
+/// at [`Speed::Standard`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Speed {
-    /// The default for every provider and every pre-tier record.
+    /// The default for every provider.
     #[default]
     Standard,
-    /// `message.usage.service_tier == "priority"`.
+    /// `message.usage.speed == "fast"`.
     Fast,
 }
 

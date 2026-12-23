@@ -57,8 +57,8 @@ use std::path::Path;
 use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value};
-use stax_etl::pricing::RawTokens;
 use stax_etl::pricing::costs::PricingEngine;
+use stax_etl::pricing::{Tokens, today};
 
 use crate::optimize::{
     CLAUDE_MD_TOKEN_THRESHOLD, WASTE_PRICING_MODEL, WasteKind, approx_tokens, round_half_even,
@@ -1634,7 +1634,7 @@ pub fn build_routing_recommendations(
             continue; // nothing priced → no dollar claim to make
         }
 
-        let shape = RawTokens::canonical(
+        let shape = Tokens::new(
             r.input_tokens,
             r.output_tokens,
             r.cache_create_tokens,
@@ -1650,7 +1650,7 @@ pub fn build_routing_recommendations(
                 continue;
             }
             let cost = engine
-                .compute_cost(&shape, &cand.model, &cand.pricer, &speed, None)
+                .compute_cost(&shape, &cand.model, &speed, &today())
                 .total_cost;
             if cost <= 0.0 {
                 continue;
@@ -1806,9 +1806,7 @@ mod tests {
     use super::*;
 
     fn engine() -> PricingEngine {
-        let package = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
-        PricingEngine::from_manifest_path(&crate::pricing::manifest_path(&package))
-            .expect("the shipped manifest")
+        PricingEngine::embedded()
     }
 
     fn preview(text: &str) -> Value {

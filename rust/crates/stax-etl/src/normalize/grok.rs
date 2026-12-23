@@ -1,23 +1,12 @@
-//! Grok (the xAI `grok` CLI) — port of `etl/normalize/grok.py`.
+//! Grok (the xAI `grok` CLI).
 //!
 //! The CLI records **no** token counts anywhere, so every row estimates from
 //! `len(content_text) // 4` on the OUTPUT side (Kiro estimates onto input; the
 //! difference is deliberate — these are the model's own words) and stamps
-//! `estimated`.
-//!
-//! **The `$0` override is the point of this module.** `grok-build` has no xAI
-//! rate-card entry, and an unrecognised id falls through `compute_cost` to the
-//! Anthropic *fallback* pricer, which would bill a non-Anthropic model at
-//! Sonnet 3.5 rates. `_compute_cost_usd` is therefore overridden to force `$0`
-//! for any grok model not explicitly in the rate card; the day a real xAI rate
-//! lands in `data/models.toml` the normal pricer takes over with no further
-//! change here. `cost_source` stays `estimated` so the token provenance is
-//! still visible — a `$0` grok row is not an `unknown` row.
-//!
-//! Live evidence: 57 grok events on the maintainer's store, `SUM(cost_usd)`
-//! exactly `0.0`. The override is load-bearing, not theoretical.
+//! `estimated`. Its input is not in the log either, so what a Grok session cost
+//! reads far too low.
 
-use super::base::{CostArgs, CostSource, EventSpec, NormalizeContext, Normalizer, UsageEvent};
+use super::base::{CostSource, EventSpec, NormalizeContext, Normalizer, UsageEvent};
 use super::row::{MsgRow, PyRaise, int_or_zero, str_or_empty};
 use super::text::{estimate_from_text, extras_from_payload};
 
@@ -83,47 +72,6 @@ impl Normalizer for GrokNormalizer {
             ),
         ])
     }
-
-    /// Force `$0` for grok models with no rate-card entry.
-    fn compute_cost_usd(&self, ctx: &NormalizeContext, args: &CostArgs<'_>) -> f64 {
-        if !args.model.is_empty() && ctx.is_rate_card_model(args.model) {
-            // `super()._compute_cost_usd(...)` — the base implementation, which
-            // still honours the `unknown` short-circuit.
-            return default_compute_cost_usd(self, ctx, args);
-        }
-        0.0
-    }
-}
-
-/// `Normalizer._compute_cost_usd`'s body, callable as `super()` is.
-///
-/// Rust has no `super::method()`, and a default trait method that an impl
-/// overrides is not reachable from the override. Extracting the body is the
-/// only way to call it — the alternative, duplicating the pricing call, is how
-/// the `unknown` short-circuit would eventually get dropped from one of them.
-fn default_compute_cost_usd<N: Normalizer + ?Sized>(
-    normalizer: &N,
-    ctx: &NormalizeContext,
-    args: &CostArgs<'_>,
-) -> f64 {
-    if args.model.is_empty() || args.cost_source == CostSource::Unknown {
-        return 0.0;
-    }
-    let tokens = crate::pricing::RawTokens::canonical(
-        args.input_tokens,
-        args.output_tokens,
-        args.cache_create_tokens,
-        args.cache_read_tokens,
-    );
-    ctx.engine()
-        .compute_cost(
-            &tokens,
-            args.model,
-            normalizer.provider_name(),
-            args.speed,
-            Some(args.at_ts),
-        )
-        .total_cost
 }
 
 #[cfg(test)]
@@ -145,36 +93,13 @@ mod tests {
     }
 
     #[test]
-    fn an_unpriced_grok_model_costs_exactly_zero_not_anthropic_fallback_rates() {
+    fn a_grok_model_costs_what_xai_charges() {
+        // 100 estimated output tokens at $2 a million, the price of Grok Build.
         let events = GrokNormalizer.normalize(&ctx(), &grok_row()).unwrap();
-        assert_eq!(events[0].cost_usd, 0.0);
-        // Prove the override is doing work: the SAME tokens through the base
-        // implementation would have accrued Anthropic fallback dollars.
-        let leaked = default_compute_cost_usd(
-            &GrokNormalizer,
-            &ctx(),
-            &CostArgs {
-                input_tokens: 0,
-                output_tokens: 100,
-                cache_read_tokens: 0,
-                cache_create_tokens: 0,
-                model: "grok-build",
-                speed: "standard",
-                cost_source: CostSource::Estimated,
-                at_ts: "2026-04-25T00:00:00+00:00",
-            },
-        );
-        assert!(
-            leaked > 0.0,
-            "without the override an unpriced grok row bills as Sonnet"
-        );
-    }
-
-    #[test]
-    fn a_rate_card_model_prices_normally_the_day_one_lands() {
-        let row = grok_row().with("model", PyValue::Str("claude-sonnet-4-5-20250929".into()));
+        assert_eq!(events[0].cost_usd, 0.0002);
+        let row = grok_row().with("model", PyValue::Str("grok-4.7-build".into()));
         let events = GrokNormalizer.normalize(&ctx(), &row).unwrap();
-        assert!(events[0].cost_usd > 0.0);
+        assert_eq!(events[0].cost_usd, 0.0006);
         assert_eq!(events[0].cost_source, CostSource::Estimated);
     }
 

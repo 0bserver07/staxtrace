@@ -6,13 +6,6 @@
 //! `cached_input_tokens` to `cache_read`; leave `cache_create` at 0 (OpenAI
 //! does not bill prompt-cache writes).
 //!
-//! Python does not re-implement that arithmetic — it **delegates** to
-//! `OpenAIPricer.normalize_tokens`, deliberately, because two other call sites
-//! (`adapters/codex.py` and `infra.costs.compute_cost`) depend on the pricer's
-//! copy as a seam. The port keeps the delegation: [`Pricer::OpenAi`]'s
-//! `normalize_tokens` is the same function the pricing engine calls, so the two
-//! cannot drift here either.
-//!
 //! **Gate order is load-bearing.** The token guard runs BEFORE the model guard
 //! (`codex.py:72` then `:76`), the reverse of claude's. A row with a model and
 //! no tokens and a row with tokens and no model both yield nothing, so the
@@ -26,7 +19,7 @@ use super::base::{EventSpec, NormalizeContext, Normalizer, UsageEvent};
 use super::row::{
     MsgRow, PyRaise, as_dict, int_or_zero, int_or_zero_value, safe_load_raw, str_or_empty,
 };
-use crate::pricing::{Pricer, RawTokens, Tokens};
+use crate::pricing::Tokens;
 
 /// Codex-specific fields copied verbatim into `raw_extras`.
 const RAW_EXTRAS_FIELDS: [&str; 3] = ["service_tier", "model_provider", "originator"];
@@ -54,10 +47,7 @@ impl Normalizer for CodexNormalizer {
             return Ok(Vec::new());
         }
 
-        // Exact-id membership: the OpenAI pricer falls back to a default Codex
-        // family for any unrecognised `gpt-*` id, so `get_model_pricing` always
-        // returns a number and cannot answer "do we actually know this model".
-        let cost_source = ctx.rate_card_or_unknown(&model);
+        let cost_source = ctx.price_source(&model);
         let raw_extras = extras_from_raw_json(row.get("raw_json"));
 
         Ok(vec![
@@ -97,12 +87,13 @@ fn reasoning_tokens(row: &MsgRow) -> Result<i64, PyRaise> {
 /// The canonical four keys, or `None` when the row is not billable.
 fn canonical_tokens(row: &MsgRow) -> Result<Option<Tokens>, PyRaise> {
     let canonical = match raw_openai_shape(row)? {
-        Some(raw) => Pricer::OpenAi.normalize_tokens(&RawTokens::openai_shape(
-            raw.input_tokens,
-            raw.output_tokens,
-            raw.cached_input_tokens,
-            raw.reasoning_output_tokens,
-        )),
+        // OpenAI counts what it read from the cache as input too.
+        Some(raw) => Tokens {
+            input: (raw.input_tokens - raw.cached_input_tokens).max(0),
+            output: raw.output_tokens + raw.reasoning_output_tokens,
+            cache_read: raw.cached_input_tokens,
+            cache_creation: 0,
+        },
         None => Tokens {
             input: int_or_zero(row, "input_tokens")?,
             output: int_or_zero(row, "output_tokens")?,

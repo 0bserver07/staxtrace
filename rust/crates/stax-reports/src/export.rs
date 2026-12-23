@@ -91,7 +91,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 use serde_json::{Map, Value};
-use stax_etl::pricing::RawTokens;
+use stax_etl::pricing::Tokens;
 use stax_etl::pricing::costs::PricingEngine;
 // `round_py` is Python's `round(x, n)`; this file used to carry a private copy
 // under the name below, which is kept so the call sites read unchanged.
@@ -543,14 +543,10 @@ fn build_daily_and_projects(
         let cache_w = row.get::<_, Option<i64>>("cache_w")?.unwrap_or(0);
         let calls = row.get::<_, Option<i64>>("calls")?.unwrap_or(0);
 
-        // `if model:` — an empty model name costs nothing and is not priced.
-        let cost = if model.is_empty() {
-            0.0
-        } else {
-            price(
-                engine, in_tok, out_tok, cache_r, cache_w, &model, &prov, &speed,
-            )
-        };
+        let tokens = Tokens::new(in_tok, out_tok, cache_w, cache_r);
+        let cost = engine
+            .compute_cost(&tokens, &model, &speed, &day)
+            .total_cost;
 
         let entry = daily.entry((day.clone(), prov.clone(), slug.clone()), || DailyRow {
             date: day.clone(),
@@ -791,11 +787,8 @@ struct ModelRoll {
     cache_write_tokens: i64,
 }
 
-/// `_models_from_messages` — grouped by `(model, speed)`, keyed by model alone.
-///
-/// The speed dimension exists only so Anthropic's priority tier prices at its
-/// multiplier; the output collapses it, so one model's `fast` and `standard`
-/// rows land in the same bucket with different rates already applied.
+/// `_models_from_messages` — grouped by everything a price depends on, keyed by
+/// model alone.
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors _models_from_messages' own keyword-argument list"
@@ -814,6 +807,7 @@ fn models_from_messages(
                 projects.slug AS slug, \
                 COALESCE(messages.model, '') AS model, \
                 COALESCE(messages.speed, 'standard') AS speed, \
+                COALESCE(substr(messages.timestamp, 1, 10), '') AS day, \
                 SUM(messages.input_tokens)        AS in_tok, \
                 SUM(messages.output_tokens)       AS out_tok, \
                 SUM(messages.cache_read_tokens)   AS cache_r, \
@@ -829,7 +823,7 @@ fn models_from_messages(
     // this GROUP BY, which both implementations get from the same planner over
     // the same file — the reason a `HashMap` here would be wrong even though the
     // order is not *specified*.
-    sql.push_str("GROUP BY provider, slug, model, speed");
+    sql.push_str("GROUP BY provider, slug, model, speed, day");
 
     let inc = as_set(include);
     let exc = as_set(exclude);
@@ -862,13 +856,12 @@ fn models_from_messages(
         let cache_r = row.get::<_, Option<i64>>("cache_r")?.unwrap_or(0);
         let cache_w = row.get::<_, Option<i64>>("cache_w")?.unwrap_or(0);
         let calls = row.get::<_, Option<i64>>("calls")?.unwrap_or(0);
-        let prov: String = row
-            .get::<_, Option<String>>("provider")?
-            .unwrap_or_default();
+        let day: String = row.get("day")?;
 
-        let cost = price(
-            engine, in_tok, out_tok, cache_r, cache_w, &model, &prov, &speed,
-        );
+        let tokens = Tokens::new(in_tok, out_tok, cache_w, cache_r);
+        let cost = engine
+            .compute_cost(&tokens, &model, &speed, &day)
+            .total_cost;
 
         let entry = out.entry(model, || ModelRoll {
             calls: 0,
@@ -1308,37 +1301,6 @@ fn as_set(values: Option<&[String]>) -> Option<HashSet<String>> {
         .map(|v| v.iter().cloned().collect())
 }
 
-/// `compute_cost(tokens, model, provider=prov or "anthropic", speed=speed)["total_cost"]`.
-///
-/// Python wraps this in `try/except Exception: cost = 0.0`. The Rust
-/// `compute_cost` is infallible, so that arm has no counterpart — recorded in
-/// the ledger rather than faked with a `catch_unwind`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors compute_cost's own argument list"
-)]
-fn price(
-    engine: &PricingEngine,
-    input: i64,
-    output: i64,
-    cache_read: i64,
-    cache_creation: i64,
-    model: &str,
-    provider: &str,
-    speed: &str,
-) -> f64 {
-    // `provider=prov or "anthropic"` — the empty provider string falls back.
-    let provider = if provider.is_empty() {
-        "anthropic"
-    } else {
-        provider
-    };
-    let tokens = RawTokens::canonical(input, output, cache_creation, cache_read);
-    engine
-        .compute_cost(&tokens, model, provider, speed, None)
-        .total_cost
-}
-
 /// `x` or `None` for a string that may be absent — `None` renders as `null`.
 fn opt_str(value: Option<&str>) -> Value {
     value.map_or(Value::Null, Value::from)
@@ -1589,7 +1551,7 @@ mod tests {
     }
 
     fn engine() -> PricingEngine {
-        stax_etl::stats::dataset::default_engine().expect("the checked-in models.toml parses")
+        PricingEngine::embedded()
     }
 
     // ── the JSON writer choice ───────────────────────────────────────────────

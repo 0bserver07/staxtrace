@@ -362,10 +362,6 @@ fn spend_for_window(
         .connect()
         .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
 
-    // Law 2: the engine is built from THIS connection's `price_book`, never
-    // `default_engine()`. The legacy `messages` fallback inside `build_report`
-    // is the only consumer, but a store where the mart gate flips is exactly
-    // where an un-injected pricer would silently mis-bill by 2%.
     let engine = crate::pricing::engine(&conn, state.package_dir())
         .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
 
@@ -575,7 +571,8 @@ mod tests {
              CREATE TABLE messages (
                  id INTEGER PRIMARY KEY, session_fk INTEGER NOT NULL,
                  timestamp TEXT, model TEXT, speed TEXT,
-                 input_tokens INTEGER, output_tokens INTEGER);
+                 input_tokens INTEGER, output_tokens INTEGER,
+                 cache_create_tokens INTEGER, cache_read_tokens INTEGER);
              CREATE TABLE usage_events (
                  id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL,
                  session_id TEXT, ts TEXT, cost_usd REAL);",

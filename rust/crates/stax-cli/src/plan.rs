@@ -26,14 +26,6 @@
 //! not just its total. Both helpers now live in [`stax_reports::plans`] — see
 //! that module's tranche-3 note for why they moved out of the route.
 //!
-//! # `plan show` prices from the MANIFEST, and the route does not
-//!
-//! `cli.py` never calls `use_price_book_store`, so a CLI process prices from
-//! `data/models.toml` while a server process prices from the `price_book` table
-//! (RS-3-082's seam). [`crate::status::engine_for_cli`] is the manifest engine;
-//! using `stax_reports::pricing::engine` here would silently price a
-//! pre-backfill store off the wrong rates (law 2 / DIV-056).
-//!
 //! # `click.secho` is `click.echo` here
 //!
 //! `plan show` ends with two `secho` calls (`fg="green"`, `bold=True`). Click

@@ -26,11 +26,11 @@
 //! layer already had. Twenty-two modules moved unchanged (`git mv`, then the
 //! `super::` → `crate::` rewrite the move forces and nothing else), plus
 //! [`pyops`] (the Python one-liners both consumers share) and [`pricing`] (the
-//! price-book seam a report prices through).
+//! price table a report prices with).
 //!
 //! Not here: anything that speaks HTTP or owns a runtime. `agent_teams`,
 //! `json_error`, `live`, `messages`,
-//! `ollama_proxy`, `playback`, `playback_fs`, `pricing_refresh` and
+//! `ollama_proxy`, `playback`, `playback_fs` and
 //! `session_compare` stayed in `stax-server::services` — they are consumed by
 //! exactly one route module each and no CLI verb reaches them. `json::JsonBody`
 //! stayed too: it is starlette's `JSONResponse`, and a response writer belongs

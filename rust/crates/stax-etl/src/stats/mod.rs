@@ -35,6 +35,7 @@ pub mod command_analysis;
 pub mod dataset;
 pub mod enricher;
 pub mod formatter;
+pub mod line;
 pub mod pydatetime;
 pub mod pytext;
 pub mod sha256;

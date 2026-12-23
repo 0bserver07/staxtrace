@@ -17,9 +17,8 @@
 //! ported exactly, and [`tests`] pins each one, because "the Rust port emits
 //! more rows than Python" is the shape a well-meaning fix takes.
 //!
-//! `raw_extras` stays `NULL` for Claude: `service_tier` is already encoded in
-//! `speed`, and the `message.usage` block is captured verbatim in `raw_json`
-//! upstream.
+//! `raw_extras` stays `NULL` for Claude: the `message.usage` block is captured
+//! verbatim in `raw_json` upstream.
 
 use super::base::{EventSpec, NormalizeContext, Normalizer, UsageEvent};
 use super::row::{MsgRow, PyRaise, int_or_zero, str_or_empty, truthy};
@@ -54,10 +53,7 @@ impl Normalizer for ClaudeNormalizer {
             return Ok(Vec::new());
         }
 
-        // Exact rate-card membership, not "a rate resolves": the pricers fall
-        // back to a default family, so `get_model_pricing` would never say
-        // `None` and could not distinguish knowing from guessing.
-        let cost_source = ctx.rate_card_or_unknown(&model);
+        let cost_source = ctx.price_source(&model);
 
         // `reasoning_tokens` stays 0. Anthropic thinking blocks ARE billed as
         // output and are already inside `output_tokens`, but `message.usage`

@@ -18,14 +18,6 @@
 //! coincidence. The port passes `None, None` explicitly instead of reaching
 //! for a global that would then be shared with an in-process server.
 //!
-//! # `etl backfill` prices UNPRIMED, and the endpoint prices primed
-//!
-//! `use_price_book_store` is called by `server.py`'s lifespan and by nothing
-//! else, so the CLI's `NormalizeContext` comes from the manifest
-//! (`NormalizeContext::unprimed`) where `routes/etl.rs` builds one from
-//! `crate::pricing::engine`. Same orchestrator, two rate sources, and the
-//! asymmetry is the reference's — DIV-016 / RS-3-082.
-//!
 //! # There is no progress bar, because there is no `tqdm`
 //!
 //! `_build_backfill_progress_callback` returns `None` when `tqdm` is not
@@ -163,7 +155,7 @@ fn run_backfill(args: &BackfillArgs) -> Result<Output> {
     ));
     if report.events_repriced > 0 {
         out.push_str(&format!(
-            "  events newly priced:        {}\n",
+            "  events re-priced:           {}\n",
             py_thousands(i64::try_from(report.events_repriced).unwrap_or(i64::MAX))
         ));
     }

@@ -10,8 +10,7 @@
 //!
 //! # Two batches, one file
 //!
-//! Batch A ported `/api/stats` and the price-book seam behind it (DIV-056);
-//! batch C added the other four and touched none of A's code. The differ's
+//! Batch A ported `/api/stats`; batch C added the other four and touched none of A's code. The differ's
 //! eight `D-stats*` rows guard that boundary.
 //!
 //! # `/api/refresh` is the only WRITER in the wave-5 surface
@@ -56,7 +55,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use rusqlite::Connection;
 use serde_json::{Map, Value};
-use stax_etl::pricing::RawTokens;
+use stax_etl::pricing::Tokens;
 use stax_etl::pricing::costs::PricingEngine;
 use stax_etl::stats::aggregator::{Neumaier, PyNum, round_py};
 
@@ -121,8 +120,8 @@ async fn get_stats(State(state): State<AppState>, RawQuery(raw): RawQuery) -> Ha
     // `DD-bad-int` / `MSG-tz-bad` caught the identical bug in this batch's own
     // handlers on the first gate run, so it is fixed here in the same pass and
     // `D-stats-bad-int` / `D-stats-bad-bool` now cover it. **Nothing else in
-    // `get_stats` was touched** — the pipeline call, the price-book seam
-    // (DIV-056), the trim order and the include filter are batch A's, unchanged.
+    // `get_stats` was touched**: the pipeline call, the trim order and the
+    // include filter are batch A's, unchanged.
     let timezone_offset = match query.int_or("timezone_offset", 0) {
         Ok(value) => value,
         Err(err) => return Ok(validation_422(&err)),
@@ -207,15 +206,6 @@ fn compute_stats(state: &AppState, log_path: &str, tz_offset: i64) -> Result<Val
             "Project '{slug}' not found in store — try /api/refresh first"
         )));
     }
-    // RS-3-082's seam, and it is not theoretical: `get_project_stats` builds the
-    // *manifest* engine (`default_engine`), while `server.py`'s lifespan flips
-    // `infra.costs` onto the primed `price_book` table before it serves a byte.
-    // On a store whose book has been backfilled the two rate sources disagree,
-    // and the differ measured it — `overview.total_cost` 568.59588725 (python,
-    // book) vs 557.33358795 (rust, manifest), a 2.0% gap on eight D-stats cases
-    // that were green when the harness store's `price_book` was still empty.
-    // `crate::pricing::engine` is the same source `routes/pricing.rs` and
-    // `routes/commands.rs` price with; injecting it is the whole fix.
     let engine = crate::pricing::engine(&conn, state.package_dir())
         .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
     // `stats = _project_stats_cached(conn, project_ids=…, slug=slug,
@@ -580,7 +570,6 @@ fn sqlite_to_json(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Val
 #[derive(Debug, Clone)]
 struct DailyRow {
     day: Option<String>,
-    provider: Option<String>,
     model: Option<String>,
     speed: Option<String>,
     input_tokens: i64,
@@ -630,7 +619,6 @@ fn daily_for_project(
     let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
         Ok(DailyRow {
             day: row.get(0)?,
-            provider: row.get(2)?,
             model: row.get(3)?,
             speed: row.get(4)?,
             input_tokens: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
@@ -1072,20 +1060,11 @@ fn cache_cost_saved_units_from_marts(
             if model.is_empty() || (read == 0 && created == 0) || model == "N/A" {
                 continue;
             }
-            let provider = match row.provider.as_deref() {
-                Some(p) if !p.is_empty() => p,
-                _ => "anthropic",
-            };
-            let speed = match row.speed.as_deref() {
-                Some(s) if !s.is_empty() => s,
-                _ => "standard",
-            };
             let breakdown = engine.compute_cost(
-                &RawTokens::canonical(read + created, 0, created, read),
+                &Tokens::new(read + created, 0, created, read),
                 &model,
-                provider,
-                speed,
-                None,
+                row.speed.as_deref().unwrap_or_default(),
+                row.day.as_deref().unwrap_or_default(),
             );
             total_usd +=
                 breakdown.input_cost - breakdown.cache_read_cost - breakdown.cache_creation_cost;
@@ -1744,19 +1723,6 @@ fn count_project_messages(
     stmt.query_row(rusqlite::params_from_iter(params), |row| row.get(0))
 }
 
-/// One row of the hydration pass in [`project_messages_page`].
-///
-/// A named struct rather than the four-tuple the SQL naturally yields: the
-/// fields are three `Option<String>`s and a `String`, and a tuple of those is
-/// exactly the shape where a transposed destructuring compiles and silently
-/// swaps `session_id` for `provider`.
-struct HydratedMessage {
-    raw_json: Option<String>,
-    session_id: String,
-    timestamp: Option<String>,
-    provider: Option<String>,
-}
-
 /// `queries.get_project_messages_page` — reconstruct ONE page.
 ///
 /// Two cheap steps rather than building the whole-project dataset and slicing:
@@ -1813,74 +1779,27 @@ fn project_messages_page(
         return Ok(Vec::new());
     }
 
-    let id_placeholders = std::iter::repeat_n("?", page_ids.len())
-        .collect::<Vec<_>>()
-        .join(",");
-    let hydrate_sql = format!(
-        "SELECT m.id AS id, m.raw_json AS raw_json, s.session_id AS session_id, \
-                m.timestamp AS timestamp, p.provider AS provider \
+    let mut message = conn.prepare(
+        "SELECT m.raw_json, s.session_id, m.timestamp, p.provider \
          FROM messages m \
          JOIN sessions s ON s.id = m.session_fk \
          JOIN projects p ON s.project_id = p.id \
-         WHERE m.id IN ({id_placeholders})"
-    );
-    let mut by_id: std::collections::HashMap<i64, HydratedMessage> =
-        std::collections::HashMap::with_capacity(page_ids.len());
-    {
-        let mut stmt = conn.prepare(&hydrate_sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(page_ids.iter()), |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                HydratedMessage {
-                    raw_json: row.get(1)?,
-                    session_id: row.get(2)?,
-                    timestamp: row.get(3)?,
-                    provider: row.get(4)?,
-                },
-            ))
-        })?;
-        for row in rows {
-            let (id, hydrated) = row?;
-            by_id.insert(id, hydrated);
-        }
-    }
-
+         WHERE m.id = ?",
+    )?;
     let mut raw_entries: Vec<stax_etl::stats::classifier::RawEntry> =
         Vec::with_capacity(page_ids.len());
-    // Restore `(timestamp, id)` order — `IN ()` does not preserve it.
-    for mid in &page_ids {
-        let Some(hydrated) = by_id.get(mid) else {
-            continue;
+    for id in page_ids {
+        let mut rows = message.query([id])?;
+        let Some(row) = rows.next()? else { continue };
+        let (session_id, provider) = (row.get::<_, String>(1)?, row.get::<_, Option<String>>(3)?);
+        let stored = stax_etl::stats::dataset::Row {
+            id,
+            session_id: &session_id,
+            provider: provider.as_deref(),
+            timestamp: row.get(2)?,
+            raw_json: row.get(0)?,
         };
-        let HydratedMessage {
-            raw_json,
-            session_id,
-            timestamp,
-            provider,
-        } = hydrated;
-        // `json.loads` with NO try — a poison blob raises and the request 500s
-        // on the Python side. `build_enriched_dataset` (DIV-064) skips and
-        // counts instead; the same choice is made here, for the same reason: a
-        // store with one is a store Python cannot serve at all.
-        let Some(mut payload) = raw_json
-            .as_deref()
-            .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        else {
-            continue;
-        };
-        if let Some(ts) = timestamp.as_deref().filter(|ts| !ts.is_empty())
-            && let Some(obj) = payload.as_object_mut()
-        {
-            obj.insert("timestamp".to_owned(), Value::String(ts.to_owned()));
-        }
-        raw_entries.push(stax_etl::stats::classifier::RawEntry {
-            payload,
-            session_id: session_id.clone(),
-            provider: match provider.as_deref() {
-                Some(p) if !p.is_empty() => p.to_owned(),
-                _ => "anthropic".to_owned(),
-            },
-        });
+        raw_entries.extend(stored.entry(conn)?);
     }
 
     let tagged = stax_etl::stats::classifier::tag(raw_entries);
@@ -2276,7 +2195,6 @@ mod tests_batch_c {
     fn daily_row(day: &str, model: Option<&str>, cost: f64, messages: i64) -> DailyRow {
         DailyRow {
             day: Some(day.to_owned()),
-            provider: Some("claude".to_owned()),
             model: model.map(str::to_owned),
             speed: Some("standard".to_owned()),
             input_tokens: 10,

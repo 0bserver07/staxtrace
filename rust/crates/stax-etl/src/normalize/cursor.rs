@@ -8,8 +8,8 @@
 //! estimation from normalizer-level estimation even though the two should
 //! always agree.
 //!
-//! The model resolution ladder ends at `composer-1` — Cursor's modern default —
-//! whenever the row still carries the adapter's `cursor-auto` placeholder.
+//! A row that names no model was answered by whatever Cursor's Auto picked, which
+//! has a price of its own.
 
 use super::base::{CostSource, EventSpec, NormalizeContext, Normalizer, UsageEvent};
 use super::row::{
@@ -18,8 +18,8 @@ use super::row::{
 };
 use super::text::{estimate_from_text, extras_from_payload};
 
-/// The default when the adapter wrote the `cursor-auto` placeholder.
-const DEFAULT_MODEL: &str = "composer-1";
+/// What the adapter writes when a row names no model.
+const AUTO: &str = "cursor-auto";
 const RAW_EXTRAS_FIELDS: [&str; 3] = ["conversationId", "composerData", "cost_source"];
 
 /// The `cursor` normalizer.
@@ -48,7 +48,7 @@ impl Normalizer for CursorNormalizer {
         let cost_source = if estimated {
             CostSource::Estimated
         } else {
-            ctx.rate_card_or_unknown(&model)
+            ctx.price_source(&model)
         };
 
         Ok(vec![
@@ -115,7 +115,7 @@ fn explicit_token_count(row: &MsgRow) -> Result<Option<(i64, i64)>, PyRaise> {
 /// The most specific model id available.
 fn resolve_model(row: &MsgRow) -> String {
     if let Some(direct) = as_nonempty_str(row.get("model"))
-        && direct != "cursor-auto"
+        && direct != AUTO
     {
         return direct.to_string();
     }
@@ -132,7 +132,7 @@ fn resolve_model(row: &MsgRow) -> String {
             return name.to_string();
         }
     }
-    DEFAULT_MODEL.to_string()
+    AUTO.to_string()
 }
 
 #[cfg(test)]
@@ -170,10 +170,12 @@ mod tests {
     }
 
     #[test]
-    fn the_placeholder_model_resolves_to_composer_1() {
-        let row = cursor_row().with("content_text", PyValue::Str("x".repeat(40)));
+    fn a_row_without_a_model_costs_what_cursors_auto_does() {
+        let row = cursor_row().with("input_tokens", PyValue::Int(1_000_000));
         let events = CursorNormalizer.normalize(&ctx(), &row).unwrap();
-        assert_eq!(events[0].model, "composer-1");
+        assert_eq!(events[0].model, "cursor-auto");
+        assert_eq!(events[0].cost_source, CostSource::RateCard);
+        assert!((events[0].cost_usd - 1.25).abs() < 1e-9);
     }
 
     #[test]

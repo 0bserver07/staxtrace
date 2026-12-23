@@ -7,25 +7,12 @@
 //! | `RS-5-064` | `GET` | `/api/interaction/{interaction_id}` | same                         | ported |
 //! | `RS-5-065` | `GET` | `/api/cost-data/by-model`           | `/api/cost-data/by-model`    | ported |
 //!
-//! # The three rollup paths, and why the gates on them are not optional
+//! # Where a cost comes from
 //!
-//! Two of these endpoints can answer from a pre-aggregated mart *or* by
-//! re-pricing the `messages` table, and the two do not agree. `daily_mart.cost_usd`
-//! is what the **normalizer** stored, and the normalizer writes `0.0` for any
-//! event whose `cost_source` is not a real rate-card match, while the raw path
-//! re-prices those same messages through `compute_cost`'s default-family
-//! fallback and invents a number. Python measured the gap at -65.4% over a week
-//! window on a slug with 183 non-`rate_card` events, with individual (day,
-//! model) cells going from $9.26 raw to $0.00 mart. `_by_model_mart_eligible` is
-//! the guard, and it is ported gate for gate:
-//!
-//! 1. every project id is materialised (`project_mart` row present) — an
-//!    un-materialised store has an EMPTY `usage_events`, which passes gate 2
-//!    vacuously and would serve an empty chart for a project full of messages;
-//! 2. zero `usage_events` rows with `cost_source != 'rate_card'`;
-//! 3. and the period must be day-aligned. `week` is a rolling `now - 7d`
-//!    *instant*, so truncating it to `YYYY-MM-DD` pulls in the whole boundary
-//!    day (+8-29% depending on the hour). `week` therefore never takes the mart.
+//! From `usage_events`, which keep what each event was priced at, or from a mart
+//! that adds them up. Only a store whose events have not been made yet is
+//! answered from `messages`, priced on the spot: a dashboard opened during the
+//! first index then shows what is there instead of nothing.
 //!
 //! # Accumulation shape (this module is the counter-example to the last one)
 //!
@@ -42,8 +29,7 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use rusqlite::Connection;
 use serde_json::{Map, Value};
-use stax_etl::pricing::RawTokens;
-use stax_etl::pricing::costs::PricingEngine;
+use stax_etl::pricing::{PricingEngine, Tokens};
 use stax_etl::stats::enricher::{EnrichedDataset, Interaction, Record};
 
 use crate::currency::active_currency_payload;
@@ -68,9 +54,6 @@ const DICT_SHAPED_KEYS: [&str; 5] = [
 // two-line constant existed because the clamp was open-coded at three call
 // sites; the memo funnels all three now, exactly as `_project_stats_cached`
 // does in Python.
-
-/// `_BY_MODEL_MART_PERIODS` — the periods whose bounds sit on day boundaries.
-const BY_MODEL_MART_PERIODS: [&str; 3] = ["today", "month", "all"];
 
 /// Mount this module's endpoints onto `router`.
 pub fn register(router: Router<AppState>) -> Router<AppState> {
@@ -285,7 +268,7 @@ fn overlay_mart_rollups(
 ) -> rusqlite::Result<bool> {
     let mut daily_rows: Vec<DailyMartRow> = Vec::new();
     for pid in project_ids {
-        daily_rows.extend(daily_for_project(conn, *pid, None, None, model_filter)?);
+        daily_rows.extend(daily_for_project(conn, *pid, model_filter)?);
     }
 
     if daily_rows.is_empty() {
@@ -505,39 +488,25 @@ fn mart_has_project_row(conn: &Connection, project_id: i64) -> rusqlite::Result<
 /// The `daily_mart` columns these routes read.
 struct DailyMartRow {
     day: Option<String>,
-    model: Option<String>,
     input_tokens: i64,
     output_tokens: i64,
     cache_read: i64,
     cache_create: i64,
-    message_count: i64,
-    cost_usd: f64,
 }
 
-/// `daily_for_project` — one project, optional day window and model filter.
+/// `daily_for_project` — one project, optional model filter.
 fn daily_for_project(
     conn: &Connection,
     project_id: i64,
-    day_from: Option<&str>,
-    day_to: Option<&str>,
     model_filter: Option<&HashSet<String>>,
 ) -> rusqlite::Result<Vec<DailyMartRow>> {
     if !table_exists(conn, "daily_mart")? {
         return Ok(Vec::new());
     }
-    let mut sql = "SELECT day, model, input_tokens, output_tokens, cache_read, cache_create, \
-                          message_count, cost_usd \
+    let mut sql = "SELECT day, input_tokens, output_tokens, cache_read, cache_create \
                    FROM daily_mart WHERE project_id = ?"
         .to_owned();
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(project_id)];
-    if let Some(from) = day_from.filter(|value| !value.is_empty()) {
-        sql.push_str(" AND day >= ?");
-        params.push(Box::new(from.to_owned()));
-    }
-    if let Some(to) = day_to.filter(|value| !value.is_empty()) {
-        sql.push_str(" AND day <= ?");
-        params.push(Box::new(to.to_owned()));
-    }
     if let Some(filter) = model_filter.filter(|filter| !filter.is_empty()) {
         // A Python `set` has no order, so the bound-parameter order cannot
         // affect the result; sorted here so the emitted SQL is reproducible.
@@ -557,13 +526,10 @@ fn daily_for_project(
     let rows = stmt.query_map(refs.as_slice(), |row| {
         Ok(DailyMartRow {
             day: row.get(0)?,
-            model: row.get(1)?,
-            input_tokens: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-            output_tokens: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
-            cache_read: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
-            cache_create: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
-            message_count: row.get::<_, Option<i64>>(6)?.unwrap_or(0),
-            cost_usd: row.get::<_, Option<f64>>(7)?.unwrap_or(0.0),
+            input_tokens: row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+            output_tokens: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+            cache_read: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+            cache_create: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
         })
     })?;
     rows.collect()
@@ -814,11 +780,10 @@ fn by_provider_rows(
     let scope = parse_period(spec);
     let conn = state.connect().map_err(|err| any_500(&err))?;
     if !path.is_empty() {
-        // RANK 19: `provider_day_mart` is keyed (day, provider) with NO
-        // project_id, so it can only answer the all-projects question. A
-        // project-scoped request therefore BYPASSES the mart entirely rather
-        // than leaking the whole store's spend onto one project's card.
         let project_ids = project_ids_for(&conn, path)?;
+        if has_events(&conn, &project_ids).map_err(sql_500)? {
+            return by_provider_from_events(&conn, &scope, &project_ids).map_err(sql_500);
+        }
         let engine =
             crate::pricing::engine(&conn, state.package_dir()).map_err(|err| any_500(&err))?;
         return by_provider_from_messages(&conn, &scope, &engine, Some(&project_ids))
@@ -880,12 +845,60 @@ fn provider_day_rollup(
     rows.collect()
 }
 
+/// Whether any of the projects has events.
+fn has_events(conn: &Connection, project_ids: &[i64]) -> rusqlite::Result<bool> {
+    conn.prepare(&format!(
+        "SELECT 1 FROM usage_events WHERE project_id IN ({}) LIMIT 1",
+        vec!["?"; project_ids.len()].join(",")
+    ))?
+    .exists(rusqlite::params_from_iter(project_ids))
+}
+
+/// ` WHERE …` for the projects' events inside the window, and what it binds.
+fn events_in(scope: &Scope, project_ids: &[i64]) -> (String, Vec<rusqlite::types::Value>) {
+    let mut sql = format!(
+        " WHERE project_id IN ({})",
+        vec!["?"; project_ids.len()].join(",")
+    );
+    let mut params: Vec<rusqlite::types::Value> =
+        project_ids.iter().map(|id| (*id).into()).collect();
+    for (bound, clause) in [
+        (&scope.since, " AND ts >= ?"),
+        (&scope.until, " AND ts <= ?"),
+    ] {
+        if let Some(bound) = bound {
+            sql.push_str(clause);
+            params.push(bound.clone().into());
+        }
+    }
+    (sql, params)
+}
+
+/// What the projects cost in the window, by agent.
+fn by_provider_from_events(
+    conn: &Connection,
+    scope: &Scope,
+    project_ids: &[i64],
+) -> rusqlite::Result<Vec<ProviderRow>> {
+    let (filter, params) = events_in(scope, project_ids);
+    let mut stmt = conn.prepare(&format!(
+        "SELECT LOWER(provider), SUM(cost_usd), COUNT(*), COUNT(DISTINCT session_id) \
+         FROM usage_events{filter} GROUP BY LOWER(provider)"
+    ))?;
+    stmt.query_map(rusqlite::params_from_iter(params), |row| {
+        Ok(ProviderRow {
+            provider: row.get(0)?,
+            cost_usd: row.get(1)?,
+            message_count: row.get(2)?,
+            session_count: row.get(3)?,
+        })
+    })?
+    .collect()
+}
+
 /// `_build_by_provider_rows_from_messages` — the raw sweep.
 ///
-/// NOTE the asymmetry with the mart path: the provider key here is NOT
-/// lowercased (`prov = r["provider"] or "unknown"`), so a store with a
-/// mixed-case provider yields a differently-cased `provider` field depending on
-/// which path answered. Bug-for-bug.
+/// The provider is not lowercased here, unlike in the mart.
 fn by_provider_from_messages(
     conn: &Connection,
     scope: &Scope,
@@ -900,7 +913,8 @@ fn by_provider_from_messages(
                           COALESCE(messages.cache_create_tokens, 0) AS cache_create_tokens, \
                           COALESCE(messages.cache_read_tokens, 0) AS cache_read_tokens, \
                           COALESCE(messages.speed, 'standard') AS speed, \
-                          messages.role AS role \
+                          messages.role AS role, \
+                          COALESCE(messages.timestamp, '') AS timestamp \
                    FROM messages \
                    JOIN sessions ON sessions.id = messages.session_fk \
                    JOIN projects ON projects.id = sessions.project_id \
@@ -910,8 +924,9 @@ fn by_provider_from_messages(
     // `if project_ids:` — an EMPTY list is falsy and silently means "all". That
     // is Python's behaviour and it is unreachable here (the caller 404s first).
     if let Some(ids) = project_ids.filter(|ids| !ids.is_empty()) {
+        // On `messages`' own column, so each monthly table is searched by it.
         sql.push_str(&format!(
-            "AND sessions.project_id IN ({}) ",
+            "AND messages.session_fk IN (SELECT id FROM sessions WHERE project_id IN ({})) ",
             vec!["?"; ids.len()].join(",")
         ));
         for id in ids {
@@ -942,8 +957,9 @@ fn by_provider_from_messages(
         let output: i64 = row.get(4)?;
         let cache_create: i64 = row.get(5)?;
         let cache_read: i64 = row.get(6)?;
-        let speed: Option<String> = row.get(7)?;
+        let speed: String = row.get(7)?;
         let role: Option<String> = row.get(8)?;
+        let timestamp: String = row.get(9)?;
 
         // `prov = r["provider"] or "unknown"` — truthiness, so `""` too.
         let prov = provider
@@ -964,23 +980,12 @@ fn by_provider_from_messages(
         if !buckets[idx].2.contains(&session_id) {
             buckets[idx].2.push(session_id);
         }
-        if role.as_deref() == Some("assistant") && !model.is_empty() {
-            // `provider=prov or "anthropic"` — `prov` is already non-empty by
-            // construction, so the `or` is dead. Ported as written.
-            let cost = engine
-                .compute_cost(
-                    &RawTokens::canonical(input, output, cache_create, cache_read),
-                    &model,
-                    &prov,
-                    speed
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("standard"),
-                    None,
-                )
-                .total_cost;
+        if role.as_deref() == Some("assistant") {
+            let tokens = Tokens::new(input, output, cache_create, cache_read);
             // A `+=` chain, NOT `sum()` — do not compensate.
-            buckets[idx].0 += cost;
+            buckets[idx].0 += engine
+                .compute_cost(&tokens, &model, &speed, &timestamp)
+                .total_cost;
         }
     }
 
@@ -1014,11 +1019,9 @@ async fn get_cost_by_model(
     let path = optional_log_path(&query, &state);
 
     let worker = state.clone();
-    let worker_period = period.clone();
-    let rows =
-        tokio::task::spawn_blocking(move || by_model_rows(&worker, spec, &worker_period, &path))
-            .await
-            .map_err(|err| join_failure(&err))??;
+    let rows = tokio::task::spawn_blocking(move || by_model_rows(&worker, spec, &path))
+        .await
+        .map_err(|err| join_failure(&err))??;
 
     let currency = active_currency_payload(&state.config().currency);
     // `rate` is 1.0 (DIV-052), but the MULTIPLICATION is still performed: it is
@@ -1086,12 +1089,7 @@ struct ModelDayRow {
     message_count: i64,
 }
 
-fn by_model_rows(
-    state: &AppState,
-    spec: &str,
-    period: &str,
-    path: &str,
-) -> Result<Vec<ModelDayRow>, HttpError> {
+fn by_model_rows(state: &AppState, spec: &str, path: &str) -> Result<Vec<ModelDayRow>, HttpError> {
     let scope = parse_period(spec);
     let conn = state.connect().map_err(|err| any_500(&err))?;
     if path.is_empty() {
@@ -1099,77 +1097,33 @@ fn by_model_rows(
             .map_err(sql_500);
     }
     let project_ids = project_ids_for(&conn, path)?;
-    if BY_MODEL_MART_PERIODS.contains(&period)
-        && by_model_mart_eligible(&conn, &project_ids).map_err(sql_500)?
-    {
-        return by_model_from_mart(
-            &conn,
-            &project_ids,
-            iso_day(scope.since.as_ref()).as_deref(),
-            iso_day(scope.until.as_ref()).as_deref(),
-        )
-        .map_err(sql_500);
+    if has_events(&conn, &project_ids).map_err(sql_500)? {
+        return by_model_from_events(&conn, &scope, &project_ids).map_err(sql_500);
     }
     let engine = crate::pricing::engine(&conn, state.package_dir()).map_err(|err| any_500(&err))?;
     by_model_from_messages(&conn, &scope, &engine, &project_ids).map_err(sql_500)
 }
 
-/// `_by_model_mart_eligible` — the two gates, cheapest first.
-fn by_model_mart_eligible(conn: &Connection, project_ids: &[i64]) -> rusqlite::Result<bool> {
-    if project_ids.is_empty() {
-        return Ok(false);
-    }
-    for pid in project_ids {
-        if !mart_has_project_row(conn, *pid)? {
-            return Ok(false);
-        }
-    }
-    let mut stmt = conn.prepare(&format!(
-        "SELECT 1 FROM usage_events WHERE project_id IN ({}) AND cost_source != 'rate_card' LIMIT 1",
-        vec!["?"; project_ids.len()].join(",")
-    ))?;
-    let mut rows = stmt.query(rusqlite::params_from_iter(project_ids.iter()))?;
-    Ok(rows.next()?.is_none())
-}
-
-/// `_build_by_model_rows_from_mart`.
-fn by_model_from_mart(
+/// What the projects cost in the window, by day and model.
+fn by_model_from_events(
     conn: &Connection,
+    scope: &Scope,
     project_ids: &[i64],
-    day_from: Option<&str>,
-    day_to: Option<&str>,
 ) -> rusqlite::Result<Vec<ModelDayRow>> {
-    let mut order: Vec<(String, String)> = Vec::new();
-    let mut rows: Vec<ModelDayRow> = Vec::new();
-    for pid in project_ids {
-        for row in daily_for_project(conn, *pid, day_from, day_to, None)? {
-            let model = row.model.unwrap_or_default();
-            // Mirrors the raw path, which only counts assistant messages
-            // carrying a real model id.
-            if model.is_empty() || model == "N/A" {
-                continue;
-            }
-            let day = row.day.unwrap_or_default();
-            let key = (day.clone(), model.clone());
-            match order.iter().position(|seen| *seen == key) {
-                Some(idx) => {
-                    rows[idx].cost_usd += row.cost_usd;
-                    rows[idx].message_count += row.message_count;
-                }
-                None => {
-                    order.push(key);
-                    rows.push(ModelDayRow {
-                        day,
-                        model,
-                        cost_usd: row.cost_usd,
-                        message_count: row.message_count,
-                    });
-                }
-            }
-        }
-    }
-    sort_by_day(&mut rows);
-    Ok(rows)
+    let (filter, params) = events_in(scope, project_ids);
+    let mut stmt = conn.prepare(&format!(
+        "SELECT day, model, SUM(cost_usd), COUNT(*) FROM usage_events{filter} \
+            AND model NOT IN ('', 'N/A') GROUP BY day, model ORDER BY day, model"
+    ))?;
+    stmt.query_map(rusqlite::params_from_iter(params), |row| {
+        Ok(ModelDayRow {
+            day: row.get(0)?,
+            model: row.get(1)?,
+            cost_usd: row.get(2)?,
+            message_count: row.get(3)?,
+        })
+    })?
+    .collect()
 }
 
 /// `_build_by_model_rows_from_messages` — the project-scoped raw rollup.
@@ -1179,8 +1133,7 @@ fn by_model_from_messages(
     engine: &PricingEngine,
     project_ids: &[i64],
 ) -> rusqlite::Result<Vec<ModelDayRow>> {
-    let mut sql = "SELECT projects.provider AS provider, \
-                          substr(messages.timestamp, 1, 10) AS day, \
+    let mut sql = "SELECT COALESCE(substr(messages.timestamp, 1, 10), '') AS day, \
                           COALESCE(messages.model, '') AS model, \
                           COALESCE(messages.input_tokens, 0) AS input_tokens, \
                           COALESCE(messages.output_tokens, 0) AS output_tokens, \
@@ -1188,15 +1141,12 @@ fn by_model_from_messages(
                           COALESCE(messages.cache_read_tokens, 0) AS cache_read_tokens, \
                           COALESCE(messages.speed, 'standard') AS speed, \
                           messages.role AS role \
-                   FROM messages \
-                   JOIN sessions ON sessions.id = messages.session_fk \
-                   JOIN projects ON projects.id = sessions.project_id \
-                   WHERE 1=1 "
+                   FROM messages WHERE 1=1 "
         .to_owned();
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
     if !project_ids.is_empty() {
         sql.push_str(&format!(
-            "AND sessions.project_id IN ({}) ",
+            "AND messages.session_fk IN (SELECT id FROM sessions WHERE project_id IN ({})) ",
             vec!["?"; project_ids.len()].join(",")
         ));
         for id in project_ids {
@@ -1219,27 +1169,25 @@ fn by_model_from_messages(
     let mut order: Vec<(String, String)> = Vec::new();
     let mut rows: Vec<ModelDayRow> = Vec::new();
     while let Some(row) = sql_rows.next()? {
-        let provider: Option<String> = row.get(0)?;
-        let day: Option<String> = row.get(1)?;
-        let model: String = row.get(2)?;
-        let input: i64 = row.get(3)?;
-        let output: i64 = row.get(4)?;
-        let cache_create: i64 = row.get(5)?;
-        let cache_read: i64 = row.get(6)?;
-        let speed: Option<String> = row.get(7)?;
-        let role: Option<String> = row.get(8)?;
+        let day: String = row.get(0)?;
+        let model: String = row.get(1)?;
+        let input: i64 = row.get(2)?;
+        let output: i64 = row.get(3)?;
+        let cache_create: i64 = row.get(4)?;
+        let cache_read: i64 = row.get(5)?;
+        let speed: String = row.get(6)?;
+        let role: Option<String> = row.get(7)?;
 
         if role.as_deref() != Some("assistant") || model.is_empty() || model == "N/A" {
             continue;
         }
-        let day = day.unwrap_or_default();
         let key = (day.clone(), model.clone());
         let idx = match order.iter().position(|seen| *seen == key) {
             Some(idx) => idx,
             None => {
                 order.push(key);
                 rows.push(ModelDayRow {
-                    day,
+                    day: day.clone(),
                     model: model.clone(),
                     cost_usd: 0.0,
                     message_count: 0,
@@ -1248,20 +1196,9 @@ fn by_model_from_messages(
             }
         };
         rows[idx].message_count += 1;
+        let tokens = Tokens::new(input, output, cache_create, cache_read);
         rows[idx].cost_usd += engine
-            .compute_cost(
-                &RawTokens::canonical(input, output, cache_create, cache_read),
-                &model,
-                provider
-                    .as_deref()
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or("anthropic"),
-                speed
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("standard"),
-                None,
-            )
+            .compute_cost(&tokens, &model, &speed, &day)
             .total_cost;
     }
     sort_by_day(&mut rows);
@@ -1556,13 +1493,62 @@ mod tests {
     }
 
     #[test]
-    fn only_day_aligned_periods_may_reach_the_mart() {
-        // `week` is a rolling instant; truncating it to 10 chars pulls in the
-        // whole boundary day (+8-29%), which is why it is absent here.
-        assert!(BY_MODEL_MART_PERIODS.contains(&"today"));
-        assert!(BY_MODEL_MART_PERIODS.contains(&"month"));
-        assert!(BY_MODEL_MART_PERIODS.contains(&"all"));
-        assert!(!BY_MODEL_MART_PERIODS.contains(&"week"));
+    fn a_projects_costs_are_its_events_inside_the_window() {
+        let conn = Connection::open_in_memory().expect("in-memory");
+        conn.execute_batch(
+            "CREATE TABLE usage_events (id INTEGER PRIMARY KEY, provider TEXT, project_id INTEGER,
+                 session_id TEXT, ts TEXT, day TEXT, model TEXT, cost_usd REAL);
+             INSERT INTO usage_events (provider, project_id, session_id, ts, day, model, cost_usd)
+             VALUES ('Codex', 1, 'a', '2026-07-01T08:00:00+00:00', '2026-07-01', 'm', 1.0),
+                    ('codex', 1, 'a', '2026-07-01T20:00:00+00:00', '2026-07-01', 'm', 2.0),
+                    ('codex', 1, 'b', '2026-07-02T08:00:00+00:00', '2026-07-02', 'm', 4.0),
+                    ('codex', 1, 'b', '2026-07-02T08:00:00+00:00', '2026-07-02', '',  8.0),
+                    ('codex', 2, 'c', '2026-07-02T08:00:00+00:00', '2026-07-02', 'm', 16.0);",
+        )
+        .expect("events");
+        assert!(has_events(&conn, &[1]).expect("query"));
+        assert!(!has_events(&conn, &[3]).expect("query"));
+
+        let days = |since: Option<&str>| {
+            let scope = Scope {
+                since: since.map(str::to_owned),
+                until: None,
+            };
+            let models: Vec<_> = by_model_from_events(&conn, &scope, &[1])
+                .expect("query")
+                .into_iter()
+                .map(|row| (row.day, row.cost_usd, row.message_count))
+                .collect();
+            let agents: Vec<_> = by_provider_from_events(&conn, &scope, &[1])
+                .expect("query")
+                .into_iter()
+                .map(|row| {
+                    (
+                        row.provider,
+                        row.cost_usd,
+                        row.message_count,
+                        row.session_count,
+                    )
+                })
+                .collect();
+            (models, agents)
+        };
+        let day = |day: &str, cost, count| (day.to_owned(), cost, count);
+        assert_eq!(
+            days(None),
+            (
+                vec![day("2026-07-01", 3.0, 2), day("2026-07-02", 4.0, 1)],
+                vec![("codex".to_owned(), 15.0, 4, 2)]
+            )
+        );
+        // A window that starts in the middle of a day counts the rest of it only.
+        assert_eq!(
+            days(Some("2026-07-01T12:00:00+00:00")),
+            (
+                vec![day("2026-07-01", 2.0, 1), day("2026-07-02", 4.0, 1)],
+                vec![("codex".to_owned(), 14.0, 3, 2)]
+            )
+        );
     }
 
     #[test]

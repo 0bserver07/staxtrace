@@ -3,10 +3,9 @@
 //! Qwen logs a Gemini-shaped `usageMetadata` block, and the canonical mapping
 //! is identical to Gemini's. Python keeps it as a *parallel implementation*
 //! rather than reusing `GeminiNormalizer` — the provenance keys differ (Qwen
-//! surfaces `functionCall`, Gemini `finishReason`) and the pricer routing
-//! differs — and this port keeps the same split for the same reason. It is not
-//! the cline/kilocode case: there the two classes are provably one transform
-//! because one inherits the other.
+//! surfaces `functionCall`, Gemini `finishReason`) — and this port keeps the same
+//! split for the same reason. It is not the cline/kilocode case: there the two
+//! classes are provably one transform because one inherits the other.
 //!
 //! One real difference from gemini beyond the keys: Qwen has **no** `tokens`
 //! fallback shape, so an older-format payload falls through to the columns
@@ -57,7 +56,7 @@ impl Normalizer for QwenNormalizer {
             empty if empty.is_empty() => DEFAULT_MODEL.to_string(),
             model => model,
         };
-        let cost_source = ctx.rate_card_or_unknown(&model);
+        let cost_source = ctx.price_source(&model);
 
         Ok(vec![
             self.build_event(

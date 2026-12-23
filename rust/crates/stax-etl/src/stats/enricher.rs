@@ -42,6 +42,7 @@ use stax_adapters::claude::is_request_copy;
 use super::classifier::{INTERRUPT_API, INTERRUPT_PREFIX, RawEntry, TaggedEntry, tag_one};
 use super::pytext::{py_char_prefix, py_lstrip, py_str, py_strip, py_truthy};
 use super::sha256;
+use crate::pricing::{CostBreakdown, PricingEngine, Tokens};
 
 /// How much of each entry to keep. Each level keeps what the one before it does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,15 +137,10 @@ impl TokenBag {
         Value::Object(map)
     }
 
-    /// The canonical token shape `compute_cost` prices.
-    ///
-    /// `reasoning` is deliberately not passed through: Python hands the whole
-    /// `tokens` dict to `compute_cost`, and no pricer reads a key called
-    /// `reasoning` (the OpenAI normalizer looks for `reasoning_output_tokens`,
-    /// a different key on a different shape), so the value cannot move a dollar.
+    /// The four counts that are billed; `reasoning` is a part of `output`.
     #[must_use]
-    pub fn raw(self) -> crate::pricing::RawTokens {
-        crate::pricing::RawTokens::canonical(
+    pub fn billed(self) -> Tokens {
+        Tokens::new(
             self.input,
             self.output,
             self.cache_creation,
@@ -302,17 +298,27 @@ impl Record {
         self.time_rank == 2
     }
 
-    /// The `(model, speed)` tuple every cost collector groups on, as a key.
-    ///
-    /// Only meaningful when [`Record::model_named`]; the collectors all check
-    /// that first.
+    /// A reply of a model the log names. Nothing else costs anything.
     #[must_use]
-    pub fn model_speed_key(&self) -> String {
-        format!(
-            "{}\u{0}{}",
-            super::aggregator::py_dict_key(&self.model),
-            self.speed
-        )
+    pub fn is_reply(&self) -> bool {
+        self.kind == "assistant" && self.model_named
+    }
+
+    /// What the record cost, at its model's price on its day.
+    #[must_use]
+    pub fn cost(&self, engine: &PricingEngine) -> CostBreakdown {
+        self.cost_of(engine, &self.tokens.billed())
+    }
+
+    /// What `tokens` would have cost in this record's place.
+    #[must_use]
+    pub fn cost_of(&self, engine: &PricingEngine, tokens: &Tokens) -> CostBreakdown {
+        match self.model.as_str() {
+            Some(model) if self.is_reply() => {
+                engine.compute_cost(tokens, model, self.speed, &self.timestamp)
+            }
+            _ => CostBreakdown::default(),
+        }
     }
 }
 
@@ -828,15 +834,15 @@ fn reasoning_from(raw: &Value, msg: Option<&serde_json::Map<String, Value>>) -> 
     0
 }
 
-/// `enricher._speed_from`.
+/// The reply's `usage.speed`, as the Claude adapter reads it.
 fn speed_from(msg: Option<&serde_json::Map<String, Value>>) -> &'static str {
-    let priority = msg
+    let fast = msg
         .and_then(|m| m.get("usage"))
         .and_then(Value::as_object)
-        .and_then(|u| u.get("service_tier"))
+        .and_then(|u| u.get("speed"))
         .and_then(Value::as_str)
-        == Some("priority");
-    if priority { "fast" } else { "standard" }
+        == Some("fast");
+    if fast { "fast" } else { "standard" }
 }
 
 /// `determine_kind`'s answer as one of its five names.
@@ -1260,16 +1266,17 @@ mod tests {
     }
 
     #[test]
-    fn speed_is_fast_only_for_the_priority_tier() {
-        let mk = |tier: Value| {
+    fn speed_is_fast_only_in_fast_mode() {
+        let mk = |usage: Value| {
             let ds = build(tag(vec![entry(
-                json!({"type": "assistant", "message": {"usage": {"service_tier": tier}}}),
+                json!({"type": "assistant", "message": {"usage": usage}}),
             )]));
             ds.records[0].speed
         };
-        assert_eq!(mk(json!("priority")), "fast");
-        assert_eq!(mk(json!("standard")), "standard");
-        assert_eq!(mk(Value::Null), "standard");
+        assert_eq!(mk(json!({"speed": "fast"})), "fast");
+        assert_eq!(mk(json!({"speed": "standard"})), "standard");
+        assert_eq!(mk(json!({"speed": null})), "standard");
+        assert_eq!(mk(json!({"service_tier": "priority"})), "standard");
     }
 
     #[test]

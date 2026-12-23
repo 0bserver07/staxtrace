@@ -7,23 +7,8 @@
 //! # What this endpoint actually is
 //!
 //! A rate-card swap. It reads the four token totals a scope really consumed out
-//! of `usage_events`, then reprices *that same token shape* against every entry
-//! in `infra/model_candidates.json` through `compute_cost` — used strictly as a
-//! black box, exactly as `services/whatif.py` says. Nothing here knows a rate.
-//!
-//! # The pricing seam is the whole risk (DIV-056)
-//!
-//! `services/whatif.py` calls `infra.costs.compute_cost`, the module-level
-//! function — and a *running server* has already flipped that function's price
-//! source to the store's `price_book` table in `_lifespan`
-//! (`use_price_book_store` + `prime_price_book_cache`). So the port prices
-//! through [`crate::pricing::engine`], which reads the same table, and never
-//! through a manifest-only engine. A manifest-only port goes **green on an
-//! unprimed store** — the harness home has a populated `price_book`, so the
-//! mistake would be invisible in exactly the situation you would test it in and
-//! silently mispriced everywhere else. Ten candidates against the whole store's
-//! token volume is a large enough lever that a 2% rate difference shows up in
-//! the first byte that differs.
+//! of `usage_events`, then reprices *that same token shape* at today's price of
+//! every entry in `infra/model_candidates.json`.
 //!
 //! # Two Python details that are not typos
 //!
@@ -48,8 +33,7 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use rusqlite::Connection;
 use serde_json::{Map, Value};
-use stax_etl::pricing::RawTokens;
-use stax_etl::pricing::costs::PricingEngine;
+use stax_etl::pricing::{PricingEngine, Tokens, today};
 
 use crate::currency::active_currency_payload;
 use crate::json::{HandlerResult, HttpError, JsonBody, join_failure};
@@ -89,9 +73,9 @@ impl TokenTotals {
         self.input + self.output + self.cache_read + self.cache_create
     }
 
-    /// `as_cost_tokens` — note the key is `cache_creation`, not `cache_create`.
-    fn as_cost_tokens(self) -> RawTokens {
-        RawTokens::canonical(self.input, self.output, self.cache_create, self.cache_read)
+    /// In the order the price table takes them: writes to the cache before reads.
+    fn as_cost_tokens(self) -> Tokens {
+        Tokens::new(self.input, self.output, self.cache_create, self.cache_read)
     }
 }
 
@@ -204,18 +188,11 @@ fn reprice(
     candidates: &[Candidate],
 ) -> Vec<Map<String, Value>> {
     let cost_tokens = totals.as_cost_tokens();
+    let today = today();
     let mut rows: Vec<(f64, Map<String, Value>)> = Vec::with_capacity(candidates.len());
     for candidate in candidates {
-        // `compute_cost(tokens, model, provider=provider)` — `speed="standard"`
-        // and `at_ts=None` are both the declared defaults.
         let cost = engine
-            .compute_cost(
-                &cost_tokens,
-                &candidate.model,
-                &candidate.pricer,
-                "standard",
-                None,
-            )
+            .compute_cost(&cost_tokens, &candidate.model, "standard", &today)
             .total_cost;
         let delta = cost - actual_cost_usd;
         let delta_pct = if actual_cost_usd > 0.0 {
@@ -382,8 +359,7 @@ mod tests {
     }
 
     fn engine() -> PricingEngine {
-        PricingEngine::from_manifest_path(&crate::pricing::manifest_path(&package_dir()))
-            .expect("the checked-in rate card loads")
+        PricingEngine::embedded()
     }
 
     fn candidates() -> Vec<Candidate> {
@@ -403,20 +379,16 @@ mod tests {
 
     #[test]
     fn the_cost_token_shape_swaps_the_last_two_positions() {
-        // `as_cost_tokens` emits `cache_creation` third and `cache_read` fourth
-        // while `TokenTotals` declares them the other way round. Getting it
-        // backwards prices cache writes at read rates and still returns a
-        // perfectly plausible number.
+        // `TokenTotals` declares them the other way round. Getting it backwards
+        // prices cache writes at read rates and still returns a perfectly
+        // plausible number.
         let totals = TokenTotals {
             input: 1,
             output: 2,
             cache_read: 3,
             cache_create: 4,
         };
-        assert_eq!(
-            format!("{:?}", totals.as_cost_tokens()),
-            format!("{:?}", RawTokens::canonical(1, 2, 4, 3))
-        );
+        assert_eq!(totals.as_cost_tokens(), Tokens::new(1, 2, 4, 3));
     }
 
     #[test]

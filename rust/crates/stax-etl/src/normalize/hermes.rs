@@ -45,7 +45,7 @@ impl Normalizer for HermesNormalizer {
             empty if empty.is_empty() => DEFAULT_MODEL.to_string(),
             model => model,
         };
-        let cost_source = ctx.rate_card_or_unknown(&model);
+        let cost_source = ctx.price_source(&model);
 
         Ok(vec![
             self.build_event(

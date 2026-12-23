@@ -38,10 +38,8 @@
 //! * **`iterdir()` is readdir order and the sort that follows is stable,** so
 //!   two CLAUDE.md files that tie on token count come out in filesystem order.
 //!   DIV-115.
-//! * **Pricing goes through the injected engine** (LAW 2). `_tokens_to_usd`
-//!   calls `compute_cost` as a black box at a single representative model, so a
-//!   `default_engine()` here would mis-price by the manifest-vs-price-book gap
-//!   DIV-056 measured at 2%.
+//! * **Waste is priced at one representative model**, [`WASTE_PRICING_MODEL`], at
+//!   today's price.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -49,8 +47,8 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value};
-use stax_etl::pricing::RawTokens;
 use stax_etl::pricing::costs::PricingEngine;
+use stax_etl::pricing::{Tokens, today};
 
 use crate::mart_queries::{self, ToolCountColumn};
 use crate::pyops::char_prefix;
@@ -154,11 +152,6 @@ pub enum WasteKind {
 /// pricing exception so a detector never raises because a rate failed to
 /// resolve; the Rust engine's `compute_cost` is infallible, so that leg is
 /// unreachable here and is not written.
-///
-/// LAW 2: the engine is INJECTED. `default_engine()` in a server path prices
-/// from the in-code manifest while a running server prices from the primed
-/// `price_book` table, and the two disagree by ~2% on a backfilled store
-/// (DIV-056) — a gap no test on an unprimed store can see.
 #[must_use]
 pub fn tokens_to_usd(engine: &PricingEngine, tokens: Option<i64>, kind: WasteKind) -> Option<f64> {
     // `if not tokens or tokens <= 0: return None` — 0 and None both fall out.
@@ -167,12 +160,10 @@ pub fn tokens_to_usd(engine: &PricingEngine, tokens: Option<i64>, kind: WasteKin
         return None;
     }
     let raw = match kind {
-        WasteKind::Input => RawTokens::canonical(tokens, 0, 0, 0),
-        WasteKind::CacheCreation => RawTokens::canonical(0, 0, tokens, 0),
+        WasteKind::Input => Tokens::new(tokens, 0, 0, 0),
+        WasteKind::CacheCreation => Tokens::new(0, 0, tokens, 0),
     };
-    // `compute_cost(token_arg, WASTE_PRICING_MODEL)` — provider defaults to
-    // "anthropic", speed to "standard", at_ts to None.
-    let breakdown = engine.compute_cost(&raw, WASTE_PRICING_MODEL, "anthropic", "standard", None);
+    let breakdown = engine.compute_cost(&raw, WASTE_PRICING_MODEL, "standard", &today());
     Some(round_half_even(breakdown.total_cost, 4))
 }
 
@@ -1814,9 +1805,7 @@ mod tests {
     use super::*;
 
     fn engine() -> PricingEngine {
-        let package = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
-        PricingEngine::from_manifest_path(&crate::pricing::manifest_path(&package))
-            .expect("the shipped manifest")
+        PricingEngine::embedded()
     }
 
     fn empty_roots(dir: &Path) -> FsRoots {

@@ -42,8 +42,8 @@
 //!   watcher and a real `server.lock`, no environment variable involved —
 //!   which is what the injection law wanted all along.
 //! * **DIV-305 — NARROWED at the flip.** The lifespan's watcher now runs (see
-//!   [`resident_watcher`]); its one-shot boot-time catch-up ingest and
-//!   price-book activation remain unported — a store that changed while the
+//!   [`resident_watcher`]); its one-shot boot-time catch-up ingest remains
+//!   unported — a store that changed while the
 //!   server was down is picked up on the file's next change or a manual
 //!   `stax etl backfill`, and the flip's runbook does that catch-up
 //!   explicitly. The **synchronous** half — `db.connect` + `schema.apply` —
@@ -613,7 +613,7 @@ fn boot(
     Ok(Output::ok("\nStopped.\n"))
 }
 
-/// The resident watcher: singleton lock, pricing-primed normalize context,
+/// The resident watcher: singleton lock, normalize context,
 /// then [`stax_etl::ingest::watcher::start_watcher`] over the default adapter
 /// registry. `None` — with the reason on stderr — means "serve HTTP without a
 /// watcher", which is the reference's disposition for every failure here: the

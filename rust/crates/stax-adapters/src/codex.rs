@@ -28,8 +28,7 @@
 //!
 //! Token shape: this adapter emits the *canonical* four slots. OpenAI's raw
 //! shape (cached nested inside input, reasoning separate from output) is
-//! flattened by the one seam shared with `OpenAIPricer.normalize_tokens`
-//! ([`canonicalize_openai_usage`]).
+//! flattened by [`canonicalize_openai_usage`].
 
 use std::path::{Path, PathBuf};
 
@@ -514,8 +513,7 @@ pub struct CanonicalTokens {
     pub cache_read: i64,
 }
 
-/// Flatten OpenAI's raw token shape into the canonical four
-/// (`OpenAIPricer.normalize_tokens`).
+/// Flatten OpenAI's raw token shape into the canonical four.
 ///
 /// OpenAI embeds cached-input tokens *inside* `input_tokens` and bills reasoning
 /// under output, so: subtract `cached_input_tokens` from input (making it match

@@ -62,7 +62,7 @@ use std::time::Duration;
 use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value};
-use stax_etl::pricing::RawTokens;
+use stax_etl::pricing::Tokens;
 use stax_etl::pricing::costs::PricingEngine;
 use stax_etl::stats::aggregator::jf;
 use stax_etl::stats::pydatetime::{PyDateTime, parse_ts};
@@ -390,8 +390,7 @@ pub fn max_sessions_per_project(env: &dyn Fn(&str) -> Option<String>) -> Option<
 ///
 /// `cap` is [`max_sessions_per_project`]'s answer, `now` is the instant
 /// `parse_period` builds its bounds around, `git` is the subprocess seam and
-/// `engine` prices the empty-mart fallback path (LAW 2: never `default_engine`
-/// in a server path — DIV-056 mispriced by 2% through exactly that seam).
+/// `engine` prices the empty-mart fallback path.
 ///
 /// # Errors
 /// SQLite failure, an unknown `period`, or the naive-vs-aware `TypeError` of
@@ -674,7 +673,6 @@ struct MessageSession {
     project_slug: String,
     started_at: String,
     session_fk: i64,
-    provider: String,
 }
 
 /// `_query_sessions_from_messages` — the empty-mart fallback.
@@ -690,7 +688,6 @@ fn query_sessions_from_messages(
     let mut sql = String::from(
         "SELECT s.session_id AS session_id, \
                 p.slug AS project_slug, \
-                p.provider AS provider, \
                 s.first_ts AS started_at, \
                 s.id AS session_fk \
          FROM sessions s \
@@ -730,12 +727,6 @@ fn query_sessions_from_messages(
                     .get::<_, Option<String>>("started_at")?
                     .unwrap_or_default(),
                 session_fk: row.get::<_, Option<i64>>("session_fk")?.unwrap_or_default(),
-                // `sess["provider"] or "anthropic"` — NULL *and* "" both fall
-                // back, which is Python truthiness and not `is None`.
-                provider: row
-                    .get::<_, Option<String>>("provider")?
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| "anthropic".to_owned()),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -745,7 +736,7 @@ fn query_sessions_from_messages(
 
     let mut out = Vec::with_capacity(sessions.len());
     for session in sessions {
-        let cost_usd = estimate_session_cost(conn, session.session_fk, &session.provider, engine)?;
+        let cost_usd = estimate_session_cost(conn, session.session_fk, engine)?;
         out.push(SessionRow {
             session_id: session.session_id,
             project_slug: session.project_slug,
@@ -829,58 +820,28 @@ fn py_str_or_empty(value: &SqlValue) -> String {
     }
 }
 
-/// `_estimate_session_cost` — sum cost across `(model, speed)` groups.
-///
-/// The `GROUP BY model, speed` dimension is load-bearing: without `speed` an
-/// Anthropic priority-tier row prices at 1× instead of 6× and the session's
-/// spend is silently understated. `total += …` is a plain accumulation (LAW 3);
-/// it is not `sum()` and must not be compensated.
+/// What a session cost, from its messages: each day's tokens at the price of the
+/// model and speed they were used with.
 fn estimate_session_cost(
     conn: &Connection,
     session_fk: i64,
-    provider: &str,
     engine: &PricingEngine,
 ) -> rusqlite::Result<f64> {
     let mut stmt = conn.prepare(
-        "SELECT COALESCE(model, '') AS model, \
-                COALESCE(speed, 'standard') AS speed, \
-                SUM(input_tokens) AS inp, \
-                SUM(output_tokens) AS out, \
-                SUM(cache_create_tokens) AS cc, \
-                SUM(cache_read_tokens) AS cr \
+        "SELECT COALESCE(model, ''), COALESCE(speed, ''), \
+                COALESCE(substr(timestamp, 1, 10), '') AS day, \
+                SUM(COALESCE(input_tokens, 0)), SUM(COALESCE(output_tokens, 0)), \
+                SUM(COALESCE(cache_create_tokens, 0)), SUM(COALESCE(cache_read_tokens, 0)) \
          FROM messages WHERE session_fk = ? \
-         GROUP BY model, speed",
+         GROUP BY model, speed, day",
     )?;
-    let rows = stmt
-        .query_map([session_fk], |row| {
-            Ok((
-                row.get::<_, String>("model")?,
-                row.get::<_, Option<String>>("speed")?,
-                row.get::<_, Option<i64>>("inp")?.unwrap_or(0),
-                row.get::<_, Option<i64>>("out")?.unwrap_or(0),
-                row.get::<_, Option<i64>>("cc")?.unwrap_or(0),
-                row.get::<_, Option<i64>>("cr")?.unwrap_or(0),
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
+    let mut rows = stmt.query([session_fk])?;
     let mut total = 0.0_f64;
-    for (model, speed, inp, out, cc, cr) in rows {
-        // `if not model: continue` — the COALESCE'd empty string is skipped.
-        if model.is_empty() {
-            continue;
-        }
-        // `speed = r["speed"] or "standard"` — a second truthiness guard on top
-        // of the COALESCE, because an empty-string `speed` survives the SQL.
-        let speed = speed
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "standard".to_owned());
-        let tokens = RawTokens::canonical(inp, out, cc, cr);
-        // `except Exception: logger.debug(...)` — a pricing failure must not
-        // stall the report. The Rust engine returns a breakdown rather than
-        // raising, so the guard has nothing to catch and no branch is lost.
+    while let Some(row) = rows.next()? {
+        let (model, speed, day): (String, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        let tokens = Tokens::new(row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?);
         total += engine
-            .compute_cost(&tokens, &model, provider, &speed, None)
+            .compute_cost(&tokens, &model, &speed, &day)
             .total_cost;
     }
     Ok(total)

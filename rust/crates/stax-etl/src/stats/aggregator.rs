@@ -31,10 +31,9 @@
 //!
 //! # Injection, not module state
 //!
-//! Python reaches `infra.costs.compute_cost` through module globals. Here the
-//! [`PricingEngine`] is a parameter, per the campaign's `set_var` ban and
-//! findings ledger #5. `provider` is still resolved exactly as Python resolves
-//! it — `ds.records[0].provider`, once, for the whole dataset.
+//! The [`PricingEngine`] is a parameter. Every reply is priced on its own
+//! ([`Record::cost`]): by its model, whichever agent logged it, at the price of
+//! its day.
 //!
 //! # `_safe` and the exceptions this port cannot raise
 //!
@@ -69,7 +68,7 @@ use super::classifier::{INTERRUPT_API, INTERRUPT_PREFIX};
 use super::enricher::{EnrichedDataset, Interaction, Record, TokenBag, ToolRef};
 use super::pydatetime::{local_day, local_hour, parse_ts};
 use super::pytext::{py_char_prefix, py_strip, py_truthy};
-use crate::pricing::{PricingEngine, RawTokens};
+use crate::pricing::{CostBreakdown, PricingEngine, Tokens};
 
 // ── small Python-shaped primitives ──────────────────────────────────────────
 
@@ -296,77 +295,14 @@ pub fn div_062_count() -> u64 {
 
 // ── cost helpers ────────────────────────────────────────────────────────────
 
-/// One `(model, speed)` bucket of accumulated tokens — the shape every cost
-/// collector groups on so the priority/fast multiplier applies only to the
-/// records that used it.
-#[derive(Debug, Clone)]
-struct ModelBucket {
-    model: Value,
-    speed: String,
-    tokens: TokenBag,
-}
-
-impl ModelBucket {
-    fn of(rec: &Record) -> Self {
-        Self {
-            model: rec.model.clone(),
-            speed: rec.speed.to_string(),
-            tokens: TokenBag::default(),
-        }
-    }
-}
-
-/// `compute_cost(dict(tokens), model, provider=…, speed=…)["total_cost"]`.
-fn total_cost(engine: &PricingEngine, bucket: &ModelBucket, provider: &str) -> f64 {
-    engine
-        .compute_cost(
-            &bucket.tokens.raw(),
-            &py_dict_key(&bucket.model),
-            provider,
-            &bucket.speed,
-            None,
-        )
-        .total_cost
-}
-
-/// `sum(compute_cost(...)["total_cost"] for (model, speed), tokens in d.items())`
-/// — an `int` `0` when the map is empty, a `float` otherwise, summed in
-/// insertion order.
-fn sum_bucket_costs(
-    engine: &PricingEngine,
-    buckets: &OrderMap<ModelBucket>,
-    provider: &str,
-) -> PyNum {
+/// What `records` cost together: an `int` `0` without a reply among them, a
+/// `float` otherwise.
+fn cost_of<'a>(records: impl IntoIterator<Item = &'a Record>, engine: &PricingEngine) -> PyNum {
     let mut acc = Neumaier::default();
-    for (_, bucket) in buckets.iter() {
-        acc.add(total_cost(engine, bucket, provider));
+    for r in records.into_iter().filter(|r| r.is_reply()) {
+        acc.add(r.cost(engine).total_cost);
     }
     acc.finish_pynum()
-}
-
-/// `compute_cost({"input": 0, "output": tokens, …}, model, …)["total_cost"]` —
-/// the output-only charge `_RetryCollector` and `_ErrorCostCollector` apply.
-fn output_only_cost(
-    engine: &PricingEngine,
-    tokens: i64,
-    model: &Value,
-    provider: &str,
-    speed: &str,
-) -> f64 {
-    engine
-        .compute_cost(
-            &RawTokens::canonical(0, tokens, 0, 0),
-            &py_dict_key(model),
-            provider,
-            speed,
-            None,
-        )
-        .total_cost
-}
-
-/// `rec.model and rec.model != "N/A"` for an [`Interaction`]'s rolled-up model.
-fn model_named(model: &Value) -> bool {
-    py_truthy(model) && model.as_str() != Some("N/A")
 }
 
 // ── public entry ────────────────────────────────────────────────────────────
@@ -382,10 +318,6 @@ pub fn summarise(
     tz_offset: i64,
     engine: &PricingEngine,
 ) -> Value {
-    // All records in a single dataset come from one project, so they share a
-    // provider. Resolved once, exactly as Python resolves it.
-    let provider: &str = ds.records.first().map_or("anthropic", |r| &*r.provider);
-
     let mut tools_c = ToolsCollector::default();
     let mut models_c = ModelsCollector::default();
     let mut sessions_c = SessionsCollector::default();
@@ -402,9 +334,9 @@ pub fn summarise(
         models_c.ingest(rec);
         sessions_c.ingest(rec);
         errors_c.ingest(rec);
-        cache_c.ingest(rec);
-        sess_cost_c.ingest(rec);
-        tool_cost_c.ingest(rec, engine, provider);
+        cache_c.ingest(rec, engine);
+        sess_cost_c.ingest(rec, engine);
+        tool_cost_c.ingest(rec, engine);
         token_comp_c.ingest(rec);
         sess_eff_c.ingest(rec);
         err_cost_c.ingest(rec);
@@ -414,40 +346,31 @@ pub fn summarise(
     let mut outlier_c = OutlierCollector::default();
     let mut retry_c = RetryCollector::default();
     for ix in &ds.interactions {
-        cmd_cost_c.ingest(ix, ds, engine, provider);
-        outlier_c.ingest(ix, ds, engine, provider);
-        retry_c.ingest(ix, ds, engine, provider);
+        cmd_cost_c.ingest(ix, ds, engine);
+        outlier_c.ingest(ix, ds, engine);
+        retry_c.ingest(ix, ds, engine);
     }
 
     let mut out = Map::new();
-    out.insert(
-        "overview".into(),
-        build_overview(ds, log_dir, engine, provider),
-    );
+    out.insert("overview".into(), build_overview(ds, log_dir, engine));
     out.insert("tools".into(), tools_c.result());
     out.insert("sessions".into(), sessions_c.result());
-    out.insert(
-        "daily_stats".into(),
-        daily(&ds.records, tz_offset, engine, provider),
-    );
+    out.insert("daily_stats".into(), daily(&ds.records, tz_offset, engine));
     out.insert("hourly_pattern".into(), hourly(&ds.records, tz_offset));
     out.insert("errors".into(), errors_c.result(&ds.records));
     out.insert("models".into(), models_c.result());
     out.insert("user_interactions".into(), command_analysis(ds));
-    out.insert("cache".into(), cache_c.result(engine, provider));
+    out.insert("cache".into(), cache_c.result());
     // ── analytics expansion (docs/specs/analytics-expansion.md §1) ──────
-    out.insert(
-        "session_costs".into(),
-        sess_cost_c.result(ds, engine, provider),
-    );
+    out.insert("session_costs".into(), sess_cost_c.result(ds));
     out.insert("command_costs".into(), cmd_cost_c.result());
     out.insert("tool_costs".into(), tool_cost_c.result());
     out.insert("token_composition".into(), token_comp_c.result());
     out.insert("outliers".into(), outlier_c.result());
     out.insert("retry_signals".into(), retry_c.result());
     out.insert("session_efficiency".into(), sess_eff_c.result());
-    out.insert("error_cost".into(), err_cost_c.result(ds, engine, provider));
-    out.insert("trends".into(), trends(ds, engine, provider));
+    out.insert("error_cost".into(), err_cost_c.result(ds, engine));
+    out.insert("trends".into(), trends(ds, engine));
     Value::Object(out)
 }
 
@@ -457,9 +380,9 @@ pub fn summarise(
 /// sections. Reaching it through the full sweep means feeding nine other record
 /// collectors, three interaction collectors and building overview / daily /
 /// hourly / trends, all of it discarded. This runs ONLY
-/// [`SessionCostCollector`], over the same records and interactions and with the
-/// same provider resolution, so the rows it returns are element-for-element what
-/// `summarise(ds, …)["session_costs"]` returns.
+/// [`SessionCostCollector`], over the same records and interactions, so the rows
+/// it returns are element-for-element what `summarise(ds, …)["session_costs"]`
+/// returns.
 ///
 /// # Why this exists now
 ///
@@ -477,25 +400,16 @@ pub fn summarise(
 /// raise here, and an empty dataset already returns an empty array.
 #[must_use]
 pub fn summarise_session_costs(ds: &EnrichedDataset, engine: &PricingEngine) -> Value {
-    // `ds.records[0].provider if ds.records else "anthropic"` — resolved once
-    // for the whole dataset, exactly as `summarise` resolves it.
-    let provider: &str = ds.records.first().map_or("anthropic", |r| &*r.provider);
-
     let mut sess_cost_c = SessionCostCollector::default();
     for rec in &ds.records {
-        sess_cost_c.ingest(rec);
+        sess_cost_c.ingest(rec, engine);
     }
-    sess_cost_c.result(ds, engine, provider)
+    sess_cost_c.result(ds)
 }
 
 // ── overview ────────────────────────────────────────────────────────────────
 
-fn build_overview(
-    ds: &EnrichedDataset,
-    log_dir: &str,
-    engine: &PricingEngine,
-    provider: &str,
-) -> Value {
+fn build_overview(ds: &EnrichedDataset, log_dir: &str, engine: &PricingEngine) -> Value {
     let recs = &ds.records;
     let mut tok = TokenBag::default();
     for r in recs {
@@ -534,10 +448,7 @@ fn build_overview(
     map.insert("sessions".into(), jz(sessions.len()));
     map.insert("message_types".into(), kind_counts.to_json());
     map.insert("total_tokens".into(), tok.to_json());
-    map.insert(
-        "total_cost".into(),
-        aggregate_cost(recs, engine, provider).to_json(),
-    );
+    map.insert("total_cost".into(), cost_of(recs, engine).to_json());
     Value::Object(map)
 }
 
@@ -563,20 +474,6 @@ fn time_bounds(recs: &[Record]) -> Value {
         );
     }
     Value::Object(map)
-}
-
-/// `aggregator._aggregate_cost`.
-fn aggregate_cost(recs: &[Record], engine: &PricingEngine, provider: &str) -> PyNum {
-    let mut by_model: OrderMap<ModelBucket> = OrderMap::new();
-    for r in recs {
-        if r.kind == "assistant" && r.model_named {
-            by_model
-                .entry(&r.model_speed_key(), || ModelBucket::of(r))
-                .tokens
-                .add(&r.tokens);
-        }
-    }
-    sum_bucket_costs(engine, &by_model, provider)
 }
 
 // ── collectors ──────────────────────────────────────────────────────────────
@@ -881,7 +778,7 @@ struct SessionCost {
     msgs: i64,
     errs: i64,
     tokens: TokenBag,
-    by_model: OrderMap<ModelBucket>,
+    cost: f64,
     models: std::collections::BTreeSet<String>,
 }
 
@@ -892,7 +789,7 @@ struct SessionCostCollector {
 }
 
 impl SessionCostCollector {
-    fn ingest(&mut self, r: &Record) {
+    fn ingest(&mut self, r: &Record, engine: &PricingEngine) {
         let s = self.s.entry(&r.session_id, SessionCost::default);
         s.msgs += 1;
         if r.is_error {
@@ -907,16 +804,13 @@ impl SessionCostCollector {
             }
         }
         s.tokens.add(&r.tokens);
-        if r.kind == "assistant" && r.model_named {
+        if r.is_reply() {
             s.models.insert(py_dict_key(&r.model));
-            s.by_model
-                .entry(&r.model_speed_key(), || ModelBucket::of(r))
-                .tokens
-                .add(&r.tokens);
+            s.cost += r.cost(engine).total_cost;
         }
     }
 
-    fn result(&self, ds: &EnrichedDataset, engine: &PricingEngine, provider: &str) -> Value {
+    fn result(&self, ds: &EnrichedDataset) -> Value {
         // `sorted(interactions, key=lambda ix: ix.start_time or "")`, stable.
         let mut order: Vec<usize> = (0..ds.interactions.len()).collect();
         order.sort_by(|&a, &b| {
@@ -941,11 +835,6 @@ impl SessionCostCollector {
             if !s.t0.is_empty() && !s.t1.is_empty() {
                 duration = span_seconds(&s.t0, &s.t1).map_or(0.0, |d| d.max(0.0));
             }
-            // `cost = 0.0` then `+=` — a float even with no priced model.
-            let mut cost = 0.0_f64;
-            for (_, bucket) in s.by_model.iter() {
-                cost += total_cost(engine, bucket, provider);
-            }
             let first = first_prompt.get(sid).cloned().unwrap_or_default();
 
             let mut row = Map::new();
@@ -953,7 +842,7 @@ impl SessionCostCollector {
             row.insert("started_at".into(), Value::String(s.t0.clone()));
             row.insert("ended_at".into(), Value::String(s.t1.clone()));
             row.insert("duration_s".into(), jf(duration));
-            row.insert("cost".into(), jf(cost));
+            row.insert("cost".into(), jf(s.cost));
             row.insert("tokens".into(), s.tokens.to_json());
             row.insert("messages".into(), ji(s.msgs));
             row.insert("commands".into(), ji(cmds_by_session.count(sid)));
@@ -971,7 +860,7 @@ impl SessionCostCollector {
                         .collect::<Vec<_>>(),
                 ),
             );
-            rows.push((PyNum::Float(cost), Value::Object(row)));
+            rows.push((PyNum::Float(s.cost), Value::Object(row)));
         }
         sort_desc_by_num(&mut rows);
         Value::Array(rows.into_iter().map(|(_, v)| v).collect())
@@ -995,15 +884,8 @@ struct CommandCostCollector {
 }
 
 impl CommandCostCollector {
-    fn ingest(
-        &mut self,
-        ix: &Interaction,
-        ds: &EnrichedDataset,
-        engine: &PricingEngine,
-        provider: &str,
-    ) {
+    fn ingest(&mut self, ix: &Interaction, ds: &EnrichedDataset, engine: &PricingEngine) {
         let mut tokens = TokenBag::default();
-        let mut by_model: OrderMap<ModelBucket> = OrderMap::new();
         let mut had_error = false;
         let mut models_used: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for r in chain_records(ix, ds) {
@@ -1011,16 +893,11 @@ impl CommandCostCollector {
                 had_error = true;
             }
             tokens.add(&r.tokens);
-            if r.kind == "assistant" && r.model_named {
+            if r.is_reply() {
                 models_used.insert(py_dict_key(&r.model));
-                by_model
-                    .entry(&r.model_speed_key(), || ModelBucket::of(r))
-                    .tokens
-                    .add(&r.tokens);
             }
         }
-        // `sum(...)` — an `int` 0 when nothing was priced.
-        let cost = sum_bucket_costs(engine, &by_model, provider);
+        let cost = cost_of(chain_records(ix, ds), engine);
 
         let mut row = Map::new();
         row.insert(
@@ -1089,7 +966,7 @@ struct ToolCostCollector {
 }
 
 impl ToolCostCollector {
-    fn ingest(&mut self, r: &Record, engine: &PricingEngine, provider: &str) {
+    fn ingest(&mut self, r: &Record, engine: &PricingEngine) {
         if r.kind != "assistant" || r.tools.is_empty() {
             return;
         }
@@ -1102,18 +979,7 @@ impl ToolCostCollector {
         }
         #[allow(clippy::cast_precision_loss)]
         let share = 1.0 / name_counts.len() as f64;
-        let mut msg_cost = 0.0_f64;
-        if r.model_named {
-            msg_cost = engine
-                .compute_cost(
-                    &r.tokens.raw(),
-                    &py_dict_key(&r.model),
-                    provider,
-                    r.speed,
-                    None,
-                )
-                .total_cost;
-        }
+        let msg_cost = r.cost(engine).total_cost;
         let names: Vec<(String, i64)> = name_counts
             .iter()
             .map(|(n, c)| (n.to_string(), *c))
@@ -1215,19 +1081,13 @@ struct OutlierCollector {
 }
 
 impl OutlierCollector {
-    fn ingest(
-        &mut self,
-        ix: &Interaction,
-        ds: &EnrichedDataset,
-        engine: &PricingEngine,
-        provider: &str,
-    ) {
+    fn ingest(&mut self, ix: &Interaction, ds: &EnrichedDataset, engine: &PricingEngine) {
         let tc = ix.tool_count;
         let steps = ix.assistant_steps;
         if tc <= 20 && steps <= 15 {
             return;
         }
-        let entry = interaction_to_outlier_command(ix, ds, engine, provider);
+        let entry = interaction_to_outlier_command(ix, ds, engine);
         if tc > 20 {
             self.high_tool.push((jz_num(tc), entry.clone()));
         }
@@ -1264,18 +1124,8 @@ fn interaction_to_outlier_command(
     ix: &Interaction,
     ds: &EnrichedDataset,
     engine: &PricingEngine,
-    provider: &str,
 ) -> Value {
-    let mut by_model: OrderMap<ModelBucket> = OrderMap::new();
-    for r in chain_records(ix, ds) {
-        if r.kind == "assistant" && r.model_named {
-            by_model
-                .entry(&r.model_speed_key(), || ModelBucket::of(r))
-                .tokens
-                .add(&r.tokens);
-        }
-    }
-    let cost = sum_bucket_costs(engine, &by_model, provider);
+    let cost = cost_of(chain_records(ix, ds), engine);
     let mut row = Map::new();
     row.insert(
         "interaction_id".into(),
@@ -1303,13 +1153,7 @@ struct RetryCollector {
 }
 
 impl RetryCollector {
-    fn ingest(
-        &mut self,
-        ix: &Interaction,
-        ds: &EnrichedDataset,
-        engine: &PricingEngine,
-        provider: &str,
-    ) {
+    fn ingest(&mut self, ix: &Interaction, ds: &EnrichedDataset, engine: &PricingEngine) {
         // `sorted(list(responses) + list(tool_results), key=lambda r: r.timestamp or "")`
         let mut events: Vec<&Record> = chain_records(ix, ds).collect();
         events.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
@@ -1318,7 +1162,8 @@ impl RetryCollector {
         }
 
         let mut per_tool_flags: OrderMap<Vec<bool>> = OrderMap::new();
-        let mut per_tool_wasted: OrderMap<OrderMap<i64>> = OrderMap::new();
+        // The output tokens of a tool's failed calls, and what they cost.
+        let mut per_tool_wasted: OrderMap<(i64, f64)> = OrderMap::new();
 
         for i in 0..events.len() {
             let r = events[i];
@@ -1326,14 +1171,13 @@ impl RetryCollector {
                 continue;
             }
             let failed = next_record_signals_error(&events, i);
-            let out_tok = r.tokens.output;
             for t in &r.tools {
                 let name = t.name_key();
                 per_tool_flags.entry(&name, Vec::new).push(failed);
                 if failed {
-                    per_tool_wasted
-                        .entry(&name, OrderMap::new)
-                        .incr(r.speed, out_tok);
+                    let (tokens, cost) = per_tool_wasted.entry(&name, Default::default);
+                    *tokens += r.tokens.output;
+                    *cost += r.cost(engine).output_cost;
                 }
             }
         }
@@ -1358,18 +1202,7 @@ impl RetryCollector {
                     run = 0;
                 }
             }
-            let empty = OrderMap::new();
-            let wasted = per_tool_wasted.get(name).unwrap_or(&empty);
-            let wt: i64 = wasted.iter().map(|(_, v)| *v).sum();
-            let mut wc = 0.0_f64;
-            if model_named(&ix.model) && wt != 0 {
-                for (speed, tokens) in wasted.iter() {
-                    if *tokens == 0 {
-                        continue;
-                    }
-                    wc += output_only_cost(engine, *tokens, &ix.model, provider, speed);
-                }
-            }
+            let (wt, wc) = per_tool_wasted.get(name).copied().unwrap_or_default();
             let mut row = Map::new();
             row.insert(
                 "interaction_id".into(),
@@ -1540,7 +1373,7 @@ impl ErrorCostCollector {
         }
     }
 
-    fn result(&self, ds: &EnrichedDataset, engine: &PricingEngine, provider: &str) -> Value {
+    fn result(&self, ds: &EnrichedDataset, engine: &PricingEngine) -> Value {
         let mut errors_by_tool: OrderMap<i64> = OrderMap::new();
         let mut est_retry_tokens = 0_i64;
         let mut est_retry_cost = 0.0_f64;
@@ -1567,10 +1400,9 @@ impl ErrorCostCollector {
                         }
                     }
                 }
-                let (tokens, model, speed) = retry_tokens_and_model(rec, &timeline, idx);
-                if tokens != 0 && model_named(&model) {
-                    est_retry_tokens += tokens;
-                    est_retry_cost += output_only_cost(engine, tokens, &model, provider, &speed);
+                if let Some(reply) = retried_reply(rec, &timeline[idx + 1..]) {
+                    est_retry_tokens += reply.tokens.output;
+                    est_retry_cost += reply.cost(engine).output_cost;
                 }
             }
             if err_count > 0 {
@@ -1582,9 +1414,7 @@ impl ErrorCostCollector {
         let top: Vec<Value> = ranked
             .iter()
             .take(10)
-            .map(|&(_, i)| {
-                interaction_to_outlier_command(&ds.interactions[i], ds, engine, provider)
-            })
+            .map(|&(_, i)| interaction_to_outlier_command(&ds.interactions[i], ds, engine))
             .collect();
 
         let mut map = Map::new();
@@ -1606,28 +1436,13 @@ impl ErrorCostCollector {
     }
 }
 
-/// `_ErrorCostCollector._retry_tokens_and_model`.
-fn retry_tokens_and_model(
-    error_rec: &Record,
-    timeline: &[&Record],
-    idx: usize,
-) -> (i64, Value, String) {
-    if error_rec.kind == "assistant" {
-        let out = error_rec.tokens.output;
-        if out != 0 && error_rec.model_named {
-            return (out, error_rec.model.clone(), error_rec.speed.to_string());
-        }
+/// The reply an error made worthless: the failed one itself if it said anything,
+/// else the one that came after it.
+fn retried_reply<'a>(failed: &'a Record, later: &[&'a Record]) -> Option<&'a Record> {
+    if failed.is_reply() && failed.tokens.output != 0 {
+        return Some(failed);
     }
-    for cand in &timeline[idx + 1..] {
-        if cand.kind == "assistant" && cand.model_named {
-            return (
-                cand.tokens.output,
-                cand.model.clone(),
-                cand.speed.to_string(),
-            );
-        }
-    }
-    (0, Value::String(String::new()), "standard".to_string())
+    later.iter().copied().find(|r| r.is_reply())
 }
 
 // ── cache ───────────────────────────────────────────────────────────────────
@@ -1637,25 +1452,17 @@ fn retry_tokens_and_model(
 const CACHE_COST_BASE_UNIT_SCALE: f64 = 1_000_000.0;
 
 #[derive(Default)]
-struct CacheByModel {
-    model: Value,
-    speed: String,
-    read: i64,
-    created: i64,
-}
-
-#[derive(Default)]
 struct CacheCollector {
     created: i64,
     read: i64,
     w_created: i64,
     w_read: i64,
     asst: i64,
-    cache_by_ms: OrderMap<CacheByModel>,
+    saved_usd: f64,
 }
 
 impl CacheCollector {
-    fn ingest(&mut self, r: &Record) {
+    fn ingest(&mut self, r: &Record, engine: &PricingEngine) {
         if r.kind != "assistant" {
             return;
         }
@@ -1670,21 +1477,14 @@ impl CacheCollector {
             self.w_read += 1;
             self.read += cr;
         }
-        if (cc != 0 || cr != 0) && r.model_named {
-            let b = self
-                .cache_by_ms
-                .entry(&r.model_speed_key(), || CacheByModel {
-                    model: r.model.clone(),
-                    speed: r.speed.to_string(),
-                    read: 0,
-                    created: 0,
-                });
-            b.read += cr;
-            b.created += cc;
+        if cc != 0 || cr != 0 {
+            let cost = r.cost(engine);
+            let uncached = r.cost_of(engine, &Tokens::new(cr + cc, 0, 0, 0));
+            self.saved_usd += uncached.input_cost - cost.cache_read_cost - cost.cache_creation_cost;
         }
     }
 
-    fn result(&self, engine: &PricingEngine, provider: &str) -> Value {
+    fn result(&self) -> Value {
         #[allow(clippy::cast_precision_loss)]
         let hr = if self.asst == 0 {
             PyNum::Int(0)
@@ -1704,7 +1504,7 @@ impl CacheCollector {
             PyNum::Float((self.read as f64 / self.created as f64 - 1.0) * 100.0)
         };
         let saved = self.read - self.created;
-        let cost_saved = self.cost_saved_base_units(engine, provider);
+        let cost_saved = round_py(self.saved_usd * CACHE_COST_BASE_UNIT_SCALE, 2);
 
         let mut map = Map::new();
         map.insert("total_created".into(), ji(self.created));
@@ -1722,35 +1522,6 @@ impl CacheCollector {
         );
         map.insert("cache_roi".into(), round_pynum(roi, 1).to_json());
         Value::Object(map)
-    }
-
-    /// `aggregator.cache_cost_saved_base_units`, over this collector's buckets.
-    fn cost_saved_base_units(&self, engine: &PricingEngine, provider: &str) -> f64 {
-        let mut total_usd = 0.0_f64;
-        for (_, b) in self.cache_by_ms.iter() {
-            if (b.read == 0 && b.created == 0) || !model_named(&b.model) {
-                continue;
-            }
-            let cb = engine.compute_cost(
-                &RawTokens::canonical(b.read + b.created, 0, b.created, b.read),
-                &py_dict_key(&b.model),
-                // `provider or "anthropic"` — the collector always passes the
-                // dataset provider, which is never empty.
-                if provider.is_empty() {
-                    "anthropic"
-                } else {
-                    provider
-                },
-                if b.speed.is_empty() {
-                    "standard"
-                } else {
-                    &b.speed
-                },
-                None,
-            );
-            total_usd += cb.input_cost - cb.cache_read_cost - cb.cache_creation_cost;
-        }
-        round_py(total_usd * CACHE_COST_BASE_UNIT_SCALE, 2)
     }
 }
 
@@ -1770,14 +1541,14 @@ struct DayBucket {
     msgs: i64,
     tokens: TokenBag,
     session_ids: std::collections::HashSet<String>,
-    model_tokens: OrderMap<ModelBucket>,
+    by_model: OrderMap<CostBreakdown>,
     user_cmds: i64,
     int_cmds: i64,
     errs: i64,
     asst: i64,
 }
 
-fn daily(records: &[Record], tz_offset: i64, engine: &PricingEngine, provider: &str) -> Value {
+fn daily(records: &[Record], tz_offset: i64, engine: &PricingEngine) -> Value {
     let mut buckets: OrderMap<DayBucket> = OrderMap::new();
 
     for r in records {
@@ -1793,10 +1564,8 @@ fn daily(records: &[Record], tz_offset: i64, engine: &PricingEngine, provider: &
         if r.kind == "assistant" {
             b.asst += 1;
             if r.model_named {
-                b.model_tokens
-                    .entry(&r.model_speed_key(), || ModelBucket::of(r))
-                    .tokens
-                    .add(&r.tokens);
+                *b.by_model
+                    .entry(&py_dict_key(&r.model), CostBreakdown::default) += r.cost(engine);
             }
         }
         b.tokens.add(&r.tokens);
@@ -1825,13 +1594,6 @@ fn daily(records: &[Record], tz_offset: i64, engine: &PricingEngine, provider: &
 
     let mut out = Map::new();
     for (day, b) in buckets.iter() {
-        // Two-stage merge: price each (model, speed) bucket separately, adding
-        // its total to `day_cost` as it goes (a plain running `+=`, not a
-        // `sum()`), then collapse by model NAME for the public `by_model`
-        // payload. One pass, because Python does both in one loop and the
-        // pricing call is the expensive part.
-        let (day_cost, model_costs) = merge_model_costs(&b.model_tokens, engine, provider);
-
         #[allow(clippy::cast_precision_loss)]
         let ir = if b.user_cmds == 0 {
             PyNum::Int(0)
@@ -1846,8 +1608,9 @@ fn daily(records: &[Record], tz_offset: i64, engine: &PricingEngine, provider: &
         };
 
         let mut cost = Map::new();
-        cost.insert("total".into(), jf(day_cost));
-        cost.insert("by_model".into(), model_costs);
+        let total = b.by_model.iter().map(|(_, cost)| cost.total_cost).sum();
+        cost.insert("total".into(), jf(total));
+        cost.insert("by_model".into(), by_model_json(&b.by_model));
 
         let mut entry = Map::new();
         entry.insert("messages".into(), ji(b.msgs));
@@ -1865,67 +1628,23 @@ fn daily(records: &[Record], tz_offset: i64, engine: &PricingEngine, provider: &
     Value::Object(out)
 }
 
-/// The `by_model` roll-up: price each `(model, speed)` bucket, then sum the
-/// five cost fields per model NAME, in first-appearance order.
-///
-/// Returns `(day_cost, by_model)` — `day_cost` is Python's `day_cost +=
-/// cb["total_cost"]`, accumulated in the same loop and in the same order.
-fn merge_model_costs(
-    model_tokens: &OrderMap<ModelBucket>,
-    engine: &PricingEngine,
-    provider: &str,
-) -> (f64, Value) {
-    let mut day_cost = 0.0_f64;
-    let mut order: Vec<String> = Vec::new();
-    let mut acc: std::collections::HashMap<String, [f64; 5]> = std::collections::HashMap::new();
-    for (_, bucket) in model_tokens.iter() {
-        let cb = engine.compute_cost(
-            &bucket.tokens.raw(),
-            &py_dict_key(&bucket.model),
-            provider,
-            &bucket.speed,
-            None,
-        );
-        day_cost += cb.total_cost;
-        let key = py_dict_key(&bucket.model);
-        let values = [
-            cb.input_cost,
-            cb.output_cost,
-            cb.cache_creation_cost,
-            cb.cache_read_cost,
-            cb.total_cost,
-        ];
-        match acc.get_mut(&key) {
-            None => {
-                order.push(key.clone());
-                acc.insert(key, values);
-            }
-            Some(slot) => {
-                for (s, v) in slot.iter_mut().zip(values) {
-                    *s += v;
-                }
-            }
-        }
-    }
+/// A day's cost per model, in order of first appearance.
+fn by_model_json(costs: &OrderMap<CostBreakdown>) -> Value {
     let mut out = Map::new();
-    for key in order {
-        let values = acc.remove(&key).unwrap_or([0.0; 5]);
+    for (model, cost) in costs.iter() {
         let mut entry = Map::new();
         for (name, value) in [
-            "input_cost",
-            "output_cost",
-            "cache_creation_cost",
-            "cache_read_cost",
-            "total_cost",
-        ]
-        .iter()
-        .zip(values)
-        {
-            entry.insert((*name).to_string(), jf(value));
+            ("input_cost", cost.input_cost),
+            ("output_cost", cost.output_cost),
+            ("cache_creation_cost", cost.cache_creation_cost),
+            ("cache_read_cost", cost.cache_read_cost),
+            ("total_cost", cost.total_cost),
+        ] {
+            entry.insert(name.to_owned(), jf(value));
         }
-        out.insert(key, Value::Object(entry));
+        out.insert(model.to_owned(), Value::Object(entry));
     }
-    (day_cost, Value::Object(out))
+    Value::Object(out)
 }
 
 fn hourly(records: &[Record], tz_offset: i64) -> Value {
@@ -2385,7 +2104,7 @@ fn empty_trends() -> Value {
 ///
 /// `tz_offset` is a parameter in Python and unused there (`noqa: ARG001`), so
 /// it is not taken here.
-fn trends(ds: &EnrichedDataset, engine: &PricingEngine, provider: &str) -> Value {
+fn trends(ds: &EnrichedDataset, engine: &PricingEngine) -> Value {
     let interactions = &ds.interactions;
     let Some(max_stamp) = ds
         .records
@@ -2431,8 +2150,8 @@ fn trends(ds: &EnrichedDataset, engine: &PricingEngine, provider: &str) -> Value
         }
     }
 
-    let cur_m = trend_metrics(&current, ds, engine, provider);
-    let prior_m = trend_metrics(&prior, ds, engine, provider);
+    let cur_m = trend_metrics(&current, ds, engine);
+    let prior_m = trend_metrics(&prior, ds, engine);
 
     let mut delta = Map::new();
     for (k, cur_v) in &cur_m {
@@ -2476,7 +2195,6 @@ fn trend_metrics(
     ixs: &[&Interaction],
     ds: &EnrichedDataset,
     engine: &PricingEngine,
-    provider: &str,
 ) -> Vec<(String, PyNum)> {
     if ixs.is_empty() {
         return vec![
@@ -2493,7 +2211,6 @@ fn trend_metrics(
     let mut total_tools = 0_i64;
     let mut total_tokens = 0_i64;
     for ix in ixs {
-        let mut by_model: OrderMap<ModelBucket> = OrderMap::new();
         for r in chain_records(ix, ds) {
             if r.is_error {
                 total_errors += 1;
@@ -2505,17 +2222,9 @@ fn trend_metrics(
                 + r.tokens.cache_creation
                 + r.tokens.cache_read
                 + r.tokens.reasoning.unwrap_or(0);
-            if r.kind == "assistant" && r.model_named {
-                by_model
-                    .entry(&r.model_speed_key(), || ModelBucket::of(r))
-                    .tokens
-                    .add(&r.tokens);
-            }
+            total_cost_acc += r.cost(engine).total_cost;
         }
         total_tools += ix.tool_count as i64;
-        // `total_cost += sum(...)` — the inner `sum` is an `int` 0 when empty,
-        // and adding it to a float leaves a float.
-        total_cost_acc += sum_bucket_costs(engine, &by_model, provider).as_f64();
     }
     #[allow(clippy::cast_precision_loss)]
     let n = ixs.len() as f64;
@@ -2563,7 +2272,7 @@ mod tests {
     ];
 
     fn engine() -> PricingEngine {
-        PricingEngine::from_manifest(crate::pricing::test_support::sample_manifest())
+        PricingEngine::embedded()
     }
 
     fn dataset(payloads: Vec<Value>) -> EnrichedDataset {
@@ -2883,21 +2592,24 @@ mod tests {
     }
 
     #[test]
-    fn the_shortcut_resolves_the_provider_from_the_first_record() {
-        // Not a parameter and not per-record: `ds.records[0].provider`, once.
-        // An unknown provider prices to nothing, which is the observable proof
-        // that the resolution happened at all.
-        let ds = build_detailed(tag(vec![RawEntry {
+    fn a_reply_costs_what_its_model_does_whichever_agent_logged_it() {
+        let reply = |provider: &str, model: &str| RawEntry {
             payload: json!({"type": "assistant", "timestamp": "2026-03-04T10:00:00+00:00",
-                            "message": {"model": "claude-opus-4-8",
-                                        "usage": {"input_tokens": 1000, "output_tokens": 1000}}}),
+                            "message": {"model": model,
+                                        "usage": {"input_tokens": 1_000_000}}}),
             session_id: "sess-1".into(),
-            provider: "no-such-provider".into(),
-        }]));
-        assert_eq!(
-            summarise_session_costs(&ds, &engine()),
-            summarise(&ds, "", 0, &engine())["session_costs"]
-        );
+            provider: provider.into(),
+        };
+        let cost = |entries| {
+            let ds = build_detailed(tag(entries));
+            let costs = summarise_session_costs(&ds, &engine());
+            assert_eq!(costs, summarise(&ds, "", 0, &engine())["session_costs"]);
+            costs[0]["cost"].as_f64().expect("a cost")
+        };
+        assert!((cost(vec![reply("codex", "claude-opus-4-8")]) - 5.0).abs() < 1e-9);
+        assert!((cost(vec![reply("no-such-agent", "gpt-5")]) - 1.25).abs() < 1e-9);
+        let both = vec![reply("codex", "gpt-5"), reply("claude", "claude-opus-4-8")];
+        assert!((cost(both) - 6.25).abs() < 1e-9);
     }
 
     #[test]

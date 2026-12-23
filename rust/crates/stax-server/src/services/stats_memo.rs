@@ -259,8 +259,8 @@ pub struct StatsRequest<'a> {
 ///
 /// `compute` is the cold path: it is handed the **clamped** offset and must be
 /// `get_project_stats_with(conn, project_ids, tz_offset, engine)`. Passing it in
-/// rather than calling it here keeps the pricing engine — and therefore
-/// DIV-056's price-book seam — in the route module that already owns it.
+/// rather than calling it here keeps the pricing engine in the route module that
+/// already owns it.
 ///
 /// `map_sql` exists because the three callers spell their `500` three different
 /// ways (`any_500`, `sql_500`, an inline `HttpError::new`) and this module is

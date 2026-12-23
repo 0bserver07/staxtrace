@@ -56,9 +56,8 @@
 //! # LAW 7 clearance
 //!
 //! Read-only. The one `SELECT` is a join over `messages`/`sessions`/`projects`,
-//! the signature query reads `sessions`, the pricing engine reads `models.toml`
-//! plus the `price_book` table, and the only mutable state is this module's
-//! in-process memo. Both sidecar rows are safe to execute.
+//! the signature query reads `sessions`, the pricing engine reads the price table,
+//! and the only mutable state is this module's in-process memo. Both sidecar rows are safe to execute.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -231,10 +230,7 @@ fn analyze_forks_cached(
         return Ok(report);
     }
 
-    // LAW 2: the engine is built from the live connection's `price_book`, never
-    // from `default_engine()`'s bare manifest — a silent 2% error (DIV-056) on
-    // the one module whose job is attributing dollars to sidechains. Built here
-    // rather than by the caller so a cache HIT does not pay for it.
+    // Built here rather than by the caller so a cache HIT does not pay for it.
     let engine = crate::pricing::engine(conn, state.package_dir())
         .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
     let report = analyze_forks(conn, Some(scope), project_ids, TOP_N, &engine);
@@ -677,9 +673,6 @@ mod tests {
         )
         .expect("seed");
         drop(conn);
-        // The pricing engine needs the SHIPPED manifest — LAW 2's engine is
-        // built from it plus the store's `price_book`, so `package_dir` cannot
-        // be the scratch dir here the way it can for a route that never prices.
         let package = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
         AppState::new(store, package, Config::default())
     }

@@ -36,7 +36,6 @@ export interface Project {
   first_seen: number
   total_size_mb: number
   file_count: number
-  in_cache: boolean
   url_slug: string
   stats?: ProjectStats | null
   // Multi-provider polish (spec.md §6 Step 5). The backend currently merges
@@ -45,6 +44,11 @@ export interface Project {
   // `"claude,codex"`) when a slug appears under multiple providers. Renders
   // as the "unknown" chip when missing.
   provider?: string
+  // Git worktrees of this project have no row of their own. What was spent in
+  // them is not part of `stats`.
+  worktree_count?: number
+  worktree_sessions?: number
+  worktree_cost?: number
 }
 
 export interface ProjectStats {
@@ -53,9 +57,7 @@ export interface ProjectStats {
   total_cache_read: number
   total_cache_write: number
   total_commands: number
-  avg_tokens_per_command: number
   avg_steps_per_command: number
-  compact_summary_count: number
   first_message_date: string | null
   last_message_date: string | null
   total_cost: number
@@ -69,10 +71,6 @@ export interface ProjectsResponse {
   limit?: number
   offset?: number
   has_more: boolean
-  cache_status: {
-    cached_count: number
-    total_projects: number
-  }
 }
 
 export interface SetProjectResponse {
@@ -513,24 +511,6 @@ export interface Bookmark {
 
 export interface BookmarkListResponse {
   bookmarks: Bookmark[]
-}
-
-// ---------------------------------------------------------------------------
-// Pricing types
-// ---------------------------------------------------------------------------
-
-export interface PricingData {
-  pricing: Record<string, ModelPricing>
-  source: string
-  timestamp: string
-  is_stale: boolean
-}
-
-export interface ModelPricing {
-  input_cost_per_token: number
-  output_cost_per_token: number
-  cache_read_cost_per_token?: number
-  cache_creation_cost_per_token?: number
 }
 
 // ---------------------------------------------------------------------------

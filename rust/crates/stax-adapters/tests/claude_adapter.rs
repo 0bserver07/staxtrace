@@ -211,28 +211,29 @@ fn read_history_skips_malformed_entries() {
 }
 
 #[test]
-fn service_tier_maps_only_priority_to_fast() {
-    // Getting Opus billed at 1× when it should be 6× under-reports spend; the
-    // inverse over-charges every standard record, which is far worse. Only the
-    // documented `priority` value flips the flag.
-    for (tier, expected) in [
-        (r#","service_tier":"priority""#, Speed::Fast),
-        (r#","service_tier":"standard""#, Speed::Standard),
-        (r#","service_tier":null"#, Speed::Standard),
-        (r#","service_tier":"batch""#, Speed::Standard),
+fn only_usage_speed_says_a_reply_ran_in_fast_mode() {
+    for (usage, expected) in [
+        (r#","service_tier":"standard","speed":"fast""#, Speed::Fast),
+        (
+            r#","service_tier":"standard","speed":"standard""#,
+            Speed::Standard,
+        ),
+        (r#","speed":null"#, Speed::Standard),
+        // A capacity commitment, billed at the standard price.
+        (r#","service_tier":"priority""#, Speed::Standard),
         ("", Speed::Standard),
     ] {
-        let home = TempDir::new("claude-tier");
+        let home = TempDir::new("claude-speed");
         home.write(
             ".claude/projects/-a/abc.jsonl",
             &format!(
-                r#"{{"sessionId":"abc","type":"assistant","timestamp":"2026-01-01T00:00:01Z","uuid":"u","message":{{"role":"assistant","model":"claude-opus-4-5","content":[{{"type":"text","text":"hi"}}],"usage":{{"input_tokens":5,"output_tokens":2{tier}}}}}}}
+                r#"{{"sessionId":"abc","type":"assistant","timestamp":"2026-01-01T00:00:01Z","uuid":"u","message":{{"role":"assistant","model":"claude-opus-4-5","content":[{{"type":"text","text":"hi"}}],"usage":{{"input_tokens":5,"output_tokens":2{usage}}}}}}}
 "#
             ),
         );
         let adapter = adapter_for(&home);
         let records = adapter.read(&adapter.enumerate()[0], 0);
-        assert_eq!(records[0].speed, expected, "service_tier {tier:?}");
+        assert_eq!(records[0].speed, expected, "{usage:?}");
     }
 }
 

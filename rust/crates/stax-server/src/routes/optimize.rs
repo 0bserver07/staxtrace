@@ -301,8 +301,6 @@ fn compute_optimize(
     let internal =
         |err: rusqlite::Error| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
 
-    // LAW 2 — the engine is the store's primed `price_book` when there is one,
-    // never `default_engine()`'s bare manifest.
     let engine = crate::pricing::engine(&conn, state.package_dir())
         .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
 
@@ -566,8 +564,7 @@ async fn post_claudemd_preview(State(state): State<AppState>, body: Bytes) -> Ha
 
     let worker = state.clone();
     let preview = tokio::task::spawn_blocking(move || -> Result<Value, HttpError> {
-        // The pricing engine needs the store's price book (LAW 2), which is the
-        // only reason this pure function touches sqlite at all.
+        // The connection is for the pricing engine: the aliases are next to the store.
         let conn = worker
             .connect()
             .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;

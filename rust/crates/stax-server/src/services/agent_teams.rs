@@ -31,11 +31,7 @@
 //!   `datetime.now()`; every timestamp on the wire is a stored `first_ts` /
 //!   `last_ts`. That is why the whole surface can go byte-identical, unlike
 //!   `/api/compare` (DIV-085).
-//! * **`round(total, 4)` over a `+=` chain.** `_session_cost_usd` accumulates
-//!   with `total += …` and is NOT `sum()`, so it must not be Neumaier-
-//!   compensated (law 3). The rounding is `round_py`, the deduped owner.
-//! * **`provider` is never passed to `compute_cost`,** so every session prices
-//!   as `anthropic` regardless of which adapter ingested it. Reproduced; noted.
+//! * **What a session cost is what its events cost**, rounded to 4 places.
 //! * **`text[:300]`** on the first user prompt is CODE POINTS
 //!   ([`crate::pyops::char_prefix`]), not bytes.
 //! * **`agent_role` / `team_name` / `spawned_by_session_id` are matched on
@@ -49,8 +45,6 @@
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Map, Value};
-use stax_etl::pricing::RawTokens;
-use stax_etl::pricing::costs::PricingEngine;
 use stax_etl::stats::aggregator::round_py;
 
 use crate::pyops::{char_prefix, sql_value};
@@ -410,46 +404,6 @@ fn session_first_user_prompt(
     .map(Option::flatten)
 }
 
-/// One `(model, speed)` group from `_session_token_totals`.
-struct TokenTotals {
-    model: String,
-    speed: String,
-    input: i64,
-    output: i64,
-    cache_create: i64,
-    cache_read: i64,
-}
-
-/// `_session_token_totals` — per-`(model, speed)` sums, `<synthetic>` excluded.
-fn session_token_totals(conn: &Connection, session_fk: i64) -> rusqlite::Result<Vec<TokenTotals>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT COALESCE(model, '') AS model, \
-                COALESCE(speed, 'standard') AS speed, \
-                SUM(input_tokens) AS input, \
-                SUM(output_tokens) AS output, \
-                SUM(cache_create_tokens) AS cache_create, \
-                SUM(cache_read_tokens) AS cache_read \
-         FROM messages \
-         WHERE session_fk = ? AND model IS NOT NULL AND model != '' \
-           AND model != '<synthetic>' \
-         GROUP BY model, speed",
-    )?;
-    let rows = stmt
-        .query_map([session_fk], |row| {
-            Ok(TokenTotals {
-                model: row.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                speed: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                // `int(r["input"] or 0)` — a NULL SUM is 0.
-                input: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                output: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                cache_create: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                cache_read: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
-}
-
 /// `_session_dominant_model` — the model on the most assistant messages.
 fn session_dominant_model(conn: &Connection, session_fk: i64) -> rusqlite::Result<Option<String>> {
     conn.query_row(
@@ -464,43 +418,15 @@ fn session_dominant_model(conn: &Connection, session_fk: i64) -> rusqlite::Resul
     .map(Option::flatten)
 }
 
-/// `_session_cost_usd` — `round(total, 4)` over a `+=` chain.
-///
-/// **Law 2**: the engine is `crate::pricing::engine`'s, which carries the
-/// store's `price_book` overlay the running reference primes at startup.
-///
-/// **Law 3**: `total += float(...)` is a plain accumulation. Python's `sum()`
-/// is Neumaier-compensated and this is NOT `sum()`, so compensating here would
-/// be a divergence dressed as an improvement.
-fn session_cost_usd(
-    conn: &Connection,
-    engine: &PricingEngine,
-    session_fk: i64,
-) -> rusqlite::Result<f64> {
-    let mut total = 0.0_f64;
-    for row in session_token_totals(conn, session_fk)? {
-        // `if not r["model"]: continue` — unreachable behind the SQL filter,
-        // ported because removing it is a judgement call about the SQL.
-        if row.model.is_empty() {
-            continue;
-        }
-        // `provider` is NOT passed, so `compute_cost`'s default wins: every
-        // session prices as anthropic whatever adapter produced it.
-        let cost = engine.compute_cost(
-            &RawTokens::canonical(row.input, row.output, row.cache_create, row.cache_read),
-            &row.model,
-            "anthropic",
-            // `speed=r["speed"] or "standard"` — the COALESCE already handled
-            // NULL, this handles the empty string.
-            if row.speed.is_empty() {
-                "standard"
-            } else {
-                &row.speed
-            },
-            None,
-        );
-        total += cost.total_cost;
-    }
+/// What a session cost.
+fn session_cost_usd(conn: &Connection, session_fk: i64) -> rusqlite::Result<f64> {
+    let total = conn
+        .prepare_cached(
+            "SELECT TOTAL(e.cost_usd) FROM sessions s \
+             JOIN usage_events e ON e.session_id = s.session_id AND e.project_id = s.project_id \
+             WHERE s.id = ?",
+        )?
+        .query_row([session_fk], |row| row.get(0))?;
     Ok(round_py(total, 4))
 }
 
@@ -563,7 +489,6 @@ fn indexed_teams_match_project(
 #[allow(clippy::too_many_arguments, reason = "one argument per Python keyword")]
 fn agent_summary_for_session(
     conn: &Connection,
-    engine: &PricingEngine,
     session_fk: i64,
     session_id: String,
     first_ts: Option<String>,
@@ -586,7 +511,7 @@ fn agent_summary_for_session(
         last_ts,
         first_user_prompt: session_first_user_prompt(conn, session_fk)?,
         model: session_dominant_model(conn, session_fk)?,
-        cost_usd: session_cost_usd(conn, engine, session_fk)?,
+        cost_usd: session_cost_usd(conn, session_fk)?,
         spawn_prompt,
         agent_role,
     })
@@ -939,17 +864,16 @@ fn list_team_sessions_scan(
 /// Any SQLite error.
 pub fn build_team_graph(
     conn: &Connection,
-    engine: &PricingEngine,
     lead_session_id: &str,
 ) -> rusqlite::Result<Option<TeamGraph>> {
     if indexed_teams_available(conn) {
-        let graph = build_team_graph_indexed(conn, engine, lead_session_id)?;
+        let graph = build_team_graph_indexed(conn, lead_session_id)?;
         if graph.is_some() {
             return Ok(graph);
         }
         // Fall through — the session may belong to a team ingested before v013.
     }
-    build_team_graph_scan(conn, engine, lead_session_id)
+    build_team_graph_scan(conn, lead_session_id)
 }
 
 /// The `agent_teams` JOIN `projects` row both lookups return.
@@ -997,7 +921,6 @@ struct MemberRow {
 /// `_build_team_graph_indexed`.
 fn build_team_graph_indexed(
     conn: &Connection,
-    engine: &PricingEngine,
     lead_session_id: &str,
 ) -> rusqlite::Result<Option<TeamGraph>> {
     let team_row = match team_row_by(conn, "lead_session_id", lead_session_id)? {
@@ -1089,7 +1012,6 @@ fn build_team_graph_indexed(
             });
         let summary = agent_summary_for_session(
             conn,
-            engine,
             row.id,
             row.session_id.clone(),
             row.first_ts,
@@ -1165,7 +1087,6 @@ struct CandidateRow {
 /// `_build_team_graph_scan` — the `is_sidechain` + `teamName` heuristic.
 fn build_team_graph_scan(
     conn: &Connection,
-    engine: &PricingEngine,
     lead_session_id: &str,
 ) -> rusqlite::Result<Option<TeamGraph>> {
     let lead_row: Option<LeadRow> = conn
@@ -1197,7 +1118,6 @@ fn build_team_graph_scan(
 
     let lead_summary = agent_summary_for_session(
         conn,
-        engine,
         lead_row.id,
         lead_row.session_id.clone(),
         lead_row.first_ts.clone(),
@@ -1247,7 +1167,6 @@ fn build_team_graph_scan(
             .unwrap_or_else(|| candidate.session_id.clone());
         agents.push(agent_summary_for_session(
             conn,
-            engine,
             candidate.id,
             candidate.session_id.clone(),
             candidate.first_ts,
@@ -1332,14 +1251,6 @@ pub fn get_agent_transcript(
 mod tests {
     use super::*;
 
-    /// An EMPTY rate card. Every assertion below is about shape, ordering and
-    /// the `0.0`-vs-`0` float byte, none about a price, so an engine with no
-    /// manifest keeps the fixtures from depending on `models.toml`'s contents.
-    /// The real engine (`crate::pricing::engine`, LAW 2) is wired in the route.
-    fn engine() -> PricingEngine {
-        PricingEngine::from_manifest(stax_etl::pricing::Manifest::default())
-    }
-
     /// A store with the v013 schema and the partitioned `messages` VIEW, which
     /// is what the live store actually presents (`type='view'`, DIV-148).
     fn store() -> Connection {
@@ -1374,6 +1285,9 @@ mod tests {
                  project_id INTEGER NOT NULL REFERENCES projects(id),
                  created_ts TEXT NOT NULL, description TEXT,
                  lead_session_id TEXT, config_json TEXT NOT NULL);
+             CREATE TABLE usage_events (
+                 id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL,
+                 session_id TEXT NOT NULL, cost_usd REAL NOT NULL);
              INSERT INTO projects VALUES (1, 'claude', 'alpha', NULL, 'Alpha', 0.0, 0.0),
                                          (2, 'claude', 'beta',  NULL, 'Beta',  0.0, 0.0);",
         )
@@ -1482,10 +1396,24 @@ mod tests {
     }
 
     #[test]
+    fn a_session_costs_what_its_own_projects_events_cost() {
+        let conn = store();
+        add_session(&conn, 1, 1, "s1", 0);
+        add_session(&conn, 2, 2, "s1", 0);
+        conn.execute_batch(
+            "INSERT INTO usage_events (project_id, session_id, cost_usd)
+             VALUES (1, 's1', 0.5), (1, 's1', 0.25004), (2, 's1', 8.0), (1, 's2', 16.0);",
+        )
+        .expect("events");
+        assert!((session_cost_usd(&conn, 1).expect("query") - 0.75).abs() < f64::EPSILON);
+        assert!((session_cost_usd(&conn, 2).expect("query") - 8.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
     fn a_zero_cost_session_still_renders_a_float() {
         let conn = store();
         add_session(&conn, 1, 1, "s1", 0);
-        let cost = session_cost_usd(&conn, &engine(), 1).expect("query");
+        let cost = session_cost_usd(&conn, 1).expect("query");
         assert!(cost.abs() < f64::EPSILON);
         assert_eq!(
             stax_memory::pyjson::dumps_http(&Value::from(cost)),
@@ -1633,11 +1561,7 @@ mod tests {
     #[test]
     fn an_unknown_session_is_none_on_both_paths() {
         let conn = store();
-        assert!(
-            build_team_graph(&conn, &engine(), "nope")
-                .expect("query")
-                .is_none()
-        );
+        assert!(build_team_graph(&conn, "nope").expect("query").is_none());
     }
 
     #[test]
@@ -1652,7 +1576,7 @@ mod tests {
              INSERT INTO agent_teams VALUES ('crew', 1, 'ts', 'desc', 'lead-1', '{}');",
         )
         .expect("materialise");
-        let graph = build_team_graph(&conn, &engine(), "sub-1")
+        let graph = build_team_graph(&conn, "sub-1")
             .expect("query")
             .expect("resolved");
         assert_eq!(graph.session_id, "lead-1");
@@ -1695,7 +1619,7 @@ mod tests {
              INSERT INTO agent_teams VALUES ('crew', 1, 'ts', NULL, 'ghost-lead', '{}');",
         )
         .expect("materialise");
-        let graph = build_team_graph(&conn, &engine(), "ghost-lead")
+        let graph = build_team_graph(&conn, "ghost-lead")
             .expect("query")
             .expect("graph");
         assert_eq!(graph.lead.session_id, "ghost-lead");
@@ -1722,7 +1646,7 @@ mod tests {
         add_sidechain(&conn, 3, 3, r#"{"teamName":"other","agentId":"bb"}"#);
         add_sidechain(&conn, 4, 4, "{}");
 
-        let graph = build_team_graph(&conn, &engine(), "lead-1")
+        let graph = build_team_graph(&conn, "lead-1")
             .expect("query")
             .expect("graph");
         assert_eq!(graph.team_name, Value::from("crew"));

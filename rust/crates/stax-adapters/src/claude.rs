@@ -551,15 +551,13 @@ fn text_from(msg: Option<&Value>) -> String {
     pieces.join("\n")
 }
 
-/// `service_tier` → the two-value speed enum (`_speed_from`).
+/// `usage.speed` is `"fast"` when the reply ran in fast mode (`/fast`).
 ///
-/// Anthropic documents `standard` / `priority` / `batch`, and the field is
-/// `null` on pre-rollout records. Anything other than `priority` is standard, so
-/// we never *over*-charge: billing standard records at the ~6× Opus priority
-/// rate is a far worse failure than under-reporting a priority one.
+/// `usage.service_tier` says nothing about it: `priority` is a capacity
+/// commitment at the standard price, and fast mode is not sold with one.
 fn speed_from(usage: Option<&Value>) -> Speed {
-    match usage.and_then(|usage| usage.get("service_tier")) {
-        Some(Value::String(tier)) if tier == "priority" => Speed::Fast,
+    match usage.and_then(|usage| usage.get("speed")) {
+        Some(Value::String(speed)) if speed == "fast" => Speed::Fast,
         _ => Speed::Standard,
     }
 }

@@ -131,8 +131,7 @@ fn a_pathological_claude_corpus_parses_identically() {
     // `int("5")` / `int(" 7 ")` / `int(5.9)` / `int(True)` / `int("0x5")` in the
     // usage block, an empty `parentUuid` that stays `""` while an empty `cwd`
     // becomes `None`, a `{"type":"text"}` block with no `text` key that still
-    // costs a newline in the join, and a `service_tier` of `"Priority"` that
-    // must NOT be read as the priority tier.
+    // costs a newline in the join.
     //
     // Deliberately absent: a non-string `text` inside a content block and a
     // non-string `tool_use.name`. Python raises `TypeError` out of `read()` on

@@ -11,62 +11,45 @@
 //! parses two query parameters and calls [`assemble_pricing_health`]. That is
 //! DIV-375's close applied before the fork rather than after it.
 //!
-//! # The two things this report gets wrong-looking on purpose
+//! # A price is not enough
 //!
-//! * **`is_rate_card_model` is membership, not "a rate resolves".** The pricers
-//!   fall back to a default family for unrecognised ids, so `get_model_pricing`
-//!   almost never says `None`; exact rate-card membership is the only honest
-//!   signal, and it is the same test every normalizer uses to stamp
-//!   `cost_source`. `PricingEngine::is_rate_card_model` is that same test.
-//! * **The estimate prices through whatever engine the CALLER built.**
-//!   `server.py`'s lifespan flips `infra.costs` onto the `price_book` table
-//!   before it serves a byte, so over HTTP the `estimated_delta_usd` figures are
-//!   book-priced; `cli.py` never calls `use_price_book_store`, so the CLI verb's
-//!   are manifest-priced. That asymmetry is RS-3-082's seam and it is the
-//!   reference's, not the port's — hence the engine is a parameter here and the
-//!   two callers pass different ones on purpose.
+//! A model newer than the table is priced like the version before it, so "it has
+//! a price" does not mean the price is known. The report keeps the two apart:
+//! `assumed_models` have a price by way of an earlier version, `unpriced_models`
+//! have none.
 
 use rusqlite::Connection;
 use serde_json::{Map, Value};
-use stax_etl::pricing::RawTokens;
 use stax_etl::pricing::costs::PricingEngine;
+use stax_etl::pricing::{Tokens, today};
 // `round_py` is `round(x, n)` and `neumaier_sum` is CPython's `sum()` over
 // floats.
 use stax_etl::stats::aggregator::{neumaier_sum, round_py as round_half_even};
 
 use crate::mart_queries::table_exists;
 
-/// `DEFAULT_STALE_DAYS` — mirrors `PricingService.STALE_THRESHOLD`.
-pub const DEFAULT_STALE_DAYS: i64 = 7;
 /// `DEFAULT_LIMIT` — per-list cap; the full counts stay in `summary`.
 pub const DEFAULT_LIMIT: i64 = 50;
 /// `_BILLABLE_SOURCES`.
 const BILLABLE_SOURCES: [&str; 2] = ["rate_card", "live"];
+/// A model without a price is guessed to cost what this one does.
+const GUESS: &str = "claude-sonnet-4-6";
 // ── the assembler ────────────────────────────────────────────────────────────
 
 /// `assemble_pricing_health` — read-only, and complete even on a cold store.
 ///
 /// # Errors
-/// Any SQLite error from the three sweeps. The freshness probe never errors —
-/// an unreadable or unparseable overlay is the `source: "none"` block.
+/// Any SQLite error from the three sweeps.
 pub fn assemble_pricing_health(
     conn: &Connection,
     engine: &PricingEngine,
-    app_dir: Option<&std::path::Path>,
-    stale_days: i64,
     limit: i64,
 ) -> anyhow::Result<Value> {
-    let freshness = rate_freshness(app_dir, stale_days);
-    let freshness_stale = freshness
-        .get("stale")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-
     if !table_exists(conn, "usage_events")? {
-        return Ok(empty_payload(stale_days, freshness, freshness_stale));
+        return Ok(empty_payload(engine));
     }
 
-    let mut unpriced = unpriced_models(conn, engine)?;
+    let (mut unpriced, mut assumed) = unlisted_models(conn, engine)?;
     let mut unknown = unknown_cost_source(conn, engine)?;
     let violation_rows = unknown_nonzero_cost_rows(conn)?;
     let (total_events, total_cost) = totals(conn)?;
@@ -85,8 +68,8 @@ pub fn assemble_pricing_health(
         })
         .collect();
     // `ok` reflects HARD defects only: no billable row against an unresolvable
-    // model, and no `unknown` row carrying a nonzero cost. A stale overlay and
-    // correctly-stamped exotic models are warnings, not failures.
+    // model, and no `unknown` row carrying a nonzero cost. Correctly-stamped
+    // exotic models are warnings, not failures.
     let ok = billable_unpriced.is_empty() && violation_rows == 0;
     let billable_count = billable_unpriced.len();
 
@@ -129,19 +112,20 @@ pub fn assemble_pricing_health(
         "estimated_unpriced_exposure_usd".to_owned(),
         Value::from(exposure),
     );
-    summary.insert("rate_cache_stale".to_owned(), Value::Bool(freshness_stale));
+    summary.insert("assumed_model_count".to_owned(), Value::from(assumed.len()));
 
     let cap = usize::try_from(limit.max(0)).unwrap_or(usize::MAX);
     unpriced.truncate(cap);
+    assumed.truncate(cap);
     unknown.truncate(cap);
 
     let mut payload = Map::new();
-    payload.insert("stale_days".to_owned(), Value::from(stale_days));
     payload.insert("ok".to_owned(), Value::Bool(ok));
     payload.insert("summary".to_owned(), Value::Object(summary));
     payload.insert("unpriced_models".to_owned(), Value::Array(unpriced));
+    payload.insert("assumed_models".to_owned(), Value::Array(assumed));
     payload.insert("unknown_cost_source".to_owned(), Value::Array(unknown));
-    payload.insert("rate_freshness".to_owned(), freshness);
+    payload.insert("prices".to_owned(), prices(engine));
     Ok(Value::Object(payload))
 }
 
@@ -158,7 +142,16 @@ fn sort_by_negated_delta(rows: &mut [Value]) {
     });
 }
 
-fn empty_payload(stale_days: i64, freshness: Value, stale: bool) -> Value {
+/// The price table this build carries: how many names it knows, and the day it
+/// was last compared with the vendors' own pages.
+fn prices(engine: &PricingEngine) -> Value {
+    serde_json::json!({
+        "models": engine.rate_card(&today()).len(),
+        "checked": engine.checked(),
+    })
+}
+
+fn empty_payload(engine: &PricingEngine) -> Value {
     let mut summary = Map::new();
     summary.insert("total_events".to_owned(), Value::from(0));
     summary.insert("total_cost_usd".to_owned(), Value::from(0.0));
@@ -170,15 +163,15 @@ fn empty_payload(stale_days: i64, freshness: Value, stale: bool) -> Value {
         "estimated_unpriced_exposure_usd".to_owned(),
         Value::from(0.0),
     );
-    summary.insert("rate_cache_stale".to_owned(), Value::Bool(stale));
+    summary.insert("assumed_model_count".to_owned(), Value::from(0));
 
     let mut payload = Map::new();
-    payload.insert("stale_days".to_owned(), Value::from(stale_days));
     payload.insert("ok".to_owned(), Value::Bool(true));
     payload.insert("summary".to_owned(), Value::Object(summary));
     payload.insert("unpriced_models".to_owned(), Value::Array(Vec::new()));
+    payload.insert("assumed_models".to_owned(), Value::Array(Vec::new()));
     payload.insert("unknown_cost_source".to_owned(), Value::Array(Vec::new()));
-    payload.insert("rate_freshness".to_owned(), freshness);
+    payload.insert("prices".to_owned(), prices(engine));
     Value::Object(payload)
 }
 
@@ -201,8 +194,12 @@ struct ModelRollup {
     sources: Option<String>,
 }
 
-/// `_unpriced_models` — distinct `(provider, model)` with no resolvable rate card.
-fn unpriced_models(conn: &Connection, engine: &PricingEngine) -> anyhow::Result<Vec<Value>> {
+/// Every `(provider, model)` the rate card does not list: those without a price,
+/// and those priced like an earlier version of the model.
+fn unlisted_models(
+    conn: &Connection,
+    engine: &PricingEngine,
+) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
     let mut stmt = conn.prepare(
         "SELECT provider, model, \
                 COUNT(*)                  AS events, \
@@ -233,6 +230,7 @@ fn unpriced_models(conn: &Connection, engine: &PricingEngine) -> anyhow::Result<
         .collect::<rusqlite::Result<_>>()?;
 
     let mut out = Vec::new();
+    let mut assumed = Vec::new();
     for row in rows {
         let ModelRollup {
             provider,
@@ -245,10 +243,19 @@ fn unpriced_models(conn: &Connection, engine: &PricingEngine) -> anyhow::Result<
             cost_usd: cost,
             sources,
         } = row;
-        if engine.is_rate_card_model(&model) {
+        if let Some(found) = engine.find(&model) {
+            if !found.same {
+                assumed.push(serde_json::json!({
+                    "provider": provider,
+                    "model": model,
+                    "events": events,
+                    "cost_usd": round_half_even(cost, 6),
+                    "priced_like": found.id,
+                }));
+            }
             continue;
         }
-        let est = engine.estimate_cost(&RawTokens::canonical(it, ot, cct, crt), &model);
+        let est = estimate(engine, &model, &Tokens::new(it, ot, cct, crt));
         // `sorted(s for s in (r["sources"] or "").split(",") if s)` — a plain
         // string sort, and the empty pieces are dropped BEFORE sorting.
         let mut source_list: Vec<String> = sources
@@ -289,7 +296,7 @@ fn unpriced_models(conn: &Connection, engine: &PricingEngine) -> anyhow::Result<
         obj.insert("billable".to_owned(), Value::Bool(billable));
         out.push(Value::Object(obj));
     }
-    Ok(out)
+    Ok((out, assumed))
 }
 
 /// `_unknown_cost_source` — per-model rollup of `cost_source='unknown'` rows.
@@ -335,13 +342,11 @@ fn unknown_cost_source(conn: &Connection, engine: &PricingEngine) -> anyhow::Res
             cache_create_tokens: cct,
             ..
         } = row;
-        // `estimate_cost(...) if model else 0.0` — an empty model id never
-        // reaches the pricer here, unlike in `_unpriced_models` (whose WHERE
-        // clause already excluded it).
+        // No model name, no guess.
         let est = if model.is_empty() {
             0.0
         } else {
-            engine.estimate_cost(&RawTokens::canonical(it, ot, cct, crt), &model)
+            estimate(engine, &model, &Tokens::new(it, ot, cct, crt))
         };
         let mut obj = Map::new();
         obj.insert(
@@ -370,6 +375,14 @@ fn unknown_cost_source(conn: &Connection, engine: &PricingEngine) -> anyhow::Res
     Ok(out)
 }
 
+/// What `tokens` may have cost: `model`'s price if it has one, else a guess.
+fn estimate(engine: &PricingEngine, model: &str, tokens: &Tokens) -> f64 {
+    let model = engine.find(model).map_or(GUESS, |_| model);
+    engine
+        .compute_cost(tokens, model, "standard", &today())
+        .total_cost
+}
+
 /// `round(value, 6) if est > 0 else None` — the gate is on `est`, not `value`.
 fn optional_round(est: f64, value: f64) -> Value {
     if est > 0.0 {
@@ -395,135 +408,6 @@ fn totals(conn: &Connection) -> rusqlite::Result<(i64, f64)> {
     )
 }
 
-// ── the overlay freshness probe ──────────────────────────────────────────────
-
-/// `_rate_freshness` → `PricingService.read_cache_status()` plus two keys.
-///
-/// Key order is `{**status, "stale_days_threshold": …, "stale": …}`, so the five
-/// status keys come first in their own literal order and the two additions land
-/// after. Reads `app_dir()/cache/pricing.json` and **never** fetches or mkdirs —
-/// that is the whole reason `read_cache_status` exists next to `get_pricing`.
-///
-/// One honest caveat, recorded rather than papered over: when the cache file
-/// *does* exist and carries a parseable timestamp, `age_days` is
-/// `(now - cache_time).total_seconds() / 86400`, so the two servers compute it
-/// microseconds apart and the byte comparison of that one float cannot hold.
-/// The harness home ships an empty `cache/`, so the ported leg is the one the
-/// gate exercises; a home with a warm overlay would show this as a
-/// float-in-`age_days` divergence and nothing else.
-fn rate_freshness(app_dir: Option<&std::path::Path>, stale_days: i64) -> Value {
-    let status = read_cache_status(app_dir);
-    let mut out = match status {
-        Value::Object(map) => map,
-        _ => Map::new(),
-    };
-    let is_stale = out.get("is_stale").and_then(Value::as_bool).unwrap_or(true);
-    let age = out.get("age_days").and_then(Value::as_f64);
-    // `stale = age is None or age > stale_days` — strictly greater, and NOT the
-    // same predicate as `is_stale` (which is `>=` against the 7-day constant).
-    let stale = match age {
-        None => true,
-        Some(age) => age > stale_days as f64,
-    };
-    let _ = is_stale;
-    out.insert("stale_days_threshold".to_owned(), Value::from(stale_days));
-    out.insert("stale".to_owned(), Value::Bool(stale));
-    Value::Object(out)
-}
-
-/// `PricingService.STALE_THRESHOLD.days`.
-const STALE_THRESHOLD_DAYS: f64 = 7.0;
-
-/// `PricingService.read_cache_status` — read-only, no network, no mkdir.
-fn read_cache_status(app_dir: Option<&std::path::Path>) -> Value {
-    let empty = || {
-        let mut obj = Map::new();
-        obj.insert("source".to_owned(), Value::from("none"));
-        obj.insert("timestamp".to_owned(), Value::Null);
-        obj.insert("age_days".to_owned(), Value::Null);
-        obj.insert("is_stale".to_owned(), Value::Bool(true));
-        obj.insert("model_count".to_owned(), Value::from(0));
-        Value::Object(obj)
-    };
-    let Some(dir) = app_dir else { return empty() };
-    let cache_file = dir.join("cache").join("pricing.json");
-    let Ok(text) = std::fs::read_to_string(&cache_file) else {
-        return empty();
-    };
-    let Ok(data) = serde_json::from_str::<Value>(&text) else {
-        return empty();
-    };
-
-    let ts = data.get("timestamp").cloned().unwrap_or(Value::Null);
-    // `if ts:` — Python truthiness, so `""`, `0` and `false` all skip the parse.
-    let age_days = if truthy(&ts) {
-        let raw = match &ts {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        parse_age_days(&raw)
-    } else {
-        None
-    };
-    // `is_stale = age_days is None or age_days >= STALE_THRESHOLD.days`.
-    let is_stale = age_days.is_none_or(|age| age >= STALE_THRESHOLD_DAYS);
-    let model_count = match data.get("pricing") {
-        Some(Value::Object(map)) => map.len(),
-        _ => 0,
-    };
-    // `str(data.get("source") or "cache")` — falsy sources become `"cache"`.
-    let source = match data.get("source") {
-        Some(value) if truthy(value) => match value {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        },
-        _ => "cache".to_owned(),
-    };
-
-    let mut obj = Map::new();
-    obj.insert("source".to_owned(), Value::from(source));
-    obj.insert("timestamp".to_owned(), ts);
-    obj.insert(
-        "age_days".to_owned(),
-        age_days.map_or(Value::Null, Value::from),
-    );
-    obj.insert("is_stale".to_owned(), Value::Bool(is_stale));
-    obj.insert("model_count".to_owned(), Value::from(model_count));
-    Value::Object(obj)
-}
-
-/// `(datetime.now(UTC) - fromisoformat(ts.replace("Z", "+00:00"))).total_seconds() / 86400`.
-fn parse_age_days(raw: &str) -> Option<f64> {
-    let normalised = raw.replace('Z', "+00:00");
-    let cache_time = stax_etl::stats::pydatetime::parse_ts(&normalised)?;
-    let now_us = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_micros(),
-    )
-    .ok()?;
-    let now = stax_etl::stats::pydatetime::PyDateTime {
-        wall_us: now_us,
-        offset_s: Some(0),
-    };
-    // A naive cached timestamp against an aware `now` is CPython's `TypeError`,
-    // which `read_cache_status` catches as `age_days = None`.
-    Some(now.sub_total_seconds(cache_time)? / 86400.0)
-}
-
-/// Python truthiness for the shapes a JSON value can take.
-fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-    }
-}
-
 // ── shared numerics ──────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -531,14 +415,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_cold_store_answers_ok_with_the_freshness_block_populated() {
+    fn a_cold_store_is_healthy_and_says_which_prices_it_has() {
         let conn = Connection::open_in_memory().expect("in-memory");
-        let engine = stax_etl::stats::dataset::default_engine().expect("manifest");
-        let payload = assemble_pricing_health(&conn, &engine, None, 7, 50).expect("assembles");
+        let report =
+            assemble_pricing_health(&conn, &PricingEngine::embedded(), 50).expect("assembles");
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["summary"]["total_events"], 0);
+        assert!(report["prices"]["models"].as_u64() > Some(100));
+        let checked = report["prices"]["checked"].as_str().expect("a day");
+        assert_eq!(checked.len(), "2026-12-23".len(), "{checked}");
+    }
+
+    #[test]
+    fn a_model_is_listed_assumed_or_without_a_price() {
+        let conn = Connection::open_in_memory().expect("in-memory");
+        conn.execute_batch(
+            "CREATE TABLE usage_events (provider TEXT, model TEXT, input_tokens INTEGER,
+                 output_tokens INTEGER, cache_read_tokens INTEGER, cache_create_tokens INTEGER,
+                 cost_usd REAL, cost_source TEXT);
+             INSERT INTO usage_events VALUES
+                 ('claude', 'claude-opus-5-6', 1000000, 0, 0, 0, 4.0, 'rate_card'),
+                 ('claude', 'claude-opus-5-99', 1000000, 0, 0, 0, 4.0, 'assumed'),
+                 ('opencode', 'big-pickle', 1000000, 0, 0, 0, 0.0, 'unknown');",
+        )
+        .expect("store");
+        let engine = PricingEngine::embedded();
+        let report = assemble_pricing_health(&conn, &engine, 50).expect("assembles");
+        assert_eq!(report["ok"], true);
         assert_eq!(
-            stax_memory::pyjson::dumps_http(&payload),
-            r#"{"stale_days":7,"ok":true,"summary":{"total_events":0,"total_cost_usd":0.0,"unpriced_model_count":0,"billable_unpriced_model_count":0,"unknown_cost_source_model_count":0,"unknown_nonzero_cost_rows":0,"estimated_unpriced_exposure_usd":0.0,"rate_cache_stale":true},"unpriced_models":[],"unknown_cost_source":[],"rate_freshness":{"source":"none","timestamp":null,"age_days":null,"is_stale":true,"model_count":0,"stale_days_threshold":7,"stale":true}}"#
+            report["assumed_models"],
+            serde_json::json!([{
+                "provider": "claude", "model": "claude-opus-5-99", "events": 1,
+                "cost_usd": 4.0, "priced_like": "claude-opus-5-6",
+            }])
         );
+        assert_eq!(report["unpriced_models"].as_array().map(Vec::len), Some(1));
+        assert_eq!(report["unpriced_models"][0]["model"], "big-pickle");
+        assert_eq!(report["unpriced_models"][0]["estimated_cost_usd"], 3.0);
+        assert_eq!(report["unknown_cost_source"][0]["model"], "big-pickle");
     }
 
     #[test]
@@ -550,19 +464,6 @@ mod tests {
         let cap = usize::try_from(limit.max(0)).unwrap_or(usize::MAX);
         rows.truncate(cap);
         assert!(rows.is_empty());
-    }
-
-    #[test]
-    fn the_stale_flag_uses_the_query_threshold_not_the_seven_day_constant() {
-        // `is_stale` is `>= 7` (the class constant); `stale` is `> stale_days`
-        // (the query param). With `?stale_days=90` a 30-day-old cache is
-        // `is_stale: true, stale: false` — both keys ship, and they disagree.
-        let mut status = Map::new();
-        status.insert("age_days".to_owned(), Value::from(30.0));
-        status.insert("is_stale".to_owned(), Value::Bool(true));
-        let age = status.get("age_days").and_then(Value::as_f64);
-        assert!(age.is_some_and(|a| a > 7.0));
-        assert!(!age.is_some_and(|a| a > 90.0));
     }
 
     #[test]

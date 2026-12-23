@@ -11,7 +11,6 @@ import type {
   TagBrowseResponse,
   BookmarkListResponse,
   Bookmark,
-  PricingData,
   CurrencyInfo,
   CompareResponse,
   CostByProviderResponse,
@@ -369,11 +368,6 @@ export async function reindexQA(): Promise<Record<string, unknown>> {
 
 export async function reindexTags(): Promise<Record<string, unknown>> {
   return fetchJson(`${BASE}/tags/reindex`, { method: 'POST' })
-}
-
-// Pricing
-export async function getPricing(): Promise<PricingData> {
-  return fetchJson(`${BASE}/pricing`)
 }
 
 // ---------------------------------------------------------------------------

@@ -205,11 +205,7 @@ async fn get_agent_team(
     let wanted = session_id.clone();
     let graph = tokio::task::spawn_blocking(move || -> Result<Option<Value>, HttpError> {
         let conn = worker.connect().map_err(|err| any_500(&err))?;
-        // LAW 2 — the store's price book, not `default_engine`.
-        let engine =
-            crate::pricing::engine(&conn, worker.package_dir()).map_err(|err| any_500(&err))?;
-        let graph =
-            service::build_team_graph(&conn, &engine, &wanted).map_err(|err| sql_500(&err))?;
+        let graph = service::build_team_graph(&conn, &wanted).map_err(|err| sql_500(&err))?;
         Ok(graph.map(|graph| graph.to_dict()))
     })
     .await

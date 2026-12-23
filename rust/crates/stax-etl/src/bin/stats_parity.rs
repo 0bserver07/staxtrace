@@ -155,7 +155,7 @@ fn dump(args: &[String]) -> Result<()> {
 
     let conn = open_ro(path)?;
     let ids = resolve_ids(&conn, selector)?;
-    let engine = dataset::default_engine()?;
+    let engine = stax_etl::pricing::PricingEngine::embedded();
 
     let started = std::time::Instant::now();
     // The two halves as the server asks for them, each checked against the pair.
@@ -198,11 +198,6 @@ fn dump(args: &[String]) -> Result<()> {
         meta,
         "div_062_non_dict_tool_input\t{}",
         stax_etl::stats::aggregator::div_062_count()
-    )?;
-    writeln!(
-        meta,
-        "div_064_unparseable_raw_json\t{}",
-        dataset::unparseable_raw_json_count()
     )?;
     let (deep, skipped) = stax_etl::marts::json::deep_counters();
     writeln!(meta, "deep_json_parses\t{deep}")?;

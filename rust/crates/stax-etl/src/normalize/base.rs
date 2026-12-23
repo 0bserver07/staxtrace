@@ -1,46 +1,27 @@
-//! The `Normalizer` contract and the event builder every provider shares —
-//! port of `python-legacy: etl/normalize/base.py`.
+//! The `Normalizer` contract and the event builder every provider shares.
 //!
-//! Cost is computed **once**, here, so the marts read a single number that is
-//! never recomputed. The three seams the Python base class reaches through
-//! module state — the manifest, the alias map, the price book — are a
-//! [`PricingEngine`] the caller injects (findings ledger #5: `set_var` is
-//! `unsafe` in Rust 2024 and this workspace forbids `unsafe`).
-//!
-//! # DIV-016: the CLI/ETL path runs UNPRIMED
-//!
-//! `compute_cost` consults the store-backed price book only when
-//! `model_manifest.use_price_book_store()` has wired one, and the ONLY caller
-//! that wires it is `server.py:154` at startup. `stax etl backfill`
-//! never does, so on the normalize path `_price_book_rates` returns `None` for
-//! every row and the in-code manifest prices everything. That is the seam
-//! DIV-016 names, and [`NormalizeContext::unprimed`] is its Rust spelling: an
-//! engine with no book attached. [`tests::the_normalize_path_prices_unprimed`]
-//! pins both sides — an unprimed engine and a book-primed one — so the day a
-//! caller primes the book on this path, a test says so instead of the dollars
-//! moving quietly.
+//! An event is priced once, here, from the price table the caller hands in, and
+//! the summary tables add the stored numbers up. When the table changes,
+//! [`crate::reprice`] brings the stored events up to date.
 
 use stax_core::queries::pyjson::Value as PyValue;
 
 use super::row::{MsgRow, PyRaise, py_str, str_or, str_or_empty};
-use crate::pricing::{PricingEngine, RawTokens};
+use crate::pricing::{PricingEngine, Tokens};
 
-/// `cost_source` — the spec's four-value enum (`docs/specs/session-schema-v1.md`).
-///
-/// Python validates the string against a frozenset and raises `ValueError` on a
-/// miss; an enum makes that miss unrepresentable, which is the one place this
-/// port is *deliberately* stricter than its original. No shipped normalizer can
-/// reach the raise (every call site passes a module constant), so nothing
-/// observable changes.
+/// `cost_source` — where an event's dollars came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CostSource {
     /// `"live"` — an upstream feed priced this row. No normalizer stamps it.
     Live,
-    /// `"rate_card"` — the model has an exact `RATE_CARD` entry.
+    /// `"rate_card"` — the price table lists the model.
     RateCard,
     /// `"estimated"` — tokens were recovered from text length.
     Estimated,
-    /// `"unknown"` — the model is not in the rate card; cost is forced to `0.0`.
+    /// `"assumed"` — the table does not list the model yet, and it is priced
+    /// like an earlier version of it ([`crate::pricing::lines`]).
+    Assumed,
+    /// `"unknown"` — the model has no price. The event costs `0.0`.
     Unknown,
 }
 
@@ -52,6 +33,7 @@ impl CostSource {
             Self::Live => "live",
             Self::RateCard => "rate_card",
             Self::Estimated => "estimated",
+            Self::Assumed => "assumed",
             Self::Unknown => "unknown",
         }
     }
@@ -80,9 +62,9 @@ pub struct UsageEvent {
     pub ts: String,
     /// `YYYY-MM-DD` derived from [`UsageEvent::ts`].
     pub day: String,
-    /// The model id the row was priced as.
+    /// The model id the source recorded.
     pub model: String,
-    /// `"standard"` or `"fast"` (Anthropic's priority tier).
+    /// `"standard"` or `"fast"` (Claude's fast mode).
     pub speed: String,
     /// Fresh (uncached) input tokens.
     pub input_tokens: i64,
@@ -104,38 +86,17 @@ pub struct UsageEvent {
     pub raw_extras: Option<String>,
 }
 
-/// The injected pricing seam a normalize run reads.
-///
-/// One value, shared by every normalizer in the run — the Python equivalent is
-/// the process-wide module state `infra.costs` reads.
+/// What a normalize run prices with, shared by every normalizer in it.
 #[derive(Debug, Clone)]
 pub struct NormalizeContext {
     engine: PricingEngine,
-    rate_card: std::collections::HashSet<String>,
 }
 
 impl NormalizeContext {
     /// Wrap an engine.
     #[must_use]
     pub fn new(engine: PricingEngine) -> Self {
-        // `RATE_CARD = {mid: get_model_pricing(mid) for mid in _CANONICAL_IDS}`
-        // is built ONCE at import on the Python side and the normalizers only
-        // ever test membership of it. Materialising the key set once here is
-        // the same computation with the same answer; doing it per row would
-        // allocate the whole canonical-id list 383,700 times.
-        let rate_card = engine.manifest().canonical_ids().into_iter().collect();
-        Self { engine, rate_card }
-    }
-
-    /// The state `stax etl backfill` actually runs in: manifest only,
-    /// no alias map, no overlay, **no price book** (DIV-016).
-    ///
-    /// # Errors
-    /// When `data/models.toml` cannot be read or parsed.
-    pub fn unprimed(
-        manifest_path: &std::path::Path,
-    ) -> Result<Self, crate::pricing::manifest::ManifestError> {
-        Ok(Self::new(PricingEngine::from_manifest_path(manifest_path)?))
+        Self { engine }
     }
 
     /// The pricing engine backing this run.
@@ -144,24 +105,13 @@ impl NormalizeContext {
         &self.engine
     }
 
-    /// `model in RATE_CARD` — the membership test that decides `rate_card` vs
-    /// `unknown` in fifteen of the twenty normalizers.
-    ///
-    /// Membership, not "a rate resolves": the pricers fall back to a default
-    /// family for unrecognised ids, so `get_model_pricing` almost never says
-    /// `None`, and exact membership is the only honest "we know this model".
+    /// The label of an event whose tokens are exact.
     #[must_use]
-    pub fn is_rate_card_model(&self, model: &str) -> bool {
-        self.rate_card.contains(model)
-    }
-
-    /// `COST_SOURCE_RATE_CARD if model in RATE_CARD else COST_SOURCE_UNKNOWN`.
-    #[must_use]
-    pub fn rate_card_or_unknown(&self, model: &str) -> CostSource {
-        if self.is_rate_card_model(model) {
-            CostSource::RateCard
-        } else {
-            CostSource::Unknown
+    pub fn price_source(&self, model: &str) -> CostSource {
+        match self.engine.find(model) {
+            Some(found) if found.same => CostSource::RateCard,
+            Some(_) => CostSource::Assumed,
+            None => CostSource::Unknown,
         }
     }
 }
@@ -245,32 +195,9 @@ impl EventSpec {
     }
 }
 
-/// The arguments `_compute_cost_usd` takes — grok overrides the method, so the
-/// shape is public.
-#[derive(Debug, Clone)]
-pub struct CostArgs<'a> {
-    /// Fresh input.
-    pub input_tokens: i64,
-    /// Output.
-    pub output_tokens: i64,
-    /// Cache reads.
-    pub cache_read_tokens: i64,
-    /// Cache writes.
-    pub cache_create_tokens: i64,
-    /// The resolved model id.
-    pub model: &'a str,
-    /// `"standard"` / `"fast"`.
-    pub speed: &'a str,
-    /// The stamp — `unknown` short-circuits to `$0`.
-    pub cost_source: CostSource,
-    /// The event timestamp, for effective-dated rates. Always a string (possibly
-    /// empty), never absent: `_build_event` computes it before calling.
-    pub at_ts: &'a str,
-}
-
 /// Per-provider transform: `messages.row → usage_events.row(s)`.
 pub trait Normalizer {
-    /// The registry key — and the pricer key `_compute_cost_usd` routes through.
+    /// The registry key.
     fn provider_name(&self) -> &'static str;
 
     /// Yield 0..N `usage_events` rows for one `messages` row.
@@ -279,43 +206,6 @@ pub trait Normalizer {
     /// A Python exception escaping a coercion. `backfill` catches it, logs at
     /// DEBUG and drops the row; see [`super::row`].
     fn normalize(&self, ctx: &NormalizeContext, row: &MsgRow) -> Result<Vec<UsageEvent>, PyRaise>;
-
-    /// `Normalizer._compute_cost_usd` — one-shot price lookup; never raises.
-    ///
-    /// `0.0` when the stamp is `unknown` (the caller already decided the model
-    /// is not in the rate card) or the model is empty. Honouring the flag is
-    /// required: an unrecognised id falls through `compute_cost` to the
-    /// Anthropic family heuristic, which returns *non-zero* conservative rates,
-    /// so without this guard an `unknown` row would accrue phantom dollars.
-    fn compute_cost_usd(&self, ctx: &NormalizeContext, args: &CostArgs<'_>) -> f64 {
-        if args.model.is_empty() || args.cost_source == CostSource::Unknown {
-            return 0.0;
-        }
-        let tokens = RawTokens::canonical(
-            args.input_tokens,
-            args.output_tokens,
-            args.cache_create_tokens,
-            args.cache_read_tokens,
-        );
-        // Python wraps this in `except Exception: return 0.0` — "pricing must
-        // never break ingest". Nothing in the Rust chain returns a Result or
-        // panics on data, so the guard has no body to catch; the shape it
-        // guarantees (a float, always) is what survives.
-        ctx.engine()
-            .compute_cost(
-                &tokens,
-                args.model,
-                // `provider=self.provider_name` — the registry key, NOT the
-                // row's provider column. It matters for the Pi/OMP alias: an
-                // `omp` row is normalised by `PiNormalizer`, whose
-                // `provider_name` is `"pi"`, so it prices through Pi's pricer
-                // while the event's `provider` column still reads `"omp"`.
-                self.provider_name(),
-                args.speed,
-                Some(args.at_ts),
-            )
-            .total_cost
-    }
 
     /// `Normalizer._build_event` — assemble one row and price it once.
     fn build_event(&self, ctx: &NormalizeContext, row: &MsgRow, spec: EventSpec) -> UsageEvent {
@@ -334,19 +224,16 @@ pub trait Normalizer {
             .speed
             .unwrap_or_else(|| str_or(row, "speed", "standard"));
 
-        let cost_usd = self.compute_cost_usd(
-            ctx,
-            &CostArgs {
-                input_tokens: spec.input_tokens,
-                output_tokens: spec.output_tokens,
-                cache_read_tokens: spec.cache_read_tokens,
-                cache_create_tokens: spec.cache_create_tokens,
-                model: &model_value,
-                speed: &speed_value,
-                cost_source: spec.cost_source,
-                at_ts: &ts_value,
-            },
+        let tokens = Tokens::new(
+            spec.input_tokens,
+            spec.output_tokens,
+            spec.cache_create_tokens,
+            spec.cache_read_tokens,
         );
+        let cost_usd = ctx
+            .engine()
+            .compute_cost(&tokens, &model_value, &speed_value, &ts_value)
+            .total_cost;
 
         UsageEvent {
             source_message_fk: row.get("id").cloned().unwrap_or(PyValue::Null),
@@ -444,12 +331,7 @@ fn days_in_month(year: u32, month: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::normalize::claude::ClaudeNormalizer;
-    use crate::pricing::price_book::{PriceBook, PriceBookRow, SOURCE_RATE_CARD};
-    use crate::pricing::test_support::{manifest_path, sample_manifest};
-
-    fn ctx() -> NormalizeContext {
-        NormalizeContext::unprimed(&manifest_path()).expect("the checked-in models.toml parses")
-    }
+    use crate::normalize::test_support::ctx;
 
     fn claude_row() -> MsgRow {
         MsgRow::new()
@@ -511,73 +393,6 @@ mod tests {
         assert_eq!(
             filled.raw_extras.as_deref(),
             Some(r#"{"cost": 0.5, "note": "\u00e9"}"#)
-        );
-    }
-
-    #[test]
-    fn an_unknown_stamp_forces_zero_dollars() {
-        let ctx = ctx();
-        let n = ClaudeNormalizer;
-        let event = n.build_event(
-            &ctx,
-            &claude_row(),
-            EventSpec::new(1_000, 500, 0, 0, CostSource::Unknown).model("not-a-real-model"),
-        );
-        assert_eq!(event.cost_usd, 0.0);
-        // …and the same tokens under `rate_card` are NOT zero, which is what
-        // makes the guard load-bearing rather than decorative.
-        let priced = n.build_event(
-            &ctx,
-            &claude_row(),
-            EventSpec::new(1_000, 500, 0, 0, CostSource::RateCard)
-                .model("claude-sonnet-4-5-20250929"),
-        );
-        assert!(priced.cost_usd > 0.0);
-    }
-
-    #[test]
-    fn the_normalize_path_prices_unprimed() {
-        // DIV-016. `etl backfill` never calls `use_price_book_store`; only
-        // `server.py` does. So the normalize pass sees no book, and a book that
-        // disagrees with the manifest must NOT be able to change these dollars.
-        let row = claude_row();
-        let n = ClaudeNormalizer;
-        let spec = || {
-            EventSpec::new(1_000, 500, 0, 0, CostSource::RateCard)
-                .model("claude-sonnet-4-5-20250929")
-        };
-
-        let unprimed = NormalizeContext::unprimed(&manifest_path()).expect("manifest");
-        let from_manifest = n.build_event(&unprimed, &row, spec()).cost_usd;
-
-        // A book that prices the same id at an absurd rate.
-        let book = PriceBook::from_rows(vec![PriceBookRow {
-            provider: "anthropic".to_string(),
-            model: "claude-sonnet-4-5-20250929".to_string(),
-            effective_from: String::new(),
-            effective_until: String::new(),
-            input: 999.0,
-            output: 999.0,
-            cache_write: 999.0,
-            cache_read: 999.0,
-            source: SOURCE_RATE_CARD.to_string(),
-        }]);
-        let primed = NormalizeContext::new(
-            PricingEngine::from_manifest(sample_manifest()).with_price_book(book),
-        );
-        let from_book = n.build_event(&primed, &row, spec()).cost_usd;
-
-        // Both sides pinned: the seam is real (the numbers differ) AND the
-        // normalize path is on the unprimed side of it.
-        assert!(
-            (from_book - from_manifest).abs() > 0.1,
-            "the fixture book must actually disagree, else this proves nothing"
-        );
-        let expected = 1_000.0_f64 * 3.0 / 1_000_000.0 + 500.0_f64 * 15.0 / 1_000_000.0;
-        assert_eq!(
-            from_manifest.to_bits(),
-            expected.to_bits(),
-            "the unprimed path must price from data/models.toml"
         );
     }
 

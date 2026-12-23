@@ -8,13 +8,9 @@
 //! | `_per_slug_from_usage_events` | post-backfill path | private |
 //! | `_per_slug_from_messages` | pre-backfill fallback | private |
 //!
-//! `usage_events.cost_usd` is the source of truth: it was normalised once on
-//! ingest by the live pricer, it already carries the `speed='fast'` priority
-//! multiplier, and it already encodes the 1/N attribution contract the marts
-//! define. This module just sums it. The `messages`-based path exists only for
-//! a store where the ETL backfill has not run — a fresh install — and
-//! re-derives cost from `(input_tokens, output_tokens, model, speed)`, which
-//! mis-prices anything whose model alias canonicalised differently.
+//! `usage_events.cost_usd` is the source of truth, and this module just sums it.
+//! The `messages`-based path exists only for a store where the ETL backfill has
+//! not run — a fresh install — and prices each day's tokens itself.
 //!
 //! # What is load-bearing
 //!
@@ -39,16 +35,12 @@
 //! * **`total_cost` starts at the FLOAT `0.0` and accumulates with `+=`.** Not
 //!   `sum()`, so the accumulation is plain (law 3), and the seed being a float
 //!   means an empty report renders `0.0` rather than `0`.
-//! * **Pricing is injected.** The fallback path takes a `&PricingEngine` built
-//!   by `crate::pricing::engine`, never `default_engine()` — the
-//!   manifest-vs-primed-`price_book` seam is a 2% silent mispricing that no
-//!   test on an unprimed store can catch (law 2 / DIV-056).
 
 use std::collections::HashMap;
 
 use rusqlite::Connection;
 use serde_json::{Map, Value};
-use stax_etl::pricing::RawTokens;
+use stax_etl::pricing::Tokens;
 use stax_etl::pricing::costs::PricingEngine;
 
 use crate::scope::Scope;
@@ -379,15 +371,8 @@ fn per_slug_from_usage_events(
 
 /// `_per_slug_from_messages` — the pre-backfill fallback.
 ///
-/// Recomputes cost from stored token counts through the injected pricer. Two
-/// details a paraphrase would drop:
-///
-/// * `if model:` is truthiness over `COALESCE(messages.model, '')`, so a row
-///   with no model contributes its message COUNT but no cost at all.
-/// * the token dict handed to `compute_cost` has exactly two keys, `input` and
-///   `output`. The cache buckets are absent, not zero — which for the Anthropic
-///   pricer is the same arithmetic, and for a provider whose `normalize_tokens`
-///   branches on key presence would not be.
+/// Each day's tokens at the price of the model and speed they were used with. A
+/// row without a model contributes its message count and no cost.
 fn per_slug_from_messages(
     conn: &Connection,
     provider: Option<&str>,
@@ -403,7 +388,9 @@ fn per_slug_from_messages(
                 SUM(messages.input_tokens) AS input_tokens, \
                 SUM(messages.output_tokens) AS output_tokens, \
                 COUNT(*) AS messages, \
-                COALESCE(messages.speed, 'standard') AS speed \
+                COALESCE(messages.speed, 'standard') AS speed, \
+                SUM(messages.cache_create_tokens) AS cache_create_tokens, \
+                SUM(messages.cache_read_tokens) AS cache_read_tokens \
          FROM messages \
          JOIN sessions ON sessions.id = messages.session_fk \
          JOIN projects ON projects.id = sessions.project_id \
@@ -465,26 +452,20 @@ fn per_slug_from_messages(
     let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
     while let Some(row) = rows.next()? {
         let slug: String = row.get(0)?;
+        let day: Option<String> = row.get(1)?;
         let model: String = row.get(2)?;
-        let input_tokens: Option<i64> = row.get(3)?;
-        let output_tokens: Option<i64> = row.get(4)?;
         let msg_count: i64 = row.get(5)?;
         let speed: String = row.get(6)?;
+        // A sum over nothing but NULLs is NULL.
+        let sum =
+            |column| Ok::<_, rusqlite::Error>(row.get::<_, Option<i64>>(column)?.unwrap_or(0));
+        let tokens = Tokens::new(sum(3)?, sum(4)?, sum(7)?, sum(8)?);
 
         let entry = per_slug.entry(&slug);
         entry.messages += msg_count;
-        // `if model:` — the COALESCE'd empty string is falsy.
-        if !model.is_empty() {
-            let mut tokens = RawTokens::empty();
-            // `input_tokens or 0` — NULL and 0 both become 0.
-            tokens.set("input", input_tokens.unwrap_or(0));
-            tokens.set("output", output_tokens.unwrap_or(0));
-            // `compute_cost(tokens, model, speed=speed)` — provider defaults to
-            // "anthropic" and `at_ts` is not passed.
-            entry.cost += engine
-                .compute_cost(&tokens, &model, "anthropic", &speed, None)
-                .total_cost;
-        }
+        entry.cost += engine
+            .compute_cost(&tokens, &model, &speed, day.as_deref().unwrap_or_default())
+            .total_cost;
     }
 
     // `for slug in per_slug: per_slug[slug]["sessions"] = session_counts.get(slug, 0)`
@@ -524,7 +505,8 @@ mod tests {
              CREATE TABLE messages (
                  id INTEGER PRIMARY KEY, session_fk INTEGER NOT NULL,
                  timestamp TEXT, model TEXT, speed TEXT,
-                 input_tokens INTEGER, output_tokens INTEGER);
+                 input_tokens INTEGER, output_tokens INTEGER,
+                 cache_create_tokens INTEGER, cache_read_tokens INTEGER);
              INSERT INTO projects (id, slug) VALUES (1, 'alpha'), (2, 'beta');
              INSERT INTO sessions (id, project_id) VALUES (10, 1), (11, 1), (20, 2);",
         )
@@ -541,9 +523,7 @@ mod tests {
     }
 
     fn engine() -> PricingEngine {
-        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/data/models.toml");
-        PricingEngine::from_manifest_path(&manifest).expect("the shipped rate card")
+        PricingEngine::embedded()
     }
 
     fn all_time() -> Scope {
