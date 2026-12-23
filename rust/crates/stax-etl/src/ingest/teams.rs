@@ -1221,9 +1221,10 @@ fn build_hints_for_projects(
     for (session_fk, session_id) in sessions {
         let first: Option<String> = conn
             .query_row(
-                "SELECT raw_json, parent_uuid FROM messages WHERE session_fk = ? ORDER BY seq LIMIT 1",
+                // `seq` is read so that SQLite can stop at the first row.
+                "SELECT seq, raw_json FROM messages WHERE session_fk = ? ORDER BY seq LIMIT 1",
                 [session_fk],
-                |row| row.get(0),
+                |row| row.get(1),
             )
             .optional()?
             .flatten();

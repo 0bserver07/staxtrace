@@ -380,16 +380,17 @@ fn is_executable(_path: &Path) -> bool {
 /// `get_session_cwd` — the first non-empty `cwd` recorded in this session's
 /// messages, or `""`.
 fn session_cwd(conn: &Connection, session_id: &str) -> rusqlite::Result<String> {
+    // By the session's own id and with `seq` read, SQLite goes straight to the
+    // first such message. Joined to `sessions`, it read every message there is.
     conn.query_row(
-        "SELECT json_extract(m.raw_json, '$.cwd') AS cwd \
-         FROM messages m \
-         JOIN sessions s ON s.id = m.session_fk \
-         WHERE s.session_id = ? \
-           AND json_extract(m.raw_json, '$.cwd') IS NOT NULL \
-           AND json_extract(m.raw_json, '$.cwd') != '' \
-         ORDER BY m.seq LIMIT 1",
+        "SELECT seq, json_extract(raw_json, '$.cwd') AS cwd \
+         FROM messages \
+         WHERE session_fk = (SELECT id FROM sessions WHERE session_id = ? LIMIT 1) \
+           AND json_extract(raw_json, '$.cwd') IS NOT NULL \
+           AND json_extract(raw_json, '$.cwd') != '' \
+         ORDER BY seq LIMIT 1",
         [session_id],
-        |row| row.get::<_, Option<String>>(0),
+        |row| row.get::<_, Option<String>>(1),
     )
     .map(Option::unwrap_or_default)
     .or_else(|err| match err {

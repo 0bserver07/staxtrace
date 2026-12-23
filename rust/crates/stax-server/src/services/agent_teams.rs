@@ -369,9 +369,10 @@ fn session_first_message_raw(
     session_fk: i64,
 ) -> rusqlite::Result<Option<String>> {
     conn.query_row(
-        "SELECT raw_json FROM messages WHERE session_fk = ? ORDER BY seq LIMIT 1",
+        // `seq` is read so that SQLite can stop at the first row.
+        "SELECT seq, raw_json FROM messages WHERE session_fk = ? ORDER BY seq LIMIT 1",
         [session_fk],
-        |row| row.get::<_, Option<String>>(0),
+        |row| row.get::<_, Option<String>>(1),
     )
     .optional()
     // `row["raw_json"] if row else None` — a row whose blob is NULL is still a
@@ -386,7 +387,8 @@ fn session_first_user_prompt(
     session_fk: i64,
 ) -> rusqlite::Result<Option<String>> {
     conn.query_row(
-        "SELECT content_text FROM messages \
+        // `seq` is read so that SQLite can stop at the first row.
+        "SELECT seq, content_text FROM messages \
          WHERE session_fk = ? AND role = 'user' \
            AND content_text IS NOT NULL AND content_text != '' \
          ORDER BY seq LIMIT 1",
@@ -395,7 +397,7 @@ fn session_first_user_prompt(
             // `text[:300] if isinstance(text, str) else None` — a cell whose
             // STORAGE CLASS is not TEXT is `None`, even though it passed the
             // `!= ''` filter (SQLite orders every INTEGER below every TEXT).
-            Ok(match row.get_ref(0)? {
+            Ok(match row.get_ref(1)? {
                 ValueRef::Text(bytes) => Some(char_prefix(
                     &String::from_utf8_lossy(bytes),
                     PROMPT_PREVIEW_CHARS,
