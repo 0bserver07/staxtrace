@@ -2,7 +2,7 @@
   "schema": "staxtrace.memory/1",
   "command": "file",
   "query": {
-    "path": "/Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py",
+    "path": "/Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py",
     "project": null,
     "since": null,
     "limit": 2
@@ -10,8 +10,8 @@
   "results": [
     {
       "session_id": "686ec6c1-7d6e-45c8-8635-077f9dc83b48",
-      "project_slug": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
-      "project_path": "/Users/yadkonrad/dev/dev/year26/jan26/StackUnderflow",
+      "project_slug": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
+      "project_path": "/Users/developer/dev/dev/year26/jan26/StackUnderflow",
       "provider": "claude",
       "first_ts": "2026-04-16T01:21:23.388Z",
       "last_ts": "2026-04-16T01:21:23.388Z",
@@ -21,9 +21,9 @@
       "kind": "touched"
     },
     {
-      "session_id": "019d8e06-9b40-7bd1-bc9a-bce99bca0282",
-      "project_slug": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
-      "project_path": "/Users/yadkonrad/dev/dev/year26/jan26/StackUnderflow",
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "project_slug": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
+      "project_path": "/Users/developer/dev/dev/year26/jan26/StackUnderflow",
       "provider": "codex",
       "first_ts": "2026-04-14T22:06:09.677Z",
       "last_ts": "2026-04-14T22:06:09.677Z",
@@ -38,7 +38,7 @@
   "budget": 2000,
   "truncated": false,
   "risk": {
-    "path": "/Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py",
+    "path": "/Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py",
     "since": null,
     "total_sessions": 4,
     "reverted": 0,

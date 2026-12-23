@@ -90,7 +90,7 @@ From the durable roadmap in the project memory dir (`roadmap.md`, dated
 
 ---
 
-## 4. Measured performance (tmos-hq, 2026-07-29)
+## 4. Measured performance (user-hq, 2026-07-29)
 
 Against the real store: 348,452 messages / 3,396 sessions / 305 projects /
 208,905 usage_events. Server bound to the tailnet IP on port 8095.
@@ -183,7 +183,7 @@ Pipeline discoveries (listed, not fixed — future candidates):
 - The 91 uncovered projects contain **zero priced messages** (scoped
   provider×model cross-tab returns 0 rows) — the old full scan bought
   literally nothing.
-- tmos-hq: the two hook latency-budget tests
+- user-hq: the two hook latency-budget tests
   (`test_handlers.py::TestLatencyBudget`) are bimodal under IO load / cold
   caches — 618–1012ms p99 cold vs <50ms warm, reproduced on pre-change HEAD.
   Environment floor on this box, like the git-2.25.1 worktree pair.
@@ -320,14 +320,14 @@ COST-6 (near-dead 12s global fallback), COST-7 (dormant blocking FX fetch).
 
 ## 6. Environment notes
 
-- Dev now also runs on **tmos-hq** at
-  `/media/tmos-bumblebe/dev_dev/year26/jul26/StackUnderflow`, dataset symlinked
+- Dev now also runs on **user-hq** at
+  `/media/user-datadisk/dev_dev/year26/jul26/StackUnderflow`, dataset symlinked
   from `~/.stackunderflow` to the media volume.
 - That box needs **git ≥ 2.28** to pass the full suite — `init.defaultBranch`
   didn't exist before it, so 2 `test_worktrees.py` tests fail on Ubuntu 20.04's
   git 2.25.1. Currently 4135 passed / 2 failed / 13 skipped.
 - History there is filed under the **old** `jan26` slug; pass
-  `--project '-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow'` to reach it.
+  `--project '-Users-developer-dev-dev-year26-jan26-StackUnderflow'` to reach it.
 - Project `.claude/settings.json` hooks run bare `stackunderflow hooks run …` —
   measured 2026-07-29: they DO fire on this box (the earlier "won't fire on
   Linux" note was wrong), resolving to a **global** install at

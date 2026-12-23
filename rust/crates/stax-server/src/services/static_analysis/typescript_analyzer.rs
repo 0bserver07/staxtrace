@@ -148,7 +148,8 @@ fn run_captured(mut cmd: Command) -> Run {
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .current_dir(super::NEUTRAL_CWD);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => return Run::Failed(e),

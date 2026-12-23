@@ -80,9 +80,13 @@ pub struct SyncJsonArgs {
     pub as_json: bool,
 }
 
-/// `_SYNC_INSTALL_HINT`.
-const SYNC_INSTALL_HINT: &str = "  This command needs optional dependencies that aren't installed.\n\
-                                 \x20 Install them with:  pip install 'stackunderflow[sync]'";
+/// `_SYNC_INSTALL_HINT`, rewritten for the binary.
+///
+/// The Python reference said `pip install 'stackunderflow[sync]'`. That never
+/// helped a Rust build (the missing piece is an S3 client this binary does not
+/// carry), and this project publishes nothing on PyPI.
+const SYNC_INSTALL_HINT: &str = "  This build syncs only to ssh:// destinations (it has no S3 client).\n\
+                                 \x20 Point sync at ssh://host/path instead: see `stax sync init --help`.";
 
 /// `_sync_missing_deps(need_bucket=…, bucket_url=…)`.
 ///
@@ -385,8 +389,16 @@ fn print_init_banner(
         "  Save the key below in your password manager NOW. To read this data on\n  \
          another device, copy the SAME key there — devices must share one key.\n"
     );
-    println!("  Key (store securely — shown once):");
-    println!("    {}", identity.secret);
+    // L13 of the 2026-11-13 review: when an agent (or a log) captures this
+    // output, a printed key is copied into a transcript, then the store, its
+    // backups and the model provider. Only a terminal gets the key itself.
+    if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        println!("  Key (store securely — shown once):");
+        println!("    {}", identity.secret);
+    } else {
+        println!("  Key: not printed, because this output is not a terminal. It is in the");
+        println!("  key file below; copy it into your password manager from there.");
+    }
     println!();
     println!("  Fingerprint: {}", identity.fingerprint);
     println!("  Device:      {device_uuid}");
@@ -406,8 +418,12 @@ mod tests {
     fn the_install_hint_is_two_lines_with_the_references_indentation() {
         assert_eq!(
             SYNC_INSTALL_HINT,
-            "  This command needs optional dependencies that aren't installed.\n  \
-             Install them with:  pip install 'stackunderflow[sync]'"
+            "  This build syncs only to ssh:// destinations (it has no S3 client).\n  \
+             Point sync at ssh://host/path instead: see `stax sync init --help`."
+        );
+        assert!(
+            !SYNC_INSTALL_HINT.contains("pip install"),
+            "never point users at a PyPI name we do not hold"
         );
     }
 

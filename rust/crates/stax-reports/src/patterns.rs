@@ -781,6 +781,18 @@ fn project_filter(column: &str, project_ids: Option<&[i64]>) -> String {
     }
 }
 
+/// [`project_filter`] for `messages m`. That is a view over monthly tables, and
+/// only a filter on its own column keeps SQLite from reading all of them.
+fn session_filter(project_ids: Option<&[i64]>) -> String {
+    match project_ids.filter(|ids| !ids.is_empty()) {
+        None => String::new(),
+        Some(ids) => format!(
+            "AND m.session_fk IN (SELECT id FROM sessions WHERE project_id IN ({})) ",
+            vec!["?"; ids.len()].join(",")
+        ),
+    }
+}
+
 fn project_params(project_ids: Option<&[i64]>) -> Vec<i64> {
     project_ids
         .filter(|ids| !ids.is_empty())
@@ -868,7 +880,7 @@ fn load_error_rows(
            AND (m.raw_json LIKE '%\"is_error\": true%' \
                 OR m.raw_json LIKE '%\"is_error\":true%') {}\
          ORDER BY s.session_id, m.seq LIMIT ?",
-        project_filter("s.project_id", project_ids)
+        session_filter(project_ids)
     );
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(since_iso.to_owned())];
     for id in project_params(project_ids) {
@@ -916,7 +928,7 @@ fn load_interruptions(
          WHERE m.timestamp >= ? \
            AND (m.content_text LIKE ? OR m.content_text LIKE ?) {}\
          GROUP BY s.session_id",
-        project_filter("s.project_id", project_ids)
+        session_filter(project_ids)
     );
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![
         Box::new(since_iso.to_owned()),

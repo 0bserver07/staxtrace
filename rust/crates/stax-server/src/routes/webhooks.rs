@@ -68,12 +68,13 @@ use stax_etl::ingest::pr_ci::{
 use crate::json::{HttpError, JSON_CONTENT_TYPE};
 use crate::state::AppState;
 
-/// `ENV_GITHUB_SECRET`.
-const ENV_GITHUB_SECRET: &str = "STACKUNDERFLOW_GITHUB_WEBHOOK_SECRET";
+/// `ENV_GITHUB_SECRET`: `STAXTRACE_GITHUB_WEBHOOK_SECRET`, else the pre-rename
+/// `STACKUNDERFLOW_` spelling, as every other setting is read.
+const ENV_GITHUB_SECRET: &str = "GITHUB_WEBHOOK_SECRET";
 /// `ENV_GITLAB_SECRET`.
-const ENV_GITLAB_SECRET: &str = "STACKUNDERFLOW_GITLAB_WEBHOOK_SECRET";
+const ENV_GITLAB_SECRET: &str = "GITLAB_WEBHOOK_SECRET";
 /// `ENV_CI_SECRET`.
-const ENV_CI_SECRET: &str = "STACKUNDERFLOW_CI_WEBHOOK_SECRET";
+const ENV_CI_SECRET: &str = "CI_WEBHOOK_SECRET";
 
 /// Mount this module's endpoints onto `router`.
 pub fn register(router: Router<AppState>) -> Router<AppState> {
@@ -86,12 +87,17 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
 // ── signature validation ─────────────────────────────────────────────────────
 
 /// `_require_secret` — the env var, or a 503 naming it.
-fn require_secret(env_var: &str) -> Result<String, HttpError> {
-    let secret = std::env::var(env_var).unwrap_or_default().trim().to_owned();
+fn require_secret(name: &str) -> Result<String, HttpError> {
+    let secret = stax_core::settings::env_var(name)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
     if secret.is_empty() {
         return Err(HttpError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("webhook receiver not configured (set ${env_var} and restart the server)"),
+            format!(
+                "webhook receiver not configured (set $STAXTRACE_{name} and restart the server)"
+            ),
         ));
     }
     Ok(secret)
@@ -506,10 +512,10 @@ mod tests {
 
     #[test]
     fn an_unconfigured_receiver_is_a_503_naming_the_env_var() {
-        let err = require_secret("STACKUNDERFLOW_DEFINITELY_UNSET_SECRET").expect_err("503");
+        let err = require_secret("DEFINITELY_UNSET_SECRET").expect_err("503");
         assert_eq!(
             err.body().render(),
-            r#"{"detail":"webhook receiver not configured (set $STACKUNDERFLOW_DEFINITELY_UNSET_SECRET and restart the server)"}"#
+            r#"{"detail":"webhook receiver not configured (set $STAXTRACE_DEFINITELY_UNSET_SECRET and restart the server)"}"#
         );
     }
 

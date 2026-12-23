@@ -227,7 +227,9 @@ pub fn back_up(path: &Path, now_epoch_secs: i64) -> Result<PathBuf, String> {
         .unwrap_or_default();
     let mut dest = path.with_file_name(format!("{name}.bak.{stamp}"));
     let mut n = 1_u32;
-    while dest.exists() {
+    // `symlink_metadata`, not `exists`: a dangling symlink planted at the
+    // predicted name answers `exists() == false` and would be written through.
+    while std::fs::symlink_metadata(&dest).is_ok() {
         let current = dest
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -236,8 +238,74 @@ pub fn back_up(path: &Path, now_epoch_secs: i64) -> Result<PathBuf, String> {
         n += 1;
     }
     let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
-    std::fs::write(&dest, bytes).map_err(|err| err.to_string())?;
+    write_new_file(&dest, &bytes).map_err(|err| err.to_string())?;
     Ok(dest)
+}
+
+/// Create `path` and write `bytes`, refusing if ANYTHING already has that name
+/// — a file, or a symlink, dangling or not (`O_CREAT|O_EXCL`).
+///
+/// # Errors
+/// `AlreadyExists` when the name is taken; any I/O error otherwise. A file this
+/// call created and then failed to fill is removed again.
+pub fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(bytes).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
+}
+
+/// Replace `path` with `bytes` atomically: a fresh temp file beside it, then
+/// `rename` over it (`_atomic_write_text` / `_atomic_write_json`).
+///
+/// M11 of the 2026-11-13 review: the temp name used to be `.{name}.{pid}.tmp`,
+/// written with a plain `fs::write`. In a repo, `CLAUDE.md` and
+/// `.claude/settings.json` sit in a directory the repo controls, so a symlink
+/// planted at a guessed temp name redirected the write to any file the user
+/// can write (`~/.zshenv`). The temp file is now created with `create_new`
+/// (never follows or reuses an existing name) under a name with the clock's
+/// nanoseconds and a counter in it, and it takes the target's permissions so a
+/// private file stays private.
+///
+/// # Errors
+/// The I/O error that stopped it; nothing at `path` changes then.
+pub fn replace_file_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let permissions = std::fs::metadata(path).ok().map(|meta| meta.permissions());
+    let mut last = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
+    for _ in 0..16 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.subsec_nanos());
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_file_name(format!(".{name}.{}.{nanos}.{n}.tmp", std::process::id()));
+        match write_new_file(&temp, bytes) {
+            Ok(()) => {
+                if let Some(permissions) = &permissions {
+                    let _ = std::fs::set_permissions(&temp, permissions.clone());
+                }
+                return std::fs::rename(&temp, path).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&temp);
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => last = err,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last)
 }
 
 /// `datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")`.
@@ -268,16 +336,8 @@ pub fn atomic_write_json(path: &Path, data: &Value) {
         let _ = std::fs::create_dir_all(parent);
     }
     let text = format!("{}\n", pyjson::dumps_indent2(data));
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    if std::fs::write(&temp, text).is_ok() {
-        let _ = std::fs::rename(&temp, path);
-    } else {
-        let _ = std::fs::remove_file(&temp);
-    }
+    // Best-effort, as before: a failed write leaves the old file in place.
+    let _ = replace_file_atomically(path, text.as_bytes());
 }
 
 // ── hook-block surgery (pure Value→Value) ────────────────────────────────────
@@ -745,6 +805,64 @@ mod tests {
     use super::*;
 
     struct Scratch(PathBuf);
+
+    /// M11 of the 2026-11-13 review — the three ways a repo could aim one of
+    /// our writes at another file through a planted symlink.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_symlink_never_redirects_a_write() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let scratch = Scratch::new("symlink-m11");
+        let victim = scratch.0.join("victim");
+        std::fs::write(&victim, "precious\n").unwrap();
+
+        // 1. `write_new_file` refuses a live symlink and a dangling one.
+        let live = scratch.0.join("live-link");
+        symlink(&victim, &live).unwrap();
+        let err = write_new_file(&live, b"pwned").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        let dangling = scratch.0.join("dangling-link");
+        symlink(scratch.0.join("not-yet"), &dangling).unwrap();
+        let err = write_new_file(&dangling, b"pwned").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(
+            !scratch.0.join("not-yet").exists(),
+            "dangling target created"
+        );
+
+        // 2. The old predictable temp name is a trap that no longer springs,
+        //    and the target keeps its private mode.
+        let target = scratch.0.join("settings.json");
+        std::fs::write(&target, "{}\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let old_temp = scratch
+            .0
+            .join(format!(".settings.json.{}.tmp", std::process::id()));
+        symlink(&victim, &old_temp).unwrap();
+        replace_file_atomically(&target, b"{\"new\": true}\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "{\"new\": true}\n"
+        );
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious\n");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // 3. A dangling symlink at the predicted backup name is skipped, not
+        //    written through.
+        let now = 1_785_521_045;
+        let predicted = scratch
+            .0
+            .join(format!("settings.json.bak.{}", utc_stamp(now)));
+        symlink(scratch.0.join("backup-target"), &predicted).unwrap();
+        let dest = back_up(&target, now).unwrap();
+        assert_ne!(dest, predicted);
+        assert!(
+            !scratch.0.join("backup-target").exists(),
+            "backup followed the link"
+        );
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "{\"new\": true}\n");
+    }
 
     impl Scratch {
         fn new(tag: &str) -> Self {

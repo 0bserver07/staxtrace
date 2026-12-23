@@ -22,6 +22,15 @@
 //! canned-output fixtures) rather than oracle-diffed — recorded honestly, per
 //! the maintainer's translate-first order.
 
+/// The working directory every analyzer tool runs in: `/`.
+///
+/// The analyzed file is always an absolute path in the temp dir, so no tool
+/// needs the server's own cwd, and inheriting it meant `stax start` launched
+/// inside a repo let that repo steer the tools (a `json.py` shadowing the
+/// stdlib, a `go.mod`, an `eslint.config.js`). A fresh temp dir would be
+/// plantable by other users on a shared `/tmp`; only root can write to `/`.
+pub(crate) const NEUTRAL_CWD: &str = "/";
+
 pub mod go_analyzer;
 pub mod python_analyzer;
 pub mod runner;

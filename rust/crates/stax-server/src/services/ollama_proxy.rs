@@ -65,12 +65,37 @@ pub const UPSTREAM_PORT: u16 = 11434;
 /// one deadline over the whole exchange.
 pub const TIMEOUT: Duration = Duration::from_secs(120);
 
-/// `if k.lower() not in ('host', 'content-length')` — the two dropped headers.
+/// The headers that never reach Ollama, compared on the LOWERCASED name.
 ///
 /// `host` because the URL supplies a new authority and `content-length` because
-/// the entity is re-framed; both comparisons are on the LOWERCASED name, which
-/// is why this list is lowercase and the filter lowercases its input.
-const DROPPED_HEADERS: [&str; 2] = ["host", "content-length"];
+/// the entity is re-framed (both from the Python reference). `cookie` and
+/// `referer` are a security addition: Ollama needs neither, and forwarding them
+/// hands the browser's cookies for the dashboard origin, and the page the user
+/// was on, to another service. `origin` is deliberately still forwarded — it is
+/// what Ollama's own CORS check keys on, so a foreign page's `Origin` makes
+/// Ollama refuse the request; stripping it would make a browser look like a CLI.
+const DROPPED_HEADERS: [&str; 4] = ["host", "content-length", "cookie", "referer"];
+
+/// The largest request entity the proxy will buffer (32 MiB).
+///
+/// The dashboard sends chat requests (the conversation so far) and nothing
+/// else with a body; 32 MiB is orders of magnitude above that and still stops
+/// a single request from buffering without limit.
+pub const MAX_BODY_BYTES: usize = 32 << 20;
+
+/// `true` when `path` may be pasted into the upstream request line.
+///
+/// axum percent-decodes the wildcard, so `/ollama-api/pull%20HTTP/1.1%0D%0A…`
+/// arrives here as a real space and a real CR LF. Written into
+/// `POST /api/{path} HTTP/1.1`, that would end the request line early and let
+/// the caller append its own headers and body (request splitting). Every real
+/// Ollama endpoint — `chat`, `tags`, `pull`, `blobs/sha256:<hex>`, … — fits in
+/// `[A-Za-z0-9._:/-]`, so anything else is refused rather than escaped.
+#[must_use]
+pub fn is_safe_path(path: &str) -> bool {
+    path.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+}
 
 /// One upstream response, kept as it arrived.
 #[derive(Debug, Clone)]
@@ -227,6 +252,14 @@ async fn connect_and_send(
     headers: &[(String, String)],
     body: &[u8],
 ) -> std::io::Result<Upstream> {
+    // The route already answers 400 for these; refusing again here keeps the
+    // raw request line safe for any caller, before a socket is opened.
+    if !is_safe_path(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path has a byte that cannot appear in a request line",
+        ));
+    }
     let target = format!("/api/{path}");
     let mut stream = tokio::time::timeout(TIMEOUT, TcpStream::connect((host, port)))
         .await
@@ -397,6 +430,20 @@ mod tests {
         map
     }
 
+    /// The head has ended and every byte its `Content-Length` declares is in.
+    fn request_is_whole(buf: &[u8]) -> bool {
+        let Some(end) = find_subslice(buf, b"\r\n\r\n") else {
+            return false;
+        };
+        let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+        let declared = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        buf.len() >= end + 4 + declared
+    }
+
     /// Serve one canned response on an ephemeral port and hand back the port
     /// plus the exact request bytes the client sent.
     async fn one_shot_upstream(canned: &'static [u8]) -> (u16, tokio::task::JoinHandle<Vec<u8>>) {
@@ -408,10 +455,16 @@ mod tests {
             let (mut socket, _) = listener.accept().await.expect("accept");
             let mut seen = Vec::new();
             let mut chunk = [0_u8; 4096];
-            // One read is enough: the whole request head arrives in one segment
-            // on loopback, and the tests send no entity larger than that.
-            let read = socket.read(&mut chunk).await.expect("read");
-            seen.extend_from_slice(&chunk[..read]);
+            // Read until the request is whole. One read is NOT enough: the
+            // client writes the head and the entity in two calls, so a read can
+            // return the head alone (this made the body test fail 3 runs in 5).
+            while !request_is_whole(&seen) {
+                let read = socket.read(&mut chunk).await.expect("read");
+                if read == 0 {
+                    break;
+                }
+                seen.extend_from_slice(&chunk[..read]);
+            }
             socket.write_all(canned).await.expect("write");
             socket.flush().await.expect("flush");
             seen
@@ -434,6 +487,56 @@ mod tests {
                 ("x-keep".to_owned(), "yes".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn cookie_and_referer_are_dropped_but_origin_still_reaches_ollama() {
+        let map = headers_of(&[
+            ("Cookie", "session=secret"),
+            ("Referer", "http://127.0.0.1:8081/sessions"),
+            ("Origin", "http://127.0.0.1:8081"),
+        ]);
+        assert_eq!(
+            forwarded_headers(&map),
+            vec![("origin".to_owned(), "http://127.0.0.1:8081".to_owned())]
+        );
+    }
+
+    #[test]
+    fn real_ollama_paths_are_safe_and_request_splitting_bytes_are_not() {
+        for ok in ["", "chat", "tags", "pull", "blobs/sha256:0a1b", "a/b-c_d.e"] {
+            assert!(is_safe_path(ok), "{ok:?} should be allowed");
+        }
+        for bad in [
+            "pull HTTP/1.1\r\nX-Injected: 1",
+            "tags\n",
+            "tags\r",
+            "tags HTTP/1.1",
+            "tags?x=1",
+            "tags#frag",
+            "t%61gs",
+            "tags\0",
+            "caf\u{e9}",
+        ] {
+            assert!(!is_safe_path(bad), "{bad:?} should be refused");
+        }
+    }
+
+    /// The injected bytes must never reach a socket: the call fails before it
+    /// connects, so the dead port here is never even tried.
+    #[tokio::test]
+    async fn an_unsafe_path_is_refused_before_any_connection() {
+        let err = connect_and_send(
+            "127.0.0.1",
+            1,
+            "POST",
+            "pull HTTP/1.1\r\nX-Injected: 1\r\n\r\n",
+            &[],
+            b"",
+        )
+        .await
+        .expect_err("refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[test]

@@ -279,7 +279,7 @@ or by `paths` filter (`PB-fs-paths-miss`). Worst case ~3 s per server per row.
 
 **Measured and stated plainly: the rendered overlay is NOT covered by the
 matrix.** `PB-fs-replay`'s two files are
-`/Users/yadkonrad/.claude/settings{,.local}.json`, and
+`/Users/developer/.claude/settings{,.local}.json`, and
 `file_risk_summary` answers `{total_sessions: 0, reverted: 0, failed: 0,
 worked: 0}` for both — `_resolve_input_path` resolves a `/Users/…` path against
 this Linux host, where it names nothing. So the *gate*

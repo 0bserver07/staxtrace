@@ -146,7 +146,7 @@ projects).
   "teams": [
     {
       "session_id": "0a5ed7c8-8cb8-456d-9e49-782e5fa3116f",
-      "project_slug": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
+      "project_slug": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
       "project_display_name": "StackUnderflow",
       "team_name": "stackunderflow-ui",
       "first_ts": "2026-02-08T17:25:43.109Z",

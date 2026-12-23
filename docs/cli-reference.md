@@ -169,8 +169,8 @@ race). Both print the same two-line banner as a normal start.
 
 > **Restart after upgrades.** `stax start` is a long-lived
 > process that loads the application code into memory once at boot.
-> New releases (`pip install -U stackunderflow`) and any locally
-> installed code changes only take effect after the server restarts —
+> New releases (`brew upgrade staxtrace`, or a newer release archive) and
+> any locally built changes only take effect after the server restarts —
 > stop with Ctrl+C and re-run `stax start`. Routes added in a
 > new version will return `404` until then.
 
@@ -684,8 +684,8 @@ Yield analysis — period: week
 
 Top sessions by cost:
   CLASS            COST  PROJECT                       SESSION
-  abandoned    $ 266.39  -Users-yadkonrad-dev-dev-yea  910a9d68-...
-  productive   $ 247.88  -Users-yadkonrad-dev-dev-yea  ada0010e-...
+  abandoned    $ 266.39  -Users-developer-dev-dev-yea  910a9d68-...
+  productive   $ 247.88  -Users-developer-dev-dev-yea  ada0010e-...
   ...
 
   note: yield is correlated by time, not by content — a commit within 24h is credited to the session even if unrelated.
@@ -2038,9 +2038,9 @@ Usage: stax discovery demote-uncited [OPTIONS]
 
 Per-session static analysis (complexity / lint / type-completeness deltas
 over the files a session touched, reconstructed via playback) plus
-LLM-graded session quality. Optional dependencies: `pip install
-'stackunderflow[analysis]'` adds `radon` + `mypy` for Python; `tsc` /
-`eslint` / `go` / `gocyclo` must be on `PATH` for TypeScript and Go. A
+LLM-graded session quality. Optional tools: `radon` and `ruff` (`pip install
+radon ruff`) plus `python3` for Python; `tsc` / `eslint` / `go` / `gocyclo`
+must be on `PATH` for TypeScript and Go. A
 missing tool produces a warning for that language and skips cleanly.
 
 ### `stax analyze session`
@@ -2370,7 +2370,7 @@ Environment variables take precedence over the config file.
 | Config key | Env var | Example |
 |---|---|---|
 | `port` | `PORT` | `PORT=9000 stax start` |
-| `host` | `HOST` | `HOST=0.0.0.0 stax start` |
+| `host` | `STAX_HOST` | `STAX_HOST=0.0.0.0 STAX_ALLOWED_HOSTS=box.local stax start` |
 | `auto_browser` | `AUTO_BROWSER` | `AUTO_BROWSER=false stax start` |
 | `max_date_range_days` | `MAX_DATE_RANGE_DAYS` | `MAX_DATE_RANGE_DAYS=90 stax start` |
 | `messages_initial_load` | `MESSAGES_INITIAL_LOAD` | `MESSAGES_INITIAL_LOAD=1000 stax start` |

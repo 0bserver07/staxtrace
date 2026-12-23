@@ -37,7 +37,7 @@
 # `/api/optimize/claudemd-preview` is a pure function of the request body — no
 # filesystem read at all. Both are case-row-safe; both have rows below.
 
-P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 
 # ── validation, first: these never reach the cache and never write to it ─────
 OPT-bad-period      | GET | /api/optimize?period=week           | -
@@ -71,10 +71,10 @@ OPT-all-after-force | GET | /api/optimize?period=all            | -
 OPT-all-force-false | GET | /api/optimize?period=all&force=false | -
 
 # ── project / exclude scoping, all on the stable `all` window ───────────────
-OPT-project-self    | GET | /api/optimize?period=all&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+OPT-project-self    | GET | /api/optimize?period=all&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 OPT-project-unknown | GET | /api/optimize?period=all&project=-no-such-project-anywhere | -
-OPT-exclude-self    | GET | /api/optimize?period=all&exclude=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
-OPT-both-filters    | GET | /api/optimize?period=all&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&exclude=-no-such-project-anywhere | -
+OPT-exclude-self    | GET | /api/optimize?period=all&exclude=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
+OPT-both-filters    | GET | /api/optimize?period=all&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&exclude=-no-such-project-anywhere | -
 
 # ── the sorted-key collision: `?project=b&project=a` == `?project=a&project=b`
 # `tuple(sorted(project))` means the SECOND of these is a cache HIT on the
@@ -101,7 +101,7 @@ PRE-default         | GET | /api/optimize/prescriptions          | -
 PRE-all             | GET | /api/optimize/prescriptions?period=all | -
 PRE-today           | GET | /api/optimize/prescriptions?period=today | -
 PRE-month           | GET | /api/optimize/prescriptions?period=month | -
-PRE-project-self    | GET | /api/optimize/prescriptions?period=all&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+PRE-project-self    | GET | /api/optimize/prescriptions?period=all&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 PRE-project-unknown | GET | /api/optimize/prescriptions?period=all&project=-no-such-project-anywhere | -
 # An EMPTY `?project=` is falsy in Python and falls back to the active project,
 # exactly as if the parameter were absent.

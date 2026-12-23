@@ -3,7 +3,7 @@
 **Status:** approved by maintainer 2026-07-31. Everything, not a core extraction.
 **Branch:** `rust`, cut from `feat/relocatable-data-dir-and-ssh-sync` HEAD (39
 commits — the port targets *current* behavior including the July perf work, not
-`main`). Executed as a wave campaign by an agent fleet on tmos-hq, in a **git
+`main`). Executed as a wave campaign by an agent fleet on user-hq, in a **git
 worktree** (`../StackUnderflow-rust`) so it never disturbs other work.
 **Prime directives:** fast as hell, runnable at the end of every wave, and
 parity proven against the Python implementation — never asserted.
@@ -112,7 +112,7 @@ orchestrator schedules; the table is dependency order, not strict serial.
 - **Versions are maintainer-only** — the rule applies on this branch too. No
   crate gets a meaningful version; everything is `0.0.0-dev` until the
   maintainer says otherwise. CHANGELOG untouched by this campaign.
-- **No pushes.** The branch lives on tmos-hq until the maintainer reviews.
+- **No pushes.** The branch lives on user-hq until the maintainer reviews.
 - **TASKS-RS.md is the memory.** Wave state, item state, divergences, and
   maintainer questions live there — the fleet's sessions are ephemeral, the
   file is not.

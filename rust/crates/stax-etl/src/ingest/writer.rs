@@ -150,6 +150,9 @@ pub struct FileReport {
     pub marts_refreshed: bool,
     /// The messages Python would have written to the log.
     pub notes: Vec<String>,
+    /// Rowids of the `messages` rows this call inserted, in insert order — what
+    /// the watcher's straggler normalize is scoped to.
+    pub new_message_ids: Vec<i64>,
 }
 
 /// Ingest all new records from `session` in a single transaction.
@@ -173,6 +176,41 @@ pub fn ingest_file(
     ctx: &NormalizeContext,
     clock: &dyn Clock,
 ) -> Result<FileReport> {
+    let mut report = ingest_file_without_marts(conn, adapter, session, since_offset, ctx, clock)?;
+
+    // Refresh marts AFTER the per-file commit, so the mart upserts run against
+    // fully-committed events. Each mart is watermarked + idempotent on its own —
+    // if marts can't refresh (registry empty, SQL error), Python logs at DEBUG
+    // and moves on; the next pass catches up.
+    if report.messages_added > 0 {
+        match crate::marts::watermark::refresh_all_marts(conn, &clock.iso_utc()) {
+            Ok(_) => report.marts_refreshed = true,
+            Err(err) => report.notes.push(format!(
+                "ingest.writer: refresh_all_marts after {} failed: {err}",
+                session.provider
+            )),
+        }
+    }
+    Ok(report)
+}
+
+/// [`ingest_file`] without the mart refresh, for a caller that ingests a batch
+/// of files and refreshes once when the batch is done.
+///
+/// The marts are watermarked, so one refresh after N files covers exactly what
+/// N per-file refreshes did — at the cost of one refresh rather than N. The
+/// watcher's cycle is that caller: it already ends with `refresh_all_marts`.
+///
+/// # Errors
+/// As [`ingest_file`]: any SQLite error, after the transaction has rolled back.
+pub fn ingest_file_without_marts(
+    conn: &Connection,
+    adapter: &dyn SourceAdapter,
+    session: &SessionRef,
+    since_offset: i64,
+    ctx: &NormalizeContext,
+    clock: &dyn Clock,
+) -> Result<FileReport> {
     let mut report = FileReport::default();
     conn.execute_batch("BEGIN")?;
     let outcome = ingest_body(
@@ -189,20 +227,6 @@ pub fn ingest_file(
         Err(err) => {
             conn.execute_batch("ROLLBACK")?;
             return Err(err);
-        }
-    }
-
-    // Refresh marts AFTER the per-file commit, so the mart upserts run against
-    // fully-committed events. Each mart is watermarked + idempotent on its own —
-    // if marts can't refresh (registry empty, SQL error), Python logs at DEBUG
-    // and moves on; the next pass catches up.
-    if report.messages_added > 0 {
-        match crate::marts::watermark::refresh_all_marts(conn, &clock.iso_utc()) {
-            Ok(_) => report.marts_refreshed = true,
-            Err(err) => report.notes.push(format!(
-                "ingest.writer: refresh_all_marts after {} failed: {err}",
-                session.provider
-            )),
         }
     }
     Ok(report)
@@ -316,6 +340,7 @@ fn ingest_body(
     }
 
     report.messages_added = count_added;
+    report.new_message_ids = new_message_ids;
     Ok(())
 }
 
@@ -1170,6 +1195,43 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM daily_mart", [], |r| r.get(0))
             .unwrap();
         assert_eq!(daily, 1, "the post-commit refresh advanced the marts");
+    }
+
+    #[test]
+    fn without_marts_the_refresh_is_left_to_the_caller() {
+        let conn = testdb::store();
+        let adapter = testdb::FakeAdapter::new(
+            "claude",
+            vec![
+                testdb::record(0, "2026-04-25T00:00:00+00:00"),
+                testdb::billable_record(7),
+            ],
+        );
+        let session = testdb::session_ref("claude", "-a-proj", "s1", 1_700_000_000.0, 2048);
+        let report = ingest_file_without_marts(
+            &conn,
+            &adapter,
+            &session,
+            0,
+            &testdb::ctx(),
+            &FixedClock::new(1_700_000_100.0, "2026-07-31T00:00:00+00:00"),
+        )
+        .unwrap();
+        assert_eq!((report.messages_added, report.events_inserted), (2, 1));
+        assert!(!report.marts_refreshed);
+        assert_eq!(testdb::count(&conn, "mart_watermark"), 0);
+        assert_eq!(testdb::count(&conn, "daily_mart"), 0);
+        let ids: Vec<i64> = conn
+            .prepare("SELECT id FROM messages ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            report.new_message_ids, ids,
+            "every inserted rowid, in insert order"
+        );
     }
 
     #[test]

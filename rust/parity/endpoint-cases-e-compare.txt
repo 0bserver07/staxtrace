@@ -48,7 +48,7 @@
 # tests.
 
 # ── the state row this file needs first (integrator strips it) ───────────────
-P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 
 # ── the happy path — permanently open, see the banner above ──────────────────
 # The row the claim hands this member. `a` is a 3-message session that cost
@@ -67,7 +67,7 @@ P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bum
 # at the SAME project by its log dir, so the body must equal `!J-compare`'s
 # modulo the token order — i.e. this row and that one diverge in exactly the
 # same place or the override is broken.
-!J-compare-logpath  | GET | /api/sessions/compare?a=04a86c63-4cfd-4929-91a3-3edfe80e3e2f&b=44b8f238-3609-4445-97a9-37a5a99f1c9a&log_path=/home/u/.claude/projects/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+!J-compare-logpath  | GET | /api/sessions/compare?a=04a86c63-4cfd-4929-91a3-3edfe80e3e2f&b=44b8f238-3609-4445-97a9-37a5a99f1c9a&log_path=/home/u/.claude/projects/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 
 # ── 422: the two required parameters (law 5) ─────────────────────────────────
 # `a: str` and `b: str` have no defaults, so FastAPI's dependency solver 422s
@@ -108,16 +108,16 @@ J-compare-a-repeat  | GET | /api/sessions/compare?a=04a86c63-4cfd-4929-91a3-3edf
 # The session lookup is scoped to the resolved project's ids. Both ids are real
 # sessions — of a DIFFERENT project — so a handler that forgot the
 # `project_id IN (…)` predicate would answer 200 here.
-J-compare-wrong-prj | GET | /api/sessions/compare?a=04a86c63-4cfd-4929-91a3-3edfe80e3e2f&b=44b8f238-3609-4445-97a9-37a5a99f1c9a&log_path=/home/u/.claude/projects/-Users-yadkonrad-dev-dev-year26-jun26-worldcup | -
+J-compare-wrong-prj | GET | /api/sessions/compare?a=04a86c63-4cfd-4929-91a3-3edfe80e3e2f&b=44b8f238-3609-4445-97a9-37a5a99f1c9a&log_path=/home/u/.claude/projects/-Users-developer-dev-dev-year26-jun26-worldcup | -
 
 # ── 404 (ii): the SECOND session 404, which is not the first one ─────────────
-# `2c0af9c7-…` is a real `sessions` row of `-home-tmos` with zero `messages`
+# `2c0af9c7-…` is a real `sessions` row of `-home-user` with zero `messages`
 # rows, so it clears the id check and then produces no `session_costs` entry —
 # `sa is None` at `routes/sessions.py:398`. This is the only row that reaches
 # that branch; without it the second 404 is an unported leg wearing a green
 # tick. `b` is a 7-message session of the same project, so the OTHER side does
 # resolve and the detail names exactly one id.
-J-compare-no-costs  | GET | /api/sessions/compare?a=2c0af9c7-b01c-45ea-9404-8de61fcb363c&b=02b9d902-3c4c-4553-a47a-5e090d1a8d60&log_path=/home/u/.claude/projects/-home-tmos | -
+J-compare-no-costs  | GET | /api/sessions/compare?a=2c0af9c7-b01c-45ea-9404-8de61fcb363c&b=02b9d902-3c4c-4553-a47a-5e090d1a8d60&log_path=/home/u/.claude/projects/-home-user | -
 
 # ── 404 (iii): the project 404, which spells the slug ────────────────────────
 # `f"Project '{slug}' not found in store"` — note this handler interpolates the

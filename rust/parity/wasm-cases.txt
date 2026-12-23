@@ -26,7 +26,7 @@ W-dec-phrase	memory decisions "context budget" --json	{"verb":"decisions","query
 W-dec-unicode	memory decisions "em—dash" --json	{"verb":"decisions","query":"em—dash","options":{"now_epoch":@NOW@,"cwd":"@CWD@"}}
 W-dec-nointent	memory decisions "***" --json	{"verb":"decisions","query":"***","options":{"now_epoch":@NOW@,"cwd":"@CWD@"}}
 W-dec-allprojects	memory decisions "cache" --project "" --json	{"verb":"decisions","query":"cache","options":{"now_epoch":@NOW@,"cwd":"@CWD@","project":""}}
-W-dec-project	memory decisions "wasm" --project "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow" --json	{"verb":"decisions","query":"wasm","options":{"now_epoch":@NOW@,"cwd":"@CWD@","project":"-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}}
+W-dec-project	memory decisions "wasm" --project "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow" --json	{"verb":"decisions","query":"wasm","options":{"now_epoch":@NOW@,"cwd":"@CWD@","project":"-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}}
 W-dec-since	memory decisions "cache" --project "" --since 7d --json	{"verb":"decisions","query":"cache","options":{"now_epoch":@NOW@,"cwd":"@CWD@","project":"","since":"7d"}}
 W-dec-badsince	memory decisions "cache" --since "not-a-date" --json	{"verb":"decisions","query":"cache","options":{"now_epoch":@NOW@,"cwd":"@CWD@","since":"not-a-date"}}
 W-dec-limit1	memory decisions "cache" --project "" --limit 1 --json	{"verb":"decisions","query":"cache","options":{"now_epoch":@NOW@,"cwd":"@CWD@","project":"","limit":1}}
@@ -50,12 +50,12 @@ W-worked-budget40	memory worked "pytest" --project "" --context-budget 40 --json
 
 # ── memory sessions ──────────────────────────────────────────────────────────
 W-sess-cwd	memory sessions --json	{"verb":"sessions","options":{"now_epoch":@NOW@,"cwd":"@CWD@","is_file":false}}
-W-sess-path	memory sessions "/media/tmos-bumblebe/dev_dev/year26/jul26/StackUnderflow" --json	{"verb":"sessions","path":"/media/tmos-bumblebe/dev_dev/year26/jul26/StackUnderflow","options":{"now_epoch":@NOW@,"cwd":"@CWD@","is_file":false}}
+W-sess-path	memory sessions "/media/user-datadisk/dev_dev/year26/jul26/StackUnderflow" --json	{"verb":"sessions","path":"/media/user-datadisk/dev_dev/year26/jul26/StackUnderflow","options":{"now_epoch":@NOW@,"cwd":"@CWD@","is_file":false}}
 W-sess-file	memory sessions "@CWD@/parity-cli.sh" --json	{"verb":"sessions","path":"@CWD@/parity-cli.sh","options":{"now_epoch":@NOW@,"cwd":"@CWD@","is_file":true}}
-W-sess-limit2	memory sessions "/media/tmos-bumblebe/dev_dev/year26/jul26/StackUnderflow" --limit 2 --json	{"verb":"sessions","path":"/media/tmos-bumblebe/dev_dev/year26/jul26/StackUnderflow","options":{"now_epoch":@NOW@,"cwd":"@CWD@","is_file":false,"limit":2}}
-W-sess-project	memory sessions --project "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow" --json	{"verb":"sessions","options":{"now_epoch":@NOW@,"cwd":"@CWD@","is_file":false,"project":"-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}}
-W-sess-budget60	memory sessions "/media/tmos-bumblebe/dev_dev/year26/jul26/StackUnderflow" --context-budget 60 --json	{"verb":"sessions","path":"/media/tmos-bumblebe/dev_dev/year26/jul26/StackUnderflow","options":{"now_epoch":@NOW@,"cwd":"@CWD@","is_file":false,"context_budget":60}}
-W-sess-badsince	memory sessions "/media/tmos-bumblebe/dev_dev/year26/jul26/StackUnderflow" --since "13z" --json	{"verb":"sessions","path":"/media/tmos-bumblebe/dev_dev/year26/jul26/StackUnderflow","options":{"now_epoch":@NOW@,"cwd":"@CWD@","is_file":false,"since":"13z"}}
+W-sess-limit2	memory sessions "/media/user-datadisk/dev_dev/year26/jul26/StackUnderflow" --limit 2 --json	{"verb":"sessions","path":"/media/user-datadisk/dev_dev/year26/jul26/StackUnderflow","options":{"now_epoch":@NOW@,"cwd":"@CWD@","is_file":false,"limit":2}}
+W-sess-project	memory sessions --project "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow" --json	{"verb":"sessions","options":{"now_epoch":@NOW@,"cwd":"@CWD@","is_file":false,"project":"-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}}
+W-sess-budget60	memory sessions "/media/user-datadisk/dev_dev/year26/jul26/StackUnderflow" --context-budget 60 --json	{"verb":"sessions","path":"/media/user-datadisk/dev_dev/year26/jul26/StackUnderflow","options":{"now_epoch":@NOW@,"cwd":"@CWD@","is_file":false,"context_budget":60}}
+W-sess-badsince	memory sessions "/media/user-datadisk/dev_dev/year26/jul26/StackUnderflow" --since "13z" --json	{"verb":"sessions","path":"/media/user-datadisk/dev_dev/year26/jul26/StackUnderflow","options":{"now_epoch":@NOW@,"cwd":"@CWD@","is_file":false,"since":"13z"}}
 
 # ── store ────────────────────────────────────────────────────────────────────
 W-store	store	{"verb":"store","options":{"store_label":"@STOREPATH@"}}

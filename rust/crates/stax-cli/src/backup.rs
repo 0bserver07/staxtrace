@@ -208,8 +208,10 @@ pub struct Env {
     pub system: String,
     /// `time.time()` at the start of the command.
     pub now_epoch_secs: i64,
-    /// `shutil.which("stackunderflow")`, resolved from `$PATH`.
-    pub stackunderflow_bin: Option<PathBuf>,
+    /// The `stax` a scheduled backup runs: `$PATH`'s, else this one. The
+    /// reference looked for `stackunderflow`, which a Rust install does not have,
+    /// so `backup auto --enable` could never schedule anything.
+    pub stax_bin: Option<PathBuf>,
 }
 
 impl Env {
@@ -222,7 +224,7 @@ impl Env {
             home: home_dir(),
             system: platform_system().to_owned(),
             now_epoch_secs: pyclock::now_epoch_secs(),
-            stackunderflow_bin: which("stackunderflow"),
+            stax_bin: which("stax").or_else(|| std::env::current_exe().ok()),
         }
     }
 
@@ -250,7 +252,7 @@ fn home_dir() -> PathBuf {
 /// `shutil.which(name)` — first executable match on `$PATH`, in `$PATH` order.
 ///
 /// `shutil.which` also accepts a name containing a separator as a direct path;
-/// the only caller passes the literal `"stackunderflow"`, so that branch is not
+/// the only caller passes the literal `"stax"`, so that branch is not
 /// reached and is not reproduced.
 #[must_use]
 pub fn which(name: &str) -> Option<PathBuf> {
@@ -1329,8 +1331,8 @@ pub fn auto(enable: bool, env: &Env) -> Output {
     if env.system == "Darwin" {
         return auto_darwin(enable, env);
     }
-    let Some(su_bin) = &env.stackunderflow_bin else {
-        return Output::ok("  Can't find stackunderflow in PATH.\n");
+    let Some(su_bin) = &env.stax_bin else {
+        return Output::ok("  Can't find stax in PATH.\n");
     };
     // Both branches print the same line; only the instruction differs.
     let line = cron_line(&display(su_bin));
@@ -1379,8 +1381,8 @@ fn auto_darwin(enable: bool, env: &Env) -> Output {
         let _ = SystemRunner.run(&launchctl_argv("unload", &legacy_path), NO_TIMEOUT);
         let _ = std::fs::remove_file(&legacy_path);
     }
-    let Some(su_bin) = &env.stackunderflow_bin else {
-        return Output::ok("  Can't find stackunderflow in PATH. Install it first.\n");
+    let Some(su_bin) = &env.stax_bin else {
+        return Output::ok("  Can't find stax in PATH. Install it first.\n");
     };
     let content = darwin_plist(&display(su_bin), &display(&env.state_dir));
     let _ = std::fs::create_dir_all(&plist_dir);

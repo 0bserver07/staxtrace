@@ -153,7 +153,7 @@ fn list_peers(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
                 first_seen, last_seen, last_generation \
          FROM sync_remote_devices ORDER BY remote_device_uuid",
     )?;
-    let names: Vec<String> = stmt.column_names().into_iter().map(str::to_owned).collect();
+    let names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
     let mut rows = stmt.query([])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {

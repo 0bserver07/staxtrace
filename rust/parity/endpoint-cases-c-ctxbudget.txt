@@ -42,18 +42,18 @@
 # a real regression forever), so if `CB-*` fails on the `mcp:` slices alone,
 # re-run before believing it.
 
-P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 
 # ── the global branch: no `project` at all ───────────────────────────────────
 CB-global           | GET | /api/context-budget | -
 
 # ── a known slug — 200 with the GLOBAL shape, because `path IS NULL` ─────────
-CB-known-slug       | GET | /api/context-budget?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+CB-known-slug       | GET | /api/context-budget?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 
 # DIV-101's row: this slug names FOUR provider rows (claude, codex, antigravity,
 # grok) and `get_project` is a `fetchone` with no ORDER BY, so exactly one of
 # them decides the answer. Both sides must pick the same one.
-CB-multi-provider   | GET | /api/context-budget?project=-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow | -
+CB-multi-provider   | GET | /api/context-budget?project=-Users-developer-dev-dev-year26-jan26-StackUnderflow | -
 
 # A non-claude provider's slug, to prove the branch is provider-blind.
 CB-gemini-slug      | GET | /api/context-budget?project=stackunderflow | -
@@ -68,10 +68,10 @@ CB-slug-empty       | GET | /api/context-budget?project= | -
 CB-slug-traversal   | GET | /api/context-budget?project=../../etc/passwd | -
 # Percent-decoding happens before the lookup, so this is the SAME query as
 # CB-known-slug and must answer identically.
-CB-slug-encoded     | GET | /api/context-budget?project=%2Dmedia%2Dtmos%2Dbumblebe%2Ddev%2Ddev%2Dyear26%2Djul26%2DStackUnderflow | -
+CB-slug-encoded     | GET | /api/context-budget?project=%2Dmedia%2Duser%2Ddatadisk%2Ddev%2Ddev%2Dyear26%2Djul26%2DStackUnderflow | -
 # starlette scalars take the LAST occurrence, so this 404s on `nope` even though
 # a valid slug came first. First-wins would answer 200.
-CB-slug-last-wins   | GET | /api/context-budget?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&project=nope | -
+CB-slug-last-wins   | GET | /api/context-budget?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&project=nope | -
 
 # ── the shapes a happy-path matrix never sees ────────────────────────────────
 # An undeclared query parameter is ignored, not a 422.

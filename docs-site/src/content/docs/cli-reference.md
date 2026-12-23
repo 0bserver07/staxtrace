@@ -5,10 +5,10 @@ description: Every stax command, flag, and subcommand.
 
 # staxtrace CLI Reference
 
-staxtrace ships a single `stackunderflow` binary that covers dashboard launch, usage reports,
+The native `stax` command covers dashboard launch, usage reports,
 data export, config management, and session backups. All persistent state lives under
-`~/.stackunderflow/` (config at `~/.stackunderflow/config.json`, session data at
-`~/.stackunderflow/store.db`). Every command accepts `--help` for a quick reminder.
+`~/.staxtrace/` (config at `~/.staxtrace/config.json`, session data at
+`~/.staxtrace/store.db`). Every command accepts `--help` for a quick reminder.
 
 ---
 
@@ -72,7 +72,7 @@ $ stax start -p 9000 --headless
   Ctrl+C to stop
 
 $ stax start --fresh
-  cache cleared: /Users/you/.stackunderflow/cache
+  cache cleared: /Users/you/.staxtrace/cache
   staxtrace is live at http://127.0.0.1:8081
   Ctrl+C to stop
 ```
@@ -108,7 +108,7 @@ $ stax init --clear-cache
 ### `stax reindex`
 
 Rebuild the session store from scratch. Reads all registered adapter sources and
-re-ingests them into `~/.stackunderflow/store.db`. Use this after a schema migration
+re-ingests them into `~/.staxtrace/store.db`. Use this after a schema migration
 or if the store gets corrupted.
 
 ```
@@ -121,7 +121,7 @@ No options beyond `--help`.
 
 ```
 $ stax reindex
-Reindexing into /Users/you/.stackunderflow/store.db
+Reindexing into /Users/you/.staxtrace/store.db
 Done: {'sessions': 412, 'messages': 58203}
 ```
 
@@ -400,7 +400,7 @@ $ stax cfg ls --json
 
 ### `stax cfg set`
 
-Write a key-value pair to the config file (`~/.stackunderflow/config.json`).
+Write a key-value pair to the config file (`~/.staxtrace/config.json`).
 
 ```
 Usage: stax cfg set [OPTIONS] KEY VALUE
@@ -470,19 +470,19 @@ Usage: stax backup create [OPTIONS]
 | `--label` | TEXT | (none) | Optional label appended to the backup directory name |
 | `--keep` | INTEGER (>=1) | 10 | Max backups to retain; oldest are pruned automatically |
 
-Backups are stored in `~/.stackunderflow/backups/` as timestamped directories
+Backups are stored in `~/.staxtrace/backups/` as timestamped directories
 (`YYYYMMDD-HHMMSS[-label]`).
 
 **Examples:**
 
 ```
 $ stax backup create
-  Backing up ~/.claude → /Users/you/.stackunderflow/backups/20260419-143209
+  Backing up ~/.claude → /Users/you/.staxtrace/backups/20260419-143209
   (excluding: debug, plugins, cache, statsig...)
   Done: 2884 files (1102 JSONL), 3216.6 MB
 
 $ stax backup create --label pre-upgrade --keep 5
-  Backing up ~/.claude → /Users/you/.stackunderflow/backups/20260419-143209-pre-upgrade
+  Backing up ~/.claude → /Users/you/.staxtrace/backups/20260419-143209-pre-upgrade
   (excluding: debug, plugins, cache, statsig...)
   Done: 2884 files (1102 JSONL), 3216.6 MB
 ```
@@ -503,7 +503,7 @@ No options beyond `--help`.
 
 ```
 $ stax backup list
-  7 backup(s) in /Users/you/.stackunderflow/backups
+  7 backup(s) in /Users/you/.staxtrace/backups
 
   20260409-153720-full                      (2743 files, 3018.2 MB)
   20260410-111823-test                      (2804 files, 3066.6 MB)
@@ -533,7 +533,7 @@ Usage: stax backup restore [OPTIONS] NAME
 
 ```
 $ stax backup restore 20260409-153720-full --dry-run
-  Would restore 2743 files from /Users/you/.stackunderflow/backups/20260409-153720-full
+  Would restore 2743 files from /Users/you/.staxtrace/backups/20260409-153720-full
   → /Users/you/.claude
 
 $ stax backup restore 20260409-153720-full
@@ -547,7 +547,7 @@ $ stax backup restore 20260409-153720-full
 ### `stax backup auto`
 
 Set up or remove daily automatic backups. On macOS, installs a launchd plist
-(`~/Library/LaunchAgents/com.stackunderflow.backup.plist`) that runs at 3:00 AM.
+(`~/Library/LaunchAgents/com.staxtrace.backup.plist`) that runs at 3:00 AM.
 On Linux, prints the cron line to add manually via `crontab -e`.
 
 ```
@@ -563,7 +563,7 @@ Usage: stax backup auto [OPTIONS]
 ```
 $ stax backup auto --enable
   Daily backup enabled (3:00 AM). Keeps last 10.
-  Plist: /Users/you/Library/LaunchAgents/com.stackunderflow.backup.plist
+  Plist: /Users/you/Library/LaunchAgents/com.staxtrace.backup.plist
 
 $ stax backup auto --disable
   Automatic backups disabled.
@@ -580,7 +580,7 @@ $ stax backup auto --disable
 | `auto_browser` | bool | `true` | Open the browser automatically on `start`/`init` |
 | `max_date_range_days` | int | `30` | Maximum days allowed in a dashboard date range query |
 | `messages_initial_load` | int | `500` | Number of messages loaded on initial dashboard view |
-| `log_level` | str | `INFO` | Python logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
+| `log_level` | str | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 
 **Example — set, verify, then reset a key:**
 
@@ -600,14 +600,13 @@ $ stax cfg rm port
 
 ## Environment Variables
 
-Every config key can be overridden by an environment variable. The variable name is the
-second argument to the `_Opt` descriptor in `stackunderflow/settings.py` (shown below).
+Every config key can be overridden by the environment variable shown below.
 Environment variables take precedence over the config file.
 
 | Config key | Env var | Example |
 |---|---|---|
 | `port` | `PORT` | `PORT=9000 stax start` |
-| `host` | `HOST` | `HOST=0.0.0.0 stax start` |
+| `host` | `STAX_HOST` | `STAX_HOST=0.0.0.0 STAX_ALLOWED_HOSTS=box.local stax start` |
 | `auto_browser` | `AUTO_BROWSER` | `AUTO_BROWSER=false stax start` |
 | `max_date_range_days` | `MAX_DATE_RANGE_DAYS` | `MAX_DATE_RANGE_DAYS=90 stax start` |
 | `messages_initial_load` | `MESSAGES_INITIAL_LOAD` | `MESSAGES_INITIAL_LOAD=1000 stax start` |
@@ -618,7 +617,7 @@ anything else is treated as false.
 
 **Resolution order (highest to lowest):**
 1. Environment variable
-2. Config file (`~/.stackunderflow/config.json`)
+2. Config file (`~/.staxtrace/config.json`)
 3. Built-in default
 
 ---

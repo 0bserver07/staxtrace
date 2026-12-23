@@ -19,12 +19,21 @@
 //! Staleness caveat, carried over: a message re-parsed with a different tool
 //! shape leaves its old rows behind, because `INSERT OR IGNORE` only adds.
 //! `rebuild_from_scratch` clears the table first, so a full rebuild self-heals.
+//!
+//! The window is read in slices of [`WINDOW_SLICE`] event ids, and each slice's
+//! messages are fetched by id through [`super::lookup`] — never by joining the
+//! partitioned view, which made SQLite copy every message's `raw_json` into a
+//! temp file on every refresh.
 
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::Value;
 
-use super::{MartBuilder, max_event_id};
+use super::{MartBuilder, lookup, max_event_id};
+
+/// Event ids per slice, so a rebuild from event 0 holds one slice of
+/// `raw_json` in memory at a time rather than the whole store's.
+const WINDOW_SLICE: i64 = 256;
 
 /// Tools whose `file_path` slot is the subagent being spawned, not a path.
 const TASK_TOOLS: &[&str] = &["Task"];
@@ -48,6 +57,7 @@ pub struct ToolCall {
 /// Per-`(message, tool_name, call_index)` detail rows for usage events.
 pub struct MessageToolMartBuilder;
 
+#[derive(Debug, PartialEq, Eq)]
 struct WindowRow {
     message_id: Option<i64>,
     project_id: i64,
@@ -69,8 +79,6 @@ impl MartBuilder for MessageToolMartBuilder {
             return Ok(since_event_id);
         }
 
-        let rows = fetch_window(conn, since_event_id, max_id)?;
-
         let mut stmt = conn.prepare(
             r"
             INSERT OR IGNORE INTO message_tool_mart (
@@ -80,21 +88,28 @@ impl MartBuilder for MessageToolMartBuilder {
             ",
         )?;
 
-        for r in &rows {
-            let result_sizes = result_sizes(r.next_raw_json.as_deref());
-            for tc in parse_tool_calls(r.raw_json.as_deref(), &result_sizes) {
-                stmt.execute(rusqlite::params![
-                    r.message_id,
-                    r.project_id,
-                    r.session_id,
-                    r.ts,
-                    r.day,
-                    tc.tool_name,
-                    tc.file_path,
-                    tc.byte_count,
-                    tc.call_index,
-                ])?;
+        // Slices are consumed in event-id order, so rows land in the same
+        // order — and take the same `id`s — as one pass over the whole window.
+        let mut lo = since_event_id;
+        while lo < max_id {
+            let hi = lo.saturating_add(WINDOW_SLICE).min(max_id);
+            for r in fetch_window(conn, lo, hi)? {
+                let result_sizes = result_sizes(r.next_raw_json.as_deref());
+                for tc in parse_tool_calls(r.raw_json.as_deref(), &result_sizes) {
+                    stmt.execute(rusqlite::params![
+                        r.message_id,
+                        r.project_id,
+                        r.session_id,
+                        r.ts,
+                        r.day,
+                        tc.tool_name,
+                        tc.file_path,
+                        tc.byte_count,
+                        tc.call_index,
+                    ])?;
+                }
             }
+            lo = hi;
         }
 
         Ok(max_id)
@@ -107,36 +122,30 @@ impl MartBuilder for MessageToolMartBuilder {
     }
 }
 
-/// `message_tool._fetch_window`.
+/// `message_tool._fetch_window`, in three reads instead of one join.
 ///
-/// `next_raw_json` is the correlated lookup for the message that immediately
-/// follows the source message by `seq` — almost always the `tool_result` turn.
-/// The subquery shape is §6b territory: each UNION-ALL branch of the `messages`
-/// view uses its `(session_fk, seq)` index, and a "cleaner" join would not.
+/// Python's statement `LEFT JOIN`ed the `messages` view and carried a
+/// correlated subquery for `next_raw_json`, the message that immediately follows
+/// the source message by `seq` — almost always the `tool_result` turn. Against
+/// the partitioned view SQLite could not seek either one: it copied the whole
+/// view into a temp b-tree and indexed the copy, twice (see [`super::lookup`]).
+/// The events are read on their own, their messages by id, and each follower
+/// with its `(session_fk, seq)` bound — the same rows, `None` wherever the join
+/// produced `NULL`.
 fn fetch_window(conn: &Connection, since_event_id: i64, max_id: i64) -> Result<Vec<WindowRow>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         r"
-        SELECT e.source_message_fk AS message_id,
-               e.project_id        AS project_id,
-               e.session_id        AS session_id,
-               e.ts                AS ts,
-               e.day               AS day,
-               m.raw_json          AS raw_json,
-               (
-                   SELECT m2.raw_json
-                     FROM messages m2
-                    WHERE m2.session_fk = m.session_fk
-                      AND m2.seq > m.seq
-                    ORDER BY m2.seq
-                    LIMIT 1
-               )                   AS next_raw_json
-          FROM usage_events e
-          LEFT JOIN messages m ON m.id = e.source_message_fk
-         WHERE e.id > ? AND e.id <= ?
-         ORDER BY e.id
+        SELECT source_message_fk AS message_id,
+               project_id,
+               session_id,
+               ts,
+               day
+          FROM usage_events
+         WHERE id > ? AND id <= ?
+         ORDER BY id
         ",
     )?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map(rusqlite::params![since_event_id, max_id], |r| {
             Ok(WindowRow {
                 message_id: r.get::<_, Option<i64>>("message_id")?,
@@ -146,11 +155,34 @@ fn fetch_window(conn: &Connection, since_event_id: i64, max_id: i64) -> Result<V
                     .unwrap_or_default(),
                 ts: r.get::<_, Option<String>>("ts")?.unwrap_or_default(),
                 day: r.get::<_, Option<String>>("day")?.unwrap_or_default(),
-                raw_json: r.get::<_, Option<String>>("raw_json")?,
-                next_raw_json: r.get::<_, Option<String>>("next_raw_json")?,
+                raw_json: None,
+                next_raw_json: None,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+
+    let mut messages = lookup::messages_by_id(
+        conn,
+        "session_fk, seq, raw_json",
+        rows.iter().filter_map(|r| r.message_id),
+        |r| {
+            Ok((
+                r.get::<_, i64>("session_fk")?,
+                r.get::<_, i64>("seq")?,
+                r.get::<_, Option<String>>("raw_json")?,
+            ))
+        },
+    )?;
+    for row in &mut rows {
+        // `uniq_events_msg` gives each message at most one event, so the entry
+        // can be moved out rather than cloned.
+        let Some((session_fk, seq, raw_json)) = row.message_id.and_then(|id| messages.remove(&id))
+        else {
+            continue;
+        };
+        row.raw_json = raw_json;
+        row.next_raw_json = lookup::next_raw_json(conn, session_fk, seq)?;
+    }
     Ok(rows)
 }
 
@@ -325,9 +357,287 @@ fn render_result_content(content: Option<&Value>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::lookup::tests::{part_message, partitioned};
     use super::super::testdb;
     use super::*;
     use std::collections::HashMap;
+
+    /// The pre-fix window statement, kept as the oracle the rewrite is held to.
+    const LEGACY_WINDOW_SQL: &str = r"
+        SELECT e.source_message_fk AS message_id, e.project_id, e.session_id,
+               e.ts, e.day, m.raw_json,
+               (SELECT m2.raw_json FROM messages m2
+                 WHERE m2.session_fk = m.session_fk AND m2.seq > m.seq
+                 ORDER BY m2.seq LIMIT 1) AS next_raw_json
+          FROM usage_events e
+          LEFT JOIN messages m ON m.id = e.source_message_fk
+         WHERE e.id > ? AND e.id <= ?
+         ORDER BY e.id";
+
+    fn legacy_window(c: &Connection, since: i64, max: i64) -> Vec<WindowRow> {
+        let mut stmt = c.prepare(LEGACY_WINDOW_SQL).unwrap();
+        stmt.query_map(rusqlite::params![since, max], |r| {
+            Ok(WindowRow {
+                message_id: r.get("message_id")?,
+                project_id: r.get::<_, Option<i64>>("project_id")?.unwrap_or_default(),
+                session_id: r
+                    .get::<_, Option<String>>("session_id")?
+                    .unwrap_or_default(),
+                ts: r.get::<_, Option<String>>("ts")?.unwrap_or_default(),
+                day: r.get::<_, Option<String>>("day")?.unwrap_or_default(),
+                raw_json: r.get("raw_json")?,
+                next_raw_json: r.get("next_raw_json")?,
+            })
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    /// Two interleaved sessions across a month boundary, the shapes the join
+    /// answered with `NULL`, and a session's last message.
+    fn window_fixture() -> Connection {
+        let c = partitioned();
+        testdb::project(&c, 1, "p", "claude");
+        testdb::session(&c, 1, 1, "s1");
+        testdb::session(&c, 2, 1, "s2");
+        let use_ = |id: &str| {
+            format!(
+                r#"{{"message":{{"content":[{{"type":"tool_use","id":"{id}","name":"Bash","input":{{}}}}]}}}}"#
+            )
+        };
+        let result = |id: &str, out: &str| {
+            format!(
+                r#"{{"message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","content":"{out}"}}]}}}}"#
+            )
+        };
+        // s1: an August call whose result lands in September.
+        part_message(
+            &c,
+            "messages_202608",
+            10,
+            1,
+            100,
+            "2026-08-31T23:59:58Z",
+            "assistant",
+            "",
+            "[]",
+            &use_("a"),
+        );
+        // s2 interleaves in the same partition; its follower must not be s1's.
+        part_message(
+            &c,
+            "messages_202608",
+            11,
+            2,
+            105,
+            "2026-08-31T23:59:59Z",
+            "assistant",
+            "",
+            "[]",
+            &use_("b"),
+        );
+        part_message(
+            &c,
+            "messages_202609",
+            12,
+            1,
+            200,
+            "2026-09-01T00:00:01Z",
+            "user",
+            "",
+            "[]",
+            &result("a", "12345"),
+        );
+        part_message(
+            &c,
+            "messages_202609",
+            13,
+            2,
+            210,
+            "2026-09-01T00:00:02Z",
+            "user",
+            "",
+            "[]",
+            &result("b", "12"),
+        );
+        // s1's last message: no follower anywhere.
+        part_message(
+            &c,
+            "messages_unknown",
+            14,
+            1,
+            300,
+            "",
+            "assistant",
+            "",
+            "[]",
+            &use_("c"),
+        );
+        for (id, msg) in [
+            (1, Some(10)),
+            (2, Some(11)),
+            (3, None),
+            (4, Some(999)),
+            (5, Some(14)),
+        ] {
+            testdb::event(
+                &c,
+                id,
+                msg,
+                1,
+                "s1",
+                "claude",
+                "m",
+                "2026-08-31",
+                (1, 1, 0, 0),
+                0.0,
+            );
+        }
+        c
+    }
+
+    #[test]
+    fn the_id_keyed_window_returns_exactly_the_joined_rows() {
+        let c = window_fixture();
+        for (since, max) in [(0, 5), (0, 2), (2, 5), (4, 5), (5, 5)] {
+            assert_eq!(
+                fetch_window(&c, since, max).unwrap(),
+                legacy_window(&c, since, max),
+                "window ({since}, {max}]"
+            );
+        }
+        let rows = fetch_window(&c, 0, 5).unwrap();
+        assert_eq!(
+            rows[0]
+                .next_raw_json
+                .as_deref()
+                .map(|s| s.contains("12345")),
+            Some(true)
+        );
+        assert_eq!(
+            rows[1]
+                .next_raw_json
+                .as_deref()
+                .map(|s| s.contains("\"12\"")),
+            Some(true)
+        );
+        assert_eq!(
+            (rows[2].raw_json.as_ref(), rows[2].next_raw_json.as_ref()),
+            (None, None)
+        );
+        assert_eq!(
+            (rows[3].raw_json.as_ref(), rows[3].next_raw_json.as_ref()),
+            (None, None)
+        );
+        assert!(rows[4].raw_json.is_some() && rows[4].next_raw_json.is_none());
+    }
+
+    type MartRow = (i64, i64, String, Option<String>, Option<i64>, i64);
+
+    fn mart_rows(c: &Connection) -> Vec<MartRow> {
+        c.prepare(
+            "SELECT id, message_id, tool_name, file_path, byte_count, call_index \
+             FROM message_tool_mart ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn slicing_the_window_builds_the_same_mart_rows() {
+        let c = window_fixture();
+        MessageToolMartBuilder.refresh(&c, 0).unwrap();
+        let small: Vec<(i64, Option<i64>)> =
+            mart_rows(&c).into_iter().map(|r| (r.1, r.4)).collect();
+        assert_eq!(small, vec![(10, Some(5)), (11, Some(2)), (14, None)]);
+
+        // Several slices' worth of events, spread over three partitions: the
+        // sliced refresh must insert the rows one legacy pass would, in the
+        // same order, so every mart `id` matches too.
+        let c = partitioned();
+        testdb::project(&c, 1, "p", "claude");
+        testdb::session(&c, 1, 1, "s1");
+        let parts = ["messages_202608", "messages_202609", "messages_unknown"];
+        let n = WINDOW_SLICE * 2 + 88;
+        for i in 1..=n {
+            let part = parts[usize::try_from(i).unwrap() % parts.len()];
+            let raw = format!(
+                r#"{{"message":{{"content":[{{"type":"tool_use","id":"t{i}","name":"Read","input":{{"file_path":"/f{i}"}}}},{{"type":"tool_use","name":"Read","input":{{}}}}]}}}}"#
+            );
+            part_message(
+                &c,
+                part,
+                2 * i,
+                1,
+                2 * i,
+                "2026-09-01T00:00:00Z",
+                "assistant",
+                "",
+                "[]",
+                &raw,
+            );
+            let res = format!(
+                r#"{{"message":{{"content":[{{"type":"tool_result","tool_use_id":"t{i}","content":"{}"}}]}}}}"#,
+                "x".repeat(usize::try_from(i % 7).unwrap())
+            );
+            part_message(
+                &c,
+                part,
+                2 * i + 1,
+                1,
+                2 * i + 1,
+                "2026-09-01T00:00:01Z",
+                "user",
+                "",
+                "[]",
+                &res,
+            );
+            testdb::event(
+                &c,
+                i,
+                Some(2 * i),
+                1,
+                "s1",
+                "claude",
+                "m",
+                "2026-09-01",
+                (1, 1, 0, 0),
+                0.0,
+            );
+        }
+
+        let mut expected: Vec<MartRow> = Vec::new();
+        for r in legacy_window(&c, 0, n) {
+            let sizes = result_sizes(r.next_raw_json.as_deref());
+            for tc in parse_tool_calls(r.raw_json.as_deref(), &sizes) {
+                let id = i64::try_from(expected.len()).unwrap() + 1;
+                expected.push((
+                    id,
+                    r.message_id.unwrap(),
+                    tc.tool_name,
+                    tc.file_path,
+                    tc.byte_count,
+                    tc.call_index,
+                ));
+            }
+        }
+        assert_eq!(MessageToolMartBuilder.refresh(&c, 0).unwrap(), n);
+        assert_eq!(mart_rows(&c), expected);
+        assert_eq!(i64::try_from(expected.len()).unwrap(), 2 * n);
+    }
 
     #[test]
     fn call_index_is_per_tool_name_within_the_message() {

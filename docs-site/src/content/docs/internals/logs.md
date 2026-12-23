@@ -257,35 +257,31 @@ Appears as both error AND user message:
 ~/.claude/
     |
     v
-ClaudeAdapter          (stackunderflow/adapters/claude.py)
+Claude adapter         (rust/crates/stax-adapters/src/claude.rs)
     enumerate() -> SessionRef[]
-    read(ref)   -> Record[]
+    read_into() -> Record per line
     |
     v
-ingest/writer          (stackunderflow/ingest/writer.py)
+ingest writer          (rust/crates/stax-etl/src/ingest/writer.rs)
     ingest_file()  -- one transaction per file,
                       mtime + byte-offset tracking via ingest_log table
     |
     v
-SQLite store           (~/.stackunderflow/store.db)
+SQLite store           (~/.staxtrace/store.db)
     projects / sessions / messages / ingest_log tables
     |
     v
-store/queries          (stackunderflow/store/queries.py)
-    get_project_stats() -- reconstructs RawEntry objects from raw_json,
-                           feeds the stats chain below
+stats chain            (rust/crates/stax-etl/src/stats/)
+    rebuilds entries from raw_json, then
+    classifier  -> enricher -> aggregator
     |
     v
-stats chain            (stackunderflow/stats/)
-    classifier  -> enricher -> aggregator -> formatter
-    |
-    v
-API routes             (stackunderflow/routes/)
+API routes             (rust/crates/stax-server/src/routes/)
 ```
 
 ### Incremental Ingest
 
-`ingest/writer.run_ingest()` compares each `SessionRef`'s `(mtime, size)` against the `ingest_log` table:
+`run_ingest` (`rust/crates/stax-etl/src/ingest/mod.rs`) compares each `SessionRef`'s `(mtime, size)` against the `ingest_log` table:
 
 - **Unchanged** (same mtime and size): skip entirely — no read, no transaction.
 - **Appended** (larger size, same or newer mtime): seek to `processed_offset` and read only the new bytes.
@@ -295,20 +291,9 @@ This means large projects pay for a filesystem stat check only, not a full repar
 
 ### Record Normalisation
 
-`ClaudeAdapter._parse_line()` converts a raw JSONL object into a `Record` dataclass:
+The Claude adapter turns each JSONL object into a `Record`. `user` and `assistant` lines become messages with those roles; `summary` and `compact_summary` lines are skipped.
 
-```python
-# Role assignment
-base_type = obj['type']      # 'user' | 'assistant' | 'summary' | ...
-if base_type == 'user':
-    role = 'user'
-elif base_type == 'assistant':
-    role = 'assistant'
-elif base_type in ('summary', 'compact_summary'):
-    return None              # skip — not a conversational record
-```
-
-Token counts come from `message.usage`; tool names from every `"tool_use"` block in `message.content`; the entire raw dict is preserved in `Record.raw` and written to `messages.raw_json`.
+Token counts come from `message.usage`; tool names from every `"tool_use"` block in `message.content`; the whole object is kept and written to `messages.raw_json`.
 
 ### Timezone Handling
 All timestamps are stored in UTC but displayed in the user's local timezone:
@@ -328,13 +313,13 @@ When Claude Code crashes and restarts with `--continue`:
 
 ### Solution: stats/classifier Deduplication
 
-The `stackunderflow/stats/classifier.py` module receives a list of `RawEntry` objects (reconstructed from `messages.raw_json`) and performs two-phase deduplication:
+`rust/crates/stax-etl/src/stats/classifier.rs` receives a list of `RawEntry` objects (reconstructed from `messages.raw_json`) and performs two-phase deduplication:
 
 1. **Phase 1 — ID-based merge**: Merges entries sharing the same `message.id` (keeping the longer content variant). This handles streaming responses where Claude emits multiple entries for the same message.
 
 2. **Phase 2 — Exact duplicate drop**: Drops exact duplicates by hashing timestamp + content + UUID. This handles entries duplicated across files after crash/continue scenarios.
 
-The deduplication logic that was previously in `pipeline/dedup.py` now lives inside the stats chain at `stackunderflow/stats/classifier.py`. The on-disk records themselves are stored with duplicates intact — dedup is a query-time operation so the raw JSONL is always faithfully preserved.
+Deduplication happens in the stats chain. The on-disk records themselves are stored with duplicates intact — dedup is a query-time operation so the raw JSONL is always faithfully preserved.
 
 ### Edge Cases Handled
 
@@ -349,12 +334,12 @@ The deduplication logic that was previously in `pipeline/dedup.py` now lives ins
 
 ### Database Location
 ```
-~/.stackunderflow/store.db
+~/.staxtrace/store.db
 ```
 
 ### Schema
 
-The authoritative schema lives in `stackunderflow/store/migrations/v001_initial.sql`. Key tables:
+The schema is built by the migrations in `rust/assets/migrations/`. Key tables:
 
 | Table | Purpose |
 |---|---|
@@ -375,7 +360,7 @@ Selected `messages` columns:
 - `is_sidechain` (INTEGER 0/1) — set when `isSidechain` is true in the source
 - `uuid`, `parent_uuid` (TEXT) — message threading fields from the JSONL
 
-All typed query helpers that read from the store live in `stackunderflow/store/queries.py`. Application code imports helpers from there rather than writing raw SQL.
+Since migration v008, `messages` is a view over one table per month (`messages_YYYYMM`); see [Performance](/staxtrace/internals/performance/) before querying it. Most read queries live in `rust/crates/stax-core/src/queries.rs`.
 
 ## Legacy Format
 

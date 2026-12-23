@@ -1,9 +1,42 @@
 # Changelog
 
-All notable changes to StackUnderflow will be documented in this file.
+All notable changes to staxtrace will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- **`stax audit`** says which of your coding agents can send your code or usage data off this machine, and the exact setting that stops each one. It reads their settings and the tool calls in the sessions you already have, for every agent, and changes nothing. `--allow-host HOST` (or `audit_allow_hosts` in config.json) clears a host that is yours, `--json` is for scripts, and `--strict` exits 2 for CI.
+- **Five everyday commands**: `stax audit`, `cost`, `replay`, `start` and `doctor`. Every other command works as before and is listed by `stax advanced`.
+- **Install without building.** An install script and a Homebrew formula, and prebuilt binaries for Macs with Intel or Apple chips and for any Linux on x86-64 or ARM. `stax doctor --install` checks the result.
+
+### Changed
+
+- **Costs are shown in US dollars.** The currency setting never worked in this engine: it made every cost page fail, Settings included. It has no exchange rates to convert with, so the choice is gone, and a settings file that asks for another currency gets dollars that say so.
+
+### Fixed
+
+- **The dashboard and the export no longer load a whole project into memory.** On a project of 290,000 messages the export passed 3 GB and the cost, tool and command pages 650 to 780 MB.
+- **The export's tool and activity tables cover the period you asked for.** They counted the project's whole history.
+- **Messages of recent Claude Code versions are counted once.** Its logs repeat every message it sends in a second kind of line, and each was stored as a message of its own. That inflated message, command and tool counts and doubled search results. Costs were not affected. A store that has them is cleaned once, at the next `stax start`.
+- **The background watcher reads only what is new.** For each batch of changes it used to read every message of the projects involved.
+- **`stax status`, `today`, `report` and the other cost commands work when the dashboard is not running.** Six hours after the last session they refused to answer. They now read the new sessions first, on a new install too.
+- **Costs for the current models.** Claude Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.1/5.2, GPT-5.4 mini/nano, GPT-5.6 and GPT-6.x, and GLM-4.7 and 5.2–5.4 had no price, so their usage was reported at $0. Sonnet 5 stays at $2/$10; the increase the rate card expected was cancelled.
+- **Usage stored before its model had a price now gets one**, at the next `stax start` or `stax etl backfill`. It used to need `etl backfill --force`.
+- **Daily, provider, model, tool and command totals no longer count messages twice** when `stax` is stopped while it is updating them. Stores that already have doubled days are recounted once at the next `stax start`.
+- **`stax memory file` finds the file.** It looked for paths where the store keeps only tool names, so it never reported past edits or failures, and read the whole history to say so. It now uses the recorded path of each tool call.
+- **Memory commands and the Claude Code hooks no longer read the whole history** to answer about one file, project or session. On a 1.5M-message store `memory worked` went from 71 s to 1, `memory ask` from 35 to under 1, and the Stop hook from 33 to 0.01.
+- **The dashboard's status badge no longer counts every event each 10 seconds**, and the Benchmark tab loads (2 s instead of never finishing on a large store).
+- **The docs, README and `--help` describe staxtrace.** In places they still taught the Python tool it replaced: a pip install, a binary called `stackunderflow`, `~/.stackunderflow` paths and `STACKUNDERFLOW_*` variables, the last of which still work.
+- **`stax backup auto --enable` works.** It looked for a program called `stackunderflow`. The webhook receivers now also read their secrets as `STAXTRACE_*`.
+- **Memory search finds new sessions again.** Nothing had been adding to the index behind the `stax memory` commands since the Rust port. The watcher and `/api/refresh` now do.
+- **`stax start` picks up sessions written while it was not running**, and session logs over 128 MB are no longer skipped.
+- **The background watcher is much lighter.** It no longer copies the message history into temp files or holds a whole project in memory. It refreshes the summaries once per batch of changes and rests between batches, so a busy session cannot keep a core and the disk occupied.
+- **The dashboard can no longer be read or driven by another website.** It answers only its own host name and accepts changes only from its own pages. Opening it to a network takes `STAX_HOST`, `STAX_ALLOWED_HOSTS` and the access token from the data folder; plain `HOST` is no longer read.
+- **`stax memory` stays in the project you are in.** Run from a folder with no recorded sessions, it used to search every project. It now finds nothing unless you pass `--project ''`.
 
 ## [1.0.0] — 2026-08-23
 
@@ -59,18 +92,18 @@ kept, deliberately and permanently:
   spend is understated; `stax pricing doctor` reports the exposure by model.
 - `stax reindex` is slow on large stores.
 
-## [Unreleased]
+### Also since 0.9.2
 
-### Added
+Written while the Python version was still the product.
 
-- **`stax audit --allow-host HOST`** (repeatable; also `STAXTRACE_AUDIT_ALLOW_HOSTS` and an `audit_allow_hosts` list in config.json) — the known-remote allow-list Spec 28 §8.4 calls mandatory. **`git remote add … → git push`** is a transcript rule family now, `stax audit` reads every provider's tool-call shape (Codex, Gemini, Grok, Pi, Droid) instead of only Claude's, and a veto exported in the shell counts the way the agent itself counts it.
+#### Added
+
 - **The Rust port of the entire product (`rust/`, campaign branch): `stax`, `stax-server`, and `stax-hooks`.** A byte-parity reimplementation verified against this Python tree case by case: the CLI answers 1,100+ recorded invocations byte-identically on real store states (stdout, stderr, exit codes); the server answers 790+ endpoint cases with zero divergences while serving the unmodified React bundle; ingest, pricing, marts, and stats are proven bit-for-bit on live data; hooks fire in 2–5 ms where the interpreter floor alone exceeded real hook budgets; sync round-trips age-encrypted shards across implementations. The binaries stand alone — every data file they need is compiled in, proven by running them with the Python tree unreachable. Divergences (~460 ledgered) are each disposed bug-for-bug, fixed, or ruled; the maintainer's rulings of 2026-08-04 are executed, including CORS, both trailing-slash 307 classes, encoded-path routing, pydantic-grammar query parsing, and the stats memo (whose warm path now outruns the reference). Entry points: `stax` is the Rust binary through the soak; `stackunderflow` remains this Python package.
 
-### Fixed
+#### Fixed
 
-- **`stax audit` no longer reports a veto that IS set as at-risk, and names the right agent.** An adversarial review of the first build found three launch blockers, each fixed with regression tests. The hand-rolled TOML reader could not see dotted keys, inline tables, quoted sections or arrays of tables — a fully vetoed Grok config audited as "unreadable" and a Codex `analytics.enabled = false` audited as at-risk — so TOML now goes through the `toml` crate already in the workspace graph. Transcript findings were keyed by rule alone, so `provider` was whichever agent ran first; they key on (provider, rule) and name the session the evidence came from. Raw sockets (`nc HOST PORT`, socat), ssh aliases (`scp x backup:/tmp`), `sudo`/`env`/`sh -c` wrappers and short-flag bundles (`-sTd`) all evaded detection; none do. Also fixed: the claude signature looked for an opt-in OTel key and reported nothing about the default-on usage metrics and error reports; Gemini moved its key under `privacy` (auto-migrated since 2025-09) and the old spelling reported opted-out users as at-risk; gh-copilot's YAML was parsed with the TOML reader and errored on line 1 every time; signature paths were not confined to the home, so a third-party pack could make `--json` echo `/etc/passwd`; and the transcript query ordered the `messages` UNION ALL view, materializing the whole store. Private networks, tailnets and `localhost` are no longer "remote"; `.env.example` reads no longer escalate; bodyless `-X POST`, `gh release upload` and `grep -F pastebin.com` are no longer findings. Every row prints its evidence, and every shipped check has a positive and a negative fixture in CI — the README's claim, now enforced by a test.
 - **`/api/plan`'s spend memo now keys on the calendar day** — previously an answer computed before local midnight was served after it until process restart.
-- **`?per_page=0` on `/api/search` and `/api/qa`** returned a 500 (division by zero); it is now a pydantic-validated 422 (`ge=1`), with the silent 100-ceiling clamp unchanged and pinned as contract.
+- **`?per_page=0` on `/api/search` and `/api/qa`** returned a 500 (division by zero); it is now a 422 (`ge=1`), with the silent 100-ceiling clamp unchanged and pinned as contract.
 - **Context-injection hooks open the session store read-only**, as their documentation always claimed; previously every hook fire opened read-write and touched WAL state.
 - **`resume` output order is a documented contract** (`last_ts DESC, session_id`) instead of planner luck — `ANALYZE` on a store could previously reorder up to a third of the rows.
 
@@ -100,7 +133,7 @@ kept, deliberately and permanently:
 - **Multi-device sync (issue #100, opt-in)** — sync your cost/usage **aggregates** (never raw transcripts) across machines through your own S3-compatible bucket, client-side-encrypted with `age` (zero-knowledge; the bucket sees only ciphertext). `stackunderflow sync init/push/pull/status` (import-guarded `[sync]` extra). Push writes only encrypted mart shards under this device's prefix (two-phase manifest commit, skip-if-unchanged); `pull` merges peers into a unified view at `GET /api/sync/overview?scope=all-devices` — aggregates union at the stable `(provider, slug)` grain, sessions deduped by id. Default-off and byte-identical when unconfigured; additive `v028`/`v029` migrations.
 - **Proactive nudges (issue #97, opt-in, default-off)** — before a Bash command that has failed in a cluster of your past sessions (or after a recurring error signature), a hook injects a one-line, locally-derived heads-up ("`npm install` has failed in 3 recent sessions here — mostly Timeout"; "this error recurred in 4 sessions; the ones that moved past it ran X next"). A governance layer (per-session dedupe/cap, cross-session cooldown, dismiss-driven adaptive quieting; state in a file-locked JSON, never the DB) prevents nudge fatigue; hooks stay fast, LLM-free, silent-on-failure, and never block a tool. A "What almost bit me" panel in the Health tab surfaces recent would-have-fired nudges with dismiss controls.
 
-### Fixed
+#### Fixed, earlier
 
 - **`project_mart` now covers every project, the gap is observable, and zero-record files stop minting ghost projects.** Mart membership used to equal "has `usage_events`", so 91 of 334 real-store projects — 62 legacy history pseudo-sessions with real prompt text, 13 whose provider deliberately emits no usage events, 12 codex ghosts, 4 normalizer-guarded — were invisible to every mart-backed read path, and any one of them was enough to trip the `include_stats` fallback. Three linked fixes: (1) the mart refresh seeds a zero-cost row for every uncovered project (totals truthfully 0, message dims filled from raw messages, steady state costs one indexed anti-join and no write — covered projects never re-enter the dims pass); (2) `etl status` (CLI + API) gains a `coverage` block — `projects_without_mart` with sample ids — because the gap was previously invisible on every health surface; (3) the ingest writer creates project/session rows only once a file actually yields a record — a Codex rollout with no `cwd` that read out empty used to leave a permanent path-less `codex-<uuid>` ghost project behind (zero-record files are still marked processed, and an already-known project still gets its `last_modified` advanced). Known trade, recorded in the task index: seeded rows carry NULL first/last timestamps (their dates come from messages, not events) and their dims refresh only at seed or rebuild time.
 - **`/api/stats` finally has a warm path — 4.0s per call → ~80ms warm on the 17K-message stress project.** It was the last consumer of the full collector pipeline still recomputing on every request: `/api/cost-data` and `/api/tool-distribution` shared the RANK-11 memo (84ms warm) while the dashboard's single slowest endpoint paid ~4s every time, warm or not. `/api/stats` now rides the same memo entry — same ingest signature (max `last_ts` + summed `message_count` over the project's sessions), so a warm hit can never serve pre-ingest numbers, and the memo's deep copy keeps the route's in-place trims (daily cap, heavy-block strip, currency, `include=` filter) from poisoning the shared entry — pinned by a regression test that strips via `/api/stats` and then proves `/api/tool-distribution` still reads the intact distribution without a recompute. Measured: 5.19s cold → 78–122ms warm, `days=`/`include=` variants included.

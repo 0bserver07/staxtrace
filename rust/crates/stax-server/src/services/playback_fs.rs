@@ -330,6 +330,25 @@ fn apply_edit(
             state.path
         )];
     }
+    // L24 of the 2026-11-13 review: `replace_all` with a short `old_string`
+    // and a longer `new_string`, repeated, doubles the content each time, so a
+    // crafted session could exhaust memory on replay. The growth is computed
+    // BEFORE allocating; past the cap the content is dropped, not built.
+    if replace_all && new_string.len() > old_string.len() {
+        let hits = content.matches(old_string).count();
+        let grown = content
+            .len()
+            .saturating_add(hits.saturating_mul(new_string.len() - old_string.len()));
+        if grown > MAX_RECONSTRUCTED_BYTES {
+            state.content = None;
+            state.reconstruction_complete = false;
+            return vec![format!(
+                "{}: {op_label} would grow the file past {MAX_RECONSTRUCTED_BYTES} bytes \
+                 — reconstruction stopped",
+                state.path
+            )];
+        }
+    }
     state.content = Some(if replace_all {
         content.replace(old_string, new_string)
     } else {
@@ -337,6 +356,9 @@ fn apply_edit(
     });
     Vec::new()
 }
+
+/// The most a replayed file may grow to (64 MiB) before reconstruction stops.
+const MAX_RECONSTRUCTED_BYTES: usize = 64 << 20;
 
 /// `_apply_multi_edit` — each edit in order, warnings aggregated.
 ///
@@ -776,6 +798,30 @@ fn store_error(err: rusqlite::Error) -> ReconstructError {
 
 #[cfg(test)]
 mod tests {
+    /// L24 of the 2026-11-13 review: a `replace_all` that would blow the file
+    /// past the cap is refused BEFORE the result is allocated, and a normal one
+    /// still applies.
+    #[test]
+    fn a_replace_all_that_would_explode_the_file_is_refused() {
+        let mut state = super::FileState::new("/x/big.txt");
+        state.content = Some("a".repeat(1_000_000));
+        let grow = "b".repeat(100); // 1 M hits × 99 extra bytes ≈ 99 MB
+        let warnings = super::apply_edit(&mut state, "a", &grow, "Edit#1", "t", true);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("reconstruction stopped"),
+            "{warnings:?}"
+        );
+        assert!(state.content.is_none());
+        assert!(!state.reconstruction_complete);
+
+        let mut small = super::FileState::new("/x/small.txt");
+        small.content = Some("a-a".into());
+        let warnings = super::apply_edit(&mut small, "a", "bb", "Edit#1", "t", true);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(small.content.as_deref(), Some("bb-bb"));
+    }
+
     use super::*;
     use serde_json::json;
 

@@ -3,7 +3,7 @@
 > Committed, handoff-ready spec for the "rear-view dashboard → live intelligence layer"
 > campaign. The task list (TaskCreate) is ephemeral and gets wiped between sessions;
 > **this file is the durable spec.** Machine-local mirror + high-level plan:
-> `~/.claude/projects/-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow/memory/intelligence_layer_plan.md`.
+> `~/.claude/projects/-Users-developer-dev-dev-year26-jan26-StackUnderflow/memory/intelligence_layer_plan.md`.
 
 ## Where things stand (all CI-green on `main`)
 

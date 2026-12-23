@@ -34,9 +34,63 @@
 #
 # Cache-write defaults to 1.25× input and cache-read to 0.10× input under
 # Anthropic's billing convention; GLM is surfaced through an Anthropic-shape
-# proxy and follows the same multipliers.
+# proxy and follows the same multipliers. Newer models publish their own
+# cache-read rates (Opus 5.5 and Sonnet 5.5 0.05×, Fable 5.1 and 5.2 0.025×).
+#
+# One rate per kind of token. Two published surcharges are not modelled, so a
+# cost can read low:
+#   * 1-hour Claude cache writes cost 2× input. `cache_write` is the 5-minute
+#     rate (1.25×), and Claude Code on a subscription writes 1-hour caches.
+#   * Long prompts. GPT-5.4 and later above 272K input tokens cost 2× input and
+#     cache, 1.5× output; Claude Haiku 5.5 above 100K costs 5× throughout.
 
 # ── ZhipuAI GLM (proxied as anthropic) — most specific first ────────────────
+# GLM-4.7 and 5.2–5.4: docs.z.ai/guides/overview/pricing (fetched 2026-12-11).
+# Z.ai charges nothing extra for a cache write, so one is billed as input.
+[[model]]
+family = "GLM_54"
+provider = "anthropic"
+ids = ["glm-5.4"]
+display_name = "GLM-5.4"
+  [[model.price]]
+  input = 1.40
+  output = 4.40
+  cache_write = 1.40
+  cache_read = 0.26
+
+[[model]]
+family = "GLM_53"
+provider = "anthropic"
+ids = ["glm-5.3"]
+display_name = "GLM-5.3"
+  [[model.price]]
+  input = 1.40
+  output = 4.40
+  cache_write = 1.40
+  cache_read = 0.26
+
+[[model]]
+family = "GLM_52"
+provider = "anthropic"
+ids = ["glm-5.2"]
+display_name = "GLM-5.2"
+  [[model.price]]
+  input = 1.40
+  output = 4.40
+  cache_write = 1.40
+  cache_read = 0.26
+
+[[model]]
+family = "GLM_47"
+provider = "anthropic"
+ids = ["glm-4.7"]
+display_name = "GLM-4.7"
+  [[model.price]]
+  input = 0.60
+  output = 2.20
+  cache_write = 0.60
+  cache_read = 0.11
+
 [[model]]
 family = "GLM_51"
 provider = "anthropic"
@@ -64,6 +118,66 @@ display_name = "GLM-5"
 # "claude-opus-5" gives {claude,opus,5}, which is a SUBSET of "claude-opus-4-5"
 # ({claude,opus,4,5}) — a token rule would price 4.5 events as 5. Exact ids are
 # checked before token matching, so these entries are safe anywhere in the file.
+#
+# The 5.x point releases: platform.claude.com/docs/en/about-claude/pricing
+# (fetched 2026-12-11).
+[[model]]
+family = "OPUS_55"
+provider = "anthropic"
+ids = ["claude-opus-5-5", "opus-5-5"]
+fast_multiplier = 2.0
+display_name = "Claude Opus 5.5"
+  [[model.price]]
+  input = 4.0
+  output = 20.0
+  cache_write = 5.0
+  cache_read = 0.20
+
+[[model]]
+family = "SONNET_55"
+provider = "anthropic"
+ids = ["claude-sonnet-5-5", "sonnet-5-5"]
+display_name = "Claude Sonnet 5.5"
+  [[model.price]]
+  input = 2.0
+  output = 10.0
+  cache_write = 2.50
+  cache_read = 0.10
+
+[[model]]
+family = "HAIKU_55"
+provider = "anthropic"
+ids = ["claude-haiku-5-5", "haiku-5-5"]
+display_name = "Claude Haiku 5.5"
+  [[model.price]]
+  input = 0.10
+  output = 0.50
+  cache_write = 0.125
+  cache_read = 0.01
+
+[[model]]
+family = "FABLE_52"
+provider = "anthropic"
+ids = ["claude-fable-5-2", "fable-5-2"]
+fast_multiplier = 2.0
+display_name = "Claude Fable 5.2"
+  [[model.price]]
+  input = 8.0
+  output = 40.0
+  cache_write = 10.0
+  cache_read = 0.20
+
+[[model]]
+family = "FABLE_51"
+provider = "anthropic"
+ids = ["claude-fable-5-1", "fable-5-1"]
+display_name = "Claude Fable 5.1"
+  [[model.price]]
+  input = 10.0
+  output = 50.0
+  cache_write = 12.50
+  cache_read = 0.25
+
 [[model]]
 family = "OPUS_5"
 provider = "anthropic"
@@ -83,20 +197,13 @@ provider = "anthropic"
 ids = ["claude-sonnet-5", "sonnet-5"]
 match = ["sonnet", "5", "0"]
 display_name = "Claude Sonnet 5"
-  # Introductory rate, published as running through 2026-08-31.
+  # Launched as an introductory rate that would rise to $3/$15 on 2026-09-01.
+  # Anthropic cancelled the increase and made this the standard price.
   [[model.price]]
   input = 2.0
   output = 10.0
   cache_write = 2.50
   cache_read = 0.20
-  effective_until = "2026-08-31"
-  # Standard rate from 2026-09-01.
-  [[model.price]]
-  input = 3.0
-  output = 15.0
-  cache_write = 3.75
-  cache_read = 0.30
-  effective_from = "2026-09-01"
 
 [[model]]
 family = "FABLE_5"
@@ -330,6 +437,153 @@ display_name = "GPT-5.5"
   cache_write = 0.0
   cache_read = 0.50
 
+# GPT-5.4 mini and nano, GPT-5.6 and GPT-6.x: the standard tier on
+# developers.openai.com/api/docs/pricing (fetched 2026-12-11). The page gives no
+# price history, so earlier usage is priced at these rates too. `cache_write` is
+# the 30-minute rate.
+[[model]]
+family = "GPT_63_ASTRA"
+provider = "openai"
+ids = ["gpt-6.3-astra"]
+display_name = "GPT-6.3 Astra"
+  [[model.price]]
+  input = 8.0
+  output = 40.0
+  cache_write = 10.0
+  cache_read = 0.40
+
+[[model]]
+family = "GPT_62_ASTRA"
+provider = "openai"
+ids = ["gpt-6.2-astra"]
+display_name = "GPT-6.2 Astra"
+  [[model.price]]
+  input = 8.0
+  output = 40.0
+  cache_write = 10.0
+  cache_read = 0.40
+
+[[model]]
+family = "GPT_6_ASTRA"
+provider = "openai"
+ids = ["gpt-6-astra"]
+display_name = "GPT-6 Astra"
+  [[model.price]]
+  input = 10.0
+  output = 50.0
+  cache_write = 12.50
+  cache_read = 1.00
+
+[[model]]
+family = "GPT_62_SOL"
+provider = "openai"
+ids = ["gpt-6.2-sol"]
+display_name = "GPT-6.2 Sol"
+  [[model.price]]
+  input = 2.0
+  output = 10.0
+  cache_write = 2.50
+  cache_read = 0.10
+
+[[model]]
+family = "GPT_61_SOL"
+provider = "openai"
+ids = ["gpt-6.1-sol"]
+display_name = "GPT-6.1 Sol"
+  [[model.price]]
+  input = 2.0
+  output = 10.0
+  cache_write = 2.50
+  cache_read = 0.10
+
+[[model]]
+family = "GPT_6_SOL"
+provider = "openai"
+ids = ["gpt-6-sol"]
+display_name = "GPT-6 Sol"
+  [[model.price]]
+  input = 2.0
+  output = 10.0
+  cache_write = 2.50
+  cache_read = 0.20
+
+[[model]]
+family = "GPT_61_TERRA"
+provider = "openai"
+ids = ["gpt-6.1-terra"]
+display_name = "GPT-6.1 Terra"
+  [[model.price]]
+  input = 1.0
+  output = 5.0
+  cache_write = 1.25
+  cache_read = 0.05
+
+[[model]]
+family = "GPT_6_LUNA"
+provider = "openai"
+ids = ["gpt-6-luna"]
+display_name = "GPT-6 Luna"
+  [[model.price]]
+  input = 0.10
+  output = 0.50
+  cache_write = 0.125
+  cache_read = 0.01
+
+[[model]]
+family = "GPT_56_SOL"
+provider = "openai"
+ids = ["gpt-5.6-sol"]
+display_name = "GPT-5.6 Sol"
+  [[model.price]]
+  input = 5.0
+  output = 30.0
+  cache_write = 6.25
+  cache_read = 0.50
+
+[[model]]
+family = "GPT_56_TERRA"
+provider = "openai"
+ids = ["gpt-5.6-terra"]
+display_name = "GPT-5.6 Terra"
+  [[model.price]]
+  input = 2.0
+  output = 12.0
+  cache_write = 2.50
+  cache_read = 0.20
+
+[[model]]
+family = "GPT_56_LUNA"
+provider = "openai"
+ids = ["gpt-5.6-luna"]
+display_name = "GPT-5.6 Luna"
+  [[model.price]]
+  input = 0.20
+  output = 1.20
+  cache_write = 0.25
+  cache_read = 0.02
+
+[[model]]
+family = "GPT_54_MINI"
+provider = "openai"
+ids = ["gpt-5.4-mini"]
+display_name = "GPT-5.4 mini"
+  [[model.price]]
+  input = 0.75
+  output = 4.50
+  cache_write = 0.0
+  cache_read = 0.075
+
+[[model]]
+family = "GPT_54_NANO"
+provider = "openai"
+ids = ["gpt-5.4-nano"]
+display_name = "GPT-5.4 nano"
+  [[model.price]]
+  input = 0.20
+  output = 1.25
+  cache_write = 0.0
+  cache_read = 0.02
+
 
 # ── Canonical ids — RATE_CARD membership ────────────────────────────────────
 # The concrete model ids the rate card recognises; membership is what the ETL
@@ -342,7 +596,8 @@ display_name = "GPT-5.5"
 [canonical_ids]
 anthropic = [
   "claude-opus-5", "claude-sonnet-5",
-  "claude-fable-5",
+  "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+  "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5",
   "claude-opus-4-8", "claude-opus-4-7",
   "claude-opus-4-6", "claude-sonnet-4-6",
   "claude-opus-4-5-20251101", "claude-sonnet-4-5-20250929", "claude-haiku-4-5-20251001",
@@ -352,12 +607,15 @@ anthropic = [
   # Un-dated alias emitted by vendor-shape normalizing adapters (e.g. Kiro).
   "claude-3-5-sonnet",
   # ZhipuAI GLM — surfaced behind a Claude-shape proxy (anthropic pricer);
-  # manifest families route them to dedicated GLM_5 / GLM_51 rates.
-  "glm-5", "glm-5.1",
+  # manifest families route them to their own GLM_* rates.
+  "glm-5", "glm-5.1", "glm-5.2", "glm-5.3", "glm-5.4", "glm-4.7",
 ]
 openai = [
   "gpt-5-codex", "gpt-5.2-codex", "gpt-5.3-codex",
-  "gpt-5.5", "gpt-5.4", "gpt-5", "gpt-5-mini",
+  "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra",
+  "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-6.1-terra", "gpt-6-luna",
+  "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
+  "gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5", "gpt-5-mini",
   "gpt-4o", "gpt-4o-mini", "gpt-4.1",
 ]
 qwen = [

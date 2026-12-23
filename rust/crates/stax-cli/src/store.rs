@@ -33,8 +33,8 @@ const ROWS_WIDTH: usize = 12;
 /// Arguments for `stax store`.
 #[derive(Debug, Args)]
 pub struct StoreArgs {
-    /// Store to read. Defaults to `$STACKUNDERFLOW_HOME/store.db`, else
-    /// `~/.stackunderflow/store.db`.
+    /// Store to read. Defaults to `store.db` in the data folder
+    /// (`$STAXTRACE_HOME`, else `~/.staxtrace`).
     #[arg(long, value_name = "PATH", global = true)]
     pub store: Option<PathBuf>,
 

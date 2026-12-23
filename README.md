@@ -7,7 +7,7 @@ Local-first from the first commit (2026-03-31): no account, no telemetry, nothin
 ## Install
 
 ```bash
-brew install 0bserver07/tap/staxtrace        # macOS (Apple Silicon) + Linux
+brew install 0bserver07/tap/staxtrace        # macOS and Linux
 # or:
 curl -fsSL https://raw.githubusercontent.com/0bserver07/staxtrace/main/install.sh | sh
 
@@ -30,7 +30,7 @@ EGRESS AUDIT — 4 of your 6 coding agents can upload your data
   copilot  Copilot CLI syncs your prompts, its re…  high      set "remoteExport": false in ~/.copilot/setting…
            ↳ ~/.copilot/settings.json: file not present — remoteExport is unset (no local veto)
   claude   An agent copied files to a remote host…  high      review the session; if the host is yours, allow…
-           ↳ session a23e445d: rsync -az --delete ./dist/ deploy.example.com:/opt/app/
+           ↳ session 1a2b3c4d: rsync -az --delete ./dist/ deploy.example.com:/opt/app/
   codex    Codex CLI sends usage and health analy…  medium    set [analytics] enabled = false in ~/.codex/con…
            ↳ ~/.codex/config.toml: analytics.enabled is unset in ~/.codex/config.toml (no local veto)
   copilot  Copilot CLI session data leaves the ma…  medium    set "remote": "off" in ~/.copilot/settings.json…
@@ -41,7 +41,7 @@ EGRESS AUDIT — 4 of your 6 coding agents can upload your data
            ↳ ~/.claude/settings.json: env.DISABLE_TELEMETRY is unset in ~/.claude/settings.json (no local vet…
   cursor   cursor detected — Privacy Mode is acco…  info      —
 
-  transcripts: 327 sessions scanned (20000 tool calls, newest 20000 messages)
+  transcripts: 120 sessions scanned (8000 tool calls, newest 20000 messages)
 
   7 findings · unknown ≠ safe (1 unknown, 1 artifacts not read) · vetoes are suggestions — staxtrace never edits your configs
 ```
@@ -53,8 +53,6 @@ staxtrace already ingested, for every agent at once; when the host is yours,
 config.json) retires the row. Localhost, private networks and your tailnet never need
 listing. The headline counts agents with medium-or-higher findings; low rows — usage
 metrics that carry no code — still print with their veto.
-
-<!-- launch assets: replace the block above with docs/assets/audit.png + GIF from the Mac run -->
 
 Signatures are [declarative JSON](signatures/), one file per agent — **verified or
 explicitly pending, never guessed**. An agent we can't verify audits as *unknown, not
@@ -104,37 +102,7 @@ agent-memory layer with a versioned contract, and an offline chat sidebar — al
 
 ---
 
-> **Formerly published as StackUnderflow.** The engine is the Rust workspace
-> under [`rust/`](rust/) — same store, same schema, no migration. The Python
-> implementation lives on the [`python-legacy`](../../tree/python-legacy)
-> branch in maintenance mode.
-
 ## Quickstart
-
-The first run picks up whatever local sessions you already have under `~/.claude/`, `~/.codex/`, etc.
-
-**Prebuilt binaries** — every [release](../../releases) carries a tarball and a
-`.sha256` per platform (darwin arm64, linux x86_64/arm64 — glibc ≥ 2.39 until the
-static musl builds land; Intel macOS pending):
-
-```bash
-TAG=v1.0.0; TRIPLE=aarch64-apple-darwin       # or your platform
-curl -LO https://github.com/0bserver07/staxtrace/releases/download/$TAG/staxtrace-$TAG-$TRIPLE.tar.gz
-curl -LO https://github.com/0bserver07/staxtrace/releases/download/$TAG/staxtrace-$TAG-$TRIPLE.tar.gz.sha256
-shasum -a 256 -c staxtrace-$TAG-$TRIPLE.tar.gz.sha256
-tar -xzf staxtrace-$TAG-$TRIPLE.tar.gz
-sudo mv staxtrace-$TAG-$TRIPLE/{stax,stax-server,stax-hooks} /usr/local/bin/
-```
-
-**From source** — Rust 1.89+:
-
-```bash
-git clone https://github.com/0bserver07/staxtrace
-cd staxtrace/rust && cargo build --release
-cargo install --path crates/stax-cli --path crates/stax-server --path crates/stax-hooks
-```
-
-Then, whichever route you took:
 
 ```bash
 stax init                                  # dashboard at localhost:8081
@@ -142,54 +110,52 @@ stax hooks install --scope user --inject   # opt-in: past context into live agen
 stax guide install                         # opt-in: teach your agents the commands exist
 ```
 
-**The build produces three binaries, and you need all three.** `stax` is the
-command you type; `stax-server` is the dashboard; `stax-hooks` is the injection
-fast path. `stax` locates the other two *next to its own executable*, so
-installing only `stax` leaves `stax start` failing with
-`No such file or directory` — it is looking for `stax-server`. Install them
-together, or copy all three into one directory on your `PATH`; they carry every
-data file they read, so they run from anywhere.
+The first run picks up whatever sessions you already have under `~/.claude/`,
+`~/.codex/` and the rest. `stax doctor --install` checks the installation.
 
-Do **not** symlink a single binary out of `target/release/` — earlier revisions
-of this README suggested it. It installs one third of the product, and it pins
-your `PATH` to a build directory that the next `cargo clean` or branch switch
-empties.
+`stax` comes with two helpers, `stax-server` (the dashboard) and `stax-hooks`
+(what Claude Code runs). They have to sit next to `stax`, so whichever way you
+install, keep the three together. They carry every file they read.
 
-`stax hooks install` is separate from installing the binaries and is what makes
-the tool proactive: without it, nothing surfaces prior context into a session
-and cross-machine messages sit unread in the inbox. Note that **context
-injection is a second opt-in** — plain `hooks install` registers capture only,
-and you want `--inject` for the memory and inbox delivery described above:
+**By hand.** Every [release](../../releases) has an archive and a `.sha256` for
+Macs with Apple (`aarch64-apple-darwin`) or Intel (`x86_64-apple-darwin`) chips
+and for Linux (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`; these
+run on any distribution):
 
 ```bash
-stax hooks install --scope user --inject --dry-run   # inspect first
-stax hooks install --scope user --inject
+TAG=$(curl -fsSL https://api.github.com/repos/0bserver07/staxtrace/releases/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+TRIPLE=aarch64-apple-darwin                # or your platform
+curl -fLO https://github.com/0bserver07/staxtrace/releases/download/$TAG/staxtrace-$TAG-$TRIPLE.tar.gz
+curl -fLO https://github.com/0bserver07/staxtrace/releases/download/$TAG/staxtrace-$TAG-$TRIPLE.tar.gz.sha256
+shasum -a 256 -c staxtrace-$TAG-$TRIPLE.tar.gz.sha256
+tar -xzf staxtrace-$TAG-$TRIPLE.tar.gz
+sudo mv staxtrace-$TAG-$TRIPLE/{stax,stax-server,stax-hooks} /usr/local/bin/
 ```
 
-It is idempotent, backs the file up first, and touches only its own entries.
-Check any time with `stax hooks status`.
+**From source.** With [rustup](https://rustup.rs), which fetches the right Rust
+by itself:
 
-> **Upgrading from a pre-split install:** older installs wrote hook commands
-> that invoked the Python entry point (`stackunderflow hooks run …`) — a
-> program a Rust-only install no longer has. Re-running `stax hooks install`
-> (or `stax hooks repair`) rewrites those entries in place to the native form,
-> `stax-hooks run …`; the hook ids and every other tool's entries are
-> untouched.
+```bash
+git clone https://github.com/0bserver07/staxtrace
+cd staxtrace/rust
+cargo install --locked --path crates/stax-cli
+cargo install --locked --path crates/stax-server
+cargo install --locked --path crates/stax-hooks
+```
 
-**Python (maintenance mode)** lives on the
-[`python-legacy`](../../tree/python-legacy) branch — same store, same schema;
-the old PyPI packages have been removed — install from this repo.
+**Hooks.** `stax hooks install` is what makes it proactive: without it, nothing
+brings earlier context into a session, and messages from your other machines
+wait in the inbox. Plain `hooks install` only records; `--inject` adds the
+recall and the inbox. It backs your settings up first and touches only its own
+entries.
 
-`stax` is the native binary; `stackunderflow` survives as its long-form alias on the [`python-legacy`](../../tree/python-legacy) branch. Where this README uses the long form, substitute `stax` — same commands, same flags, same output.
+```bash
+stax hooks install --scope user --inject --dry-run   # look first
+stax hooks install --scope user --inject
+stax hooks status
+```
 
-> **Known issue — installing the python-legacy package overwrites the Rust
-> `stax`.** The legacy branch's `pyproject.toml` declares two console scripts,
-> `stackunderflow` **and** `stax`, both pointing at the Python CLI. `stax` is
-> also the native binary's name, so a `pip`/`pipx` install from that branch
-> drops a Python `stax` onto your `PATH` and the native one is silently
-> shadowed — `stax --version` starts answering `stackunderflow, version 0.9.x`
-> instead of `stax 1.0.0`. Re-run the `cargo install` above afterwards, and
-> check `stax --version` whenever you touch the Python package.
+After an upgrade, `stax hooks repair` rewrites entries an older version made.
 
 Browser opens to `http://localhost:8081` with every project the local store knows about, indexed and ready. Background ingest + watcher start immediately; the dashboard is interactive while ingest runs.
 
@@ -198,73 +164,54 @@ If port 8081 is taken: `stax cfg set port 8090` then re-run.
 ```bash
 # common knobs
 stax cfg set port 8090            # change the port
-stax cfg set currency GBP         # display costs in another currency
 stax plan set claude-pro          # track against a monthly budget
 stax init --no-browser            # don't auto-open the browser
-stax --help                       # full CLI  (or: stax --help)
+stax --help                       # the everyday commands; `stax advanced` lists the rest
 ```
-
-### From source
-
-```bash
-git clone https://github.com/0bserver07/staxtrace.git
-cd staxtrace/rust
-cargo build --release
-cargo install --path crates/stax-cli --path crates/stax-server --path crates/stax-hooks
-stax init
-```
-
-(The Nix flake retired with the in-tree Python implementation; it lives on
-[`python-legacy`](../../tree/python-legacy).)
 
 ---
 
-## CLI Tour (Live Terminal Demo)
-
-staxtrace features a robust, colorful terminal interface powered by `rich`. Here is a direct look at the CLI in action, showing how you can query cost, audit waste, and query past sessions:
+## A look at the commands
 
 ### 1. Cost & Ingest Status (`stax status`)
 Get a quick, one-line summary of your active token spending and message counts for the day and the current billing cycle:
 ```bash
 $ stax status
-today: $35.63 (75 msg) | month: $7974.71 (31728 msg)
+today: $4.20 (75 msg) | month: $61.35 (1204 msg)
 ```
 
 ### 2. Multi-project reports (`stax report`)
-Generate high-fidelity, ASCII table summaries of your spending across all active agent workspaces over a custom date range (e.g., the last 7 days):
+What each project cost over a period, the last 7 days unless you say otherwise:
 ```ansi
 $ stax report
 staxtrace — last 7 days
 ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━┓
 ┃ Project                                     ┃     Cost ┃ Messages ┃ Sessions ┃
 ┡━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━┩
-│ -Users-yadkonrad-dev-dev-year26-jan26-Stac… │ $1081.59 │    3,514 │       20 │
-│ -Users-yadkonrad-dev-dev-year26-jan26-new-… │  $635.22 │      998 │        2 │
-│ -Users-yadkonrad-dev-dev-year26-jan26-bour… │  $289.22 │      905 │        2 │
-│ -Users-yadkonrad-dev-dev-year26-feb26-chim… │  $239.58 │    1,254 │       11 │
-│ -Users-yadkonrad-dev-dev-year26-feb26-clau… │  $203.06 │      593 │        4 │
-│ -Users-yadkonrad-dev-dev-year26-may26-Stud… │  $157.24 │      176 │        2 │
+│ -Users-you-code-shop                        │   $12.00 │      820 │        9 │
+│ -Users-you-code-notes                       │    $6.50 │      410 │        4 │
+│ -Users-you-code-website                     │    $1.50 │       96 │        2 │
 └─────────────────────────────────────────────┴──────────┴──────────┴──────────┘
-Total: $2894.57  8,315 messages  59 sessions
+Total: $20.00  1,326 messages  15 sessions
 ```
 
 ### 3. Waste audit & cost optimization (`stax optimize`)
-Run automated, offline waste detectors (looped Q&A pairs, cache thrashing, excessive file re-reads, and unused MCP servers) to cut down your active developer billing:
+Finds waste: questions asked in circles, cache rewrites, files read over and over, MCP servers nobody uses:
 ```ansi
 $ stax optimize
 Waste report — last 30 days
 
 Q&A loops:
-  -Users-yadkonrad-dev-dev-year26-feb26-claude-sessions: 6 looped pair(s)
-    - "if u were to review our entire conversations, whats is the oscillation like?"
+  -Users-you-code-shop: 2 looped pair(s)
+    - "why does the cart total ignore the discount?"
 
 Structural patterns:
-  [HIGH] cache_overhead: 241 session(s) with cache thrash
-      241 session(s) where cache_create_tokens exceed 50% of total input
-      ~289,497,821 wasted tokens
+  [HIGH] cache_overhead: 12 session(s) with cache thrash
+      12 session(s) where cache_create_tokens exceed 50% of total input
+      ~1,250,000 wasted tokens
       fix: Bundle related questions into one session so cache writes amortise.
-  [HIGH] junk_reads: 61 file(s) re-read excessively
-      61 file(s) Read 5+ times in a single session — assistant likely forgot prior reads.
+  [HIGH] junk_reads: 3 file(s) re-read excessively
+      3 file(s) Read 5+ times in a single session — assistant likely forgot prior reads.
       fix: Cache file contents in working memory or use Grep to search.
 ```
 
@@ -272,14 +219,14 @@ Structural patterns:
 Active agents (or developers) query the local store straight from the CLI — `stax memory decisions/file/worked/sessions/ask` — to reuse past decisions and avoid redoing work. Add `--json` to any subcommand for the stable, token-bounded `staxtrace.memory/1` envelope:
 ```ansi
 $ stax memory decisions "cache"
-Past decisions matching 'cache' (14 session(s))
+Past decisions matching 'cache' (2 session(s))
 
-  [claude] 18d87ee4-b01…  2026-05-20T03:21:26  msgs=445  $115.0498
-      -Users-yadkonrad-dev-dev-year26-jan26-staxtrace  /Users/yadkonrad/dev/dev/year26/jan26/staxtrace
-      … remove a leaked email and force-pushed. Please garbage-collect the dangling/unreachable commits so cached SHAs stop resolving.
+  [claude] 1a2b3c4d-000…  2026-05-20T03:21:26  msgs=45  $1.1500
+      -Users-you-code-shop  /Users/you/code/shop
+      … keep prices in the cache for five minutes, not an hour; the discount job runs every ten.
 
-  [claude] 5be67015-9a4…  2026-05-20T01:56:58  msgs=198  $22.2723
-      … memory-and-latency's "no in-process cache" claim was false — `/api/dashboard-data` has a memo cache plus a `project_mart` fast-path.
+  [claude] 5e6f7a8b-000…  2026-05-18T01:56:58  msgs=19  $0.2200
+      … no cache in front of checkout: a stale total is worse than a slow page.
 ```
 
 ---
@@ -360,7 +307,7 @@ flags; every read verb takes `--json`.
 | `reindex` | rebuild the store from source files |
 | `import` | external agent history via a user-supplied export command |
 | `ingest` | PR / CI data (REST backfill + webhook receiver) |
-| `backup` · `sync` | local snapshots · encrypted bring-your-own-bucket |
+| `backup` · `sync` | local snapshots · encrypted totals to a machine you reach over ssh |
 | `cfg` · `clear-cache` · `docs` · `anchor` · `discovery` | settings · cache · offline docs · durable campaign state · citation telemetry |
 
 ## What it does
@@ -378,7 +325,7 @@ flags; every read verb takes `--json`.
 | Pi + OMP | `~/.pi/agent/sessions/`, `~/.omp/agent/sessions/` |
 | Hermes | `~/.hermes/sessions/` |
 
-Thirteen more are registered the same way — KiloCode, Roo Code, OpenCode, Cursor Agent, Qwen, Gemini, Copilot, Codeium, Continue, Droid, Kiro, Antigravity, and Grok — and load automatically wherever their source directories exist. There is no opt-in flag; per-adapter fidelity is curated in `stackunderflow/adapters/capabilities.json`.
+Thirteen more are registered the same way — KiloCode, Roo Code, OpenCode, Cursor Agent, Qwen, Gemini, Copilot, Codeium, Continue, Droid, Kiro, Antigravity, and Grok — and load automatically wherever their source directories exist. There is no opt-in flag; per-adapter fidelity is curated in `rust/assets/adapters/capabilities.json`.
 
 See [docs/multi-provider.md](docs/multi-provider.md) for the per-provider source paths and the cost-source semantics each one uses (rate-card vs estimated).
 
@@ -389,7 +336,6 @@ See [docs/multi-provider.md](docs/multi-provider.md) for the per-provider source
 - **Yield analysis** — correlates sessions with `git log` per cwd: productive (commit followed within 24h) / reverted / abandoned / no-repo. Use it to find which sessions actually shipped code.
 - **Optimize** — eight waste detectors: looped Q&A, bloated CLAUDE.md, unused MCP servers, ghost agents, low read-to-edit ratio, junk reads, cache overhead, bash-output limits. Each finding ships with a one-line suggested fix.
 - **Context-budget estimator** — what your system prompt + MCP servers + skills + memory files cost on every turn before you type anything.
-- **Multi-currency** — pick any 3-letter ISO code; FX rates from the public Frankfurter API (24h cached, ECB snapshot fallback when offline).
 - **Model aliases** — for proxied model ids (OpenRouter, Replicate, internal gateways): `cfg model-alias set openrouter/claude-opus claude-opus-4-6` and the cost layer prices it at the canonical rate.
 - **Fast-mode multiplier** — Claude Opus priority tier (`service_tier="priority"`) bills at 6×; detected from the JSONL and threaded through the cost layer end-to-end.
 
@@ -405,7 +351,7 @@ See [docs/multi-provider.md](docs/multi-provider.md) for the per-provider source
 - **Auto-tagging** — sessions get tagged by language, framework, topic, intent (`build`, `fix`, `explore`, `refactor`, `test`, `ops`).
 
 ### Meta agent (Ask staxtrace)
-A **right-docked sidebar** lets you talk to an Ollama LLM about your own coding history. It calls a catalogue of read-only backend tools (search past decisions, find sessions touching a file, get a project's cost summary, replay a session's filesystem mutations, …) and answers in prose. Recommended models: `qwen2.5-coder`, `llama3.2`. The chat talks only to Ollama — local at `localhost:11434` by default, or the endpoint you set via `STACKUNDERFLOW_OLLAMA_URL` (+ `STACKUNDERFLOW_OLLAMA_API_KEY`); with no reachable endpoint the sidebar surfaces a banner. See [docs/meta-agent.md](docs/meta-agent.md).
+A **right-docked sidebar** lets you talk to an Ollama LLM about your own coding history. It calls a catalogue of read-only backend tools (search past decisions, find sessions touching a file, get a project's cost summary, replay a session's filesystem mutations, …) and answers in prose. Recommended models: `qwen2.5-coder`, `llama3.2`. The chat talks only to Ollama — local at `localhost:11434` by default, or the endpoint you set via `STAXTRACE_OLLAMA_URL` (+ `STAXTRACE_OLLAMA_API_KEY`); with no reachable endpoint the sidebar surfaces a banner. See [docs/meta-agent.md](docs/meta-agent.md).
 
 ![Ask staxtrace: a local model answering from your own session history via read-only tools](assets/agent-sidebar.png)
 
@@ -420,12 +366,15 @@ A coding agent — Claude Code, Cursor, Codex, or anything that can run a shell 
 
 - **`stax memory decisions "<text>"`** — past decisions on a topic. **`stax memory file <path>`** — a file's history: prior edits, failure modes, and a risk summary. **`stax memory worked "<action>"`** — outcome-aware recall that returns sessions whose *later turns confirmed or contradicted* the action, with a confidence score so silence isn't mistaken for success. **`stax memory sessions [path]`** — sessions that touched a path. **`stax memory ask "<question>"`** — a natural-language query over the whole store.
 - **Lexical + semantic ranking.** Candidates rank by FTS5 + bm25; `stax memory ask` fuses that keyword search with a local semantic vector search (reciprocal-rank fusion) over Ollama-served embeddings (default `nomic-embed-text`), and degrades cleanly to keyword-only when Ollama isn't running — so it always answers, and gets sharper when a local model is available.
-- **A formal, versioned contract.** Add `--json` to any subcommand for the `staxtrace.memory/1` envelope — a stable, token-bounded shape (`schema`, `command`, `results[]`, `token_estimate`, `budget`, `truncated`) frozen by a JSON-Schema, with golden fixtures for every subcommand × {success, empty, error} and a stdlib validator (`scripts/check_memory_contract.py`) enforced in CI. Any harness, not just Python, can parse it. (The older `find-sessions-*` / `search-past-decisions` names remain as aliases, with an opt-in `--use-embeddings`.)
+- **A formal, versioned contract.** Add `--json` to any subcommand for the `staxtrace.memory/1` envelope — a stable, token-bounded shape (`schema`, `command`, `results[]`, `token_estimate`, `budget`, `truncated`) frozen by a JSON-Schema, with golden fixtures for every subcommand × {success, empty, error}, checked in CI. Any harness can parse it. (The older `find-sessions-*` / `search-past-decisions` names remain as aliases, with an opt-in `--use-embeddings`.)
 - **`stax skills generate`** — mines this store for project-specific workflow patterns and emits Claude Code `SKILL.md` files; the shipped skills auto-surface prior context when you open a project or name a file. Project-scoped by default.
 - **Bookmarks** — pin conversations you want to find later.
 
 ### Real-time sync
-A `watchfiles`-backed daemon thread watches every registered adapter's source paths. On any change → ingest the new bytes → normalize → refresh marts. Source-file write to dashboard data fresh in ~400ms. Disable with `--no-watcher`.
+A watcher follows the folders your agents write to. New lines are read, priced
+and added to the summaries within seconds; with a very large history it paces
+itself, and a busy session can take a few minutes to show. `--no-watcher` turns
+it off.
 
 ![The ETL pipeline panel: watcher status, event count, and per-mart watermarks](assets/etl.png)
 
@@ -445,7 +394,7 @@ stax backup list
 stax backup restore <name>
 ```
 
-Snapshots land under `~/.stackunderflow/backups/<ts>[-label]/`. Unchanged files are hard-linked from the previous snapshot, so a daily backup of a quiet `~/.claude/` is roughly zero on-disk delta. Full surface in [docs/backup.md](docs/backup.md).
+Snapshots land under `~/.staxtrace/backups/<ts>[-label]/`. Unchanged files are hard-linked from the previous snapshot, so a daily backup of a quiet `~/.claude/` is roughly zero on-disk delta. Full surface in [docs/backup.md](docs/backup.md).
 
 ### Chat sidebar
 A header toggle slides in a chat drawer that streams from a **local** Ollama instance (proxied through `/api/ollama-api/*`, default upstream `http://localhost:11434`). Pick a pulled model, type, get a streamed reply — nothing leaves the machine. Empty model list = Ollama not running. See [docs/chat.md](docs/chat.md).
@@ -476,7 +425,7 @@ flowchart TD
     subgraph Engine ["⚡ staxtrace Core Engine"]
         Watcher["Filesystem Watcher<br/>• 200ms debounce<br/>• ~400ms fresh sync"]
         Ingest["Ingest & Normalizer<br/>• Standardizes events<br/>• Computes costs offline"]
-        Store[("SQLite Store<br/>~/.stackunderflow/store.db")]
+        Store[("SQLite Store<br/>~/.staxtrace/store.db")]
         ETL["Mart Builder (ETL)<br/>• Aggregates 8 reporting marts<br/>• Correlates Git yields"]
     end
     class Watcher,Ingest,ETL pipeline;
@@ -484,7 +433,7 @@ flowchart TD
 
     %% 3. Interfaces & Presentation
     subgraph Frontends ["🖥️ Interfaces & Presenters"]
-        API["FastAPI REST Web Server<br/>• Serving /api/* routes"]
+        API["Web server<br/>• Serving /api/* routes"]
         CLI["Command Line Interface (CLI)<br/>• stax today / month<br/>• stax optimize / report<br/>• stax memory (agent queries)"]
     end
     class API interface;
@@ -520,7 +469,8 @@ flowchart TD
     CLI <-->|Developer CLI Reports| Dashboard
 ```
 
-Most dashboard routes read from the marts when populated, falling back to a live aggregation pass otherwise. On a 247K-message store the cold-load went from 2.5s to <50ms warm. A new install starts on the empty-mart fallback path (still functional, just slower); the first watcher cycle or `stax etl backfill` populates the marts.
+The dashboard reads the summaries where it can and works from the messages where
+it can't yet, so a new install works while its first read is still running.
 
 ```
 rust/crates/
@@ -538,13 +488,9 @@ rust/crates/
 ui/                 # React + TypeScript + Tailwind + Recharts (builds into stax-server)
 ```
 
-The Python implementation this was ported from — `stackunderflow/` with its
-`adapters/`, `etl/`, `routes/`, `services/`, `cli.py` and `server.py` — lives on
-the [`python-legacy`](../../tree/python-legacy) branch. Comments throughout the
-Rust tree cite those files by path; they are provenance, and that is where to
-find them.
-
-For the deeper design rationale see `docs/specs/etl-architecture.md`. For the on-disk schema as a versioned spec other tools can target: [docs/specs/session-schema-v1.md](docs/specs/session-schema-v1.md) (+ [adapter-contract.md](docs/specs/adapter-contract.md) for the source-adapter Protocol). For the state-of-the-codebase walkthrough (recent history, gotchas, real-data state, what's left) see [docs/HANDOFF.md](docs/HANDOFF.md).
+Design notes: [the pipeline](docs/specs/etl-architecture.md), [the store's
+schema](docs/specs/session-schema-v1.md) and [the adapter
+contract](docs/specs/adapter-contract.md).
 
 ---
 
@@ -561,58 +507,17 @@ stax store tail --json                              # staxtrace.observe/1
 ```
 
 Every envelope carries `schema`, is token-bounded, and has golden fixtures per
-subcommand. Parse it from any language; nothing here needs a Python import.
+subcommand. Parse it from any language.
 
 Inside the workspace, the crates are the seams — `stax-core` (store, schema),
 `stax-memory` (the envelope types), `stax-reports` (aggregation, no HTTP),
 `stax-adapters` (the 20 parsers). See [`rust/README.md`](rust/README.md).
 
-<details>
-<summary><b>The Python library API (python-legacy branch)</b></summary>
-
-The pre-split Python package exposed an importable API. It is unchanged on the
-[`python-legacy`](../../tree/python-legacy) branch and documented here for
-anyone still running it — it is **not** installable from `main`.
-
-```python
-import stackunderflow
-
-# Every project the local store knows about, provider-tagged.
-projects = stackunderflow.list_projects()
-# [{"slug": ..., "provider": "claude" | "codex" | "cursor" | ...,
-#   "display_name": ..., "path": ..., "first_seen": ..., "last_modified": ...}]
-
-# Filter to one provider:
-codex_only = stackunderflow.list_projects(provider="codex")
-
-# Sessions for a project:
-sessions = stackunderflow.list_sessions("project-slug")
-# [{"session_id": ..., "first_ts": ..., "last_ts": ..., "message_count": ...}]
-
-# Pipeline-formatted messages + statistics for one project:
-messages, stats = stackunderflow.process(projects[0]["slug"])
-print(f"Sessions: {stats['overview']['sessions']}")
-print(f"Cost: ${stats['overview']['total_cost']:.2f}")
-```
-
-`list_projects()` returns `[]` rather than raising when the store doesn't exist yet. `process()` raises `KeyError` when the slug isn't found.
-
-For lower-level access:
-
-```python
-from stackunderflow.store import db, queries, mart_queries
-from stackunderflow.etl import backfill, watermark
-from stackunderflow.etl.normalize import get as get_normalizer
-from stackunderflow.infra.discovery import locate_logs
-```
-
-</details>
-
 ---
 
 ## Claude Code skills
 
-staxtrace ships a set of [Claude Code skills](https://code.claude.com/docs/en/skills) that turn the local store into a reflex: Claude Code automatically surfaces prior session context when you start work in a project, mention a specific file, or reference a past decision. Install with `cp -r stackunderflow/skills/* ~/.claude/skills/` — see [docs/skills.md](docs/skills.md) for trigger semantics and example transcripts.
+staxtrace ships a set of [Claude Code skills](https://code.claude.com/docs/en/skills) that turn the local store into a reflex: Claude Code automatically surfaces prior session context when you start work in a project, mention a specific file, or reference a past decision. Install them with `stax init --install-skills` — see [docs/skills.md](docs/skills.md) for trigger semantics and example transcripts.
 
 ---
 
@@ -634,13 +539,9 @@ curl -X POST http://127.0.0.1:8081/api/etl/backfill
 
 # Disable the watcher (headless / debugging)
 stax start --no-watcher
-# or via env var:
-STACKUNDERFLOW_DISABLE_WATCHER=1 stax start
 
 # Skip the watcher single-instance lock (multi-server, or stale lock file)
 stax start --no-lock
-# or via env var:
-STACKUNDERFLOW_DISABLE_LOCK=1 stax start
 ```
 
 Watcher state (including the PID currently holding the watcher lock),
@@ -665,14 +566,13 @@ Selected keys (full list in [docs/cli-reference.md](docs/cli-reference.md)):
 | `port` | `8081` | Server port |
 | `host` | `127.0.0.1` | Bind address |
 | `auto_browser` | `true` | Open browser on start |
-| `currency` | `USD` | Display currency (any 3-letter ISO) |
 | `model_aliases` | `{}` | Proxy id → canonical (manage via `cfg model-alias`) |
 | `plan_name` | unset | Active plan preset (`claude-pro`, `claude-max`, `cursor-pro`, `cursor-max`, `custom`) |
 | `plan_monthly_usd` | `0.0` | Monthly budget (USD) |
 | `plan_reset_day` | `1` | Day of month the budget resets |
 | `auto_reindex_on_ingest` | `true` | Refresh search/qa/tags after each ingest |
 
-Env vars override the persisted file. The Python descriptor in `stackunderflow/settings.py` resolves env → file → default lazily on every read.
+Env vars override the persisted file.
 
 ---
 
@@ -691,17 +591,16 @@ Everything runs locally. Nothing about your sessions, prompts, or code leaves th
 
 The other adapters add more source roots wherever their source directories exist. Full path list in [docs/multi-provider.md](docs/multi-provider.md).
 
-**What it writes** — `~/.stackunderflow/` only.
+**What it writes** — `~/.staxtrace/`, plus the agent files you ask it to change (`hooks install`, `guide install`, `init --install-skills`, `skills generate`).
 - `store.db` — SQLite, WAL mode, the source of truth
-- `cache/` — currency rates (24h), Cursor vscdb fingerprint cache
 - `backups/` — only when you run `backup create`. Plain copy of `~/.claude/` snapshots — protect this directory.
 
-**What leaves your machine** — only when explicitly enabled:
-- Pricing snapshot from `github.com/BerriAI/litellm` (no user data sent; hardcoded fallback in `infra/costs.py`)
-- FX rates from `api.frankfurter.app` when `currency != USD` (no user data sent; ECB snapshot fallback embedded in `infra/currency.py`)
-- Chat and embedding requests to the Ollama endpoint you configure with `STACKUNDERFLOW_OLLAMA_URL` (these carry message text from your store). Unset, the only Ollama endpoint tried is local `localhost:11434` — or nothing at all.
+**What leaves your machine** — nothing, until you run one of these:
+- `stax memory ask` and `embed`, the chat and session grading send your question or message text to Ollama. That is `localhost:11434` unless you point `STAXTRACE_OLLAMA_URL` elsewhere.
+- `stax ingest github` asks GitHub about your pull requests.
+- `stax sync`, `msg`, `observe` and `--at` connect to machines you registered, over ssh.
 
-No telemetry. No tracking. No crash reports. No analytics. The app is a single binary that talks to your filesystem and your browser.
+Prices ship with each release; nothing is downloaded. No account, no telemetry, no crash reports.
 
 ---
 
@@ -717,22 +616,12 @@ cargo fmt --check
 
 # The React frontend (build output embeds into stax-server)
 cd ../ui && npm install && npm run build
-
-# Lint
-ruff check stackunderflow/
-
-# Frontend
-cd stackunderflow-ui
 npm run typecheck
-npm run build                          # outputs to ../stackunderflow/static/react/
-node --test tests/services/*.test.ts   # unit tests via Node 22+ built-in runner
+node --test tests/services/*.test.ts   # unit tests, Node 22+ built-in runner
 ```
 
-For an architecture walkthrough oriented at a new contributor or agent: [docs/HANDOFF.md](docs/HANDOFF.md).
-
-For per-component design specs: [docs/specs/](docs/specs/).
-
-For adapters: [docs/adapters.md](docs/adapters.md) walks through writing one.
+[CONTRIBUTING.md](CONTRIBUTING.md) has the details, [docs/adapters.md](docs/adapters.md) walks through adding an
+agent, and [docs/specs/](docs/specs/) has the design of each part.
 
 ---
 

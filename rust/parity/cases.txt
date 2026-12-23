@@ -23,8 +23,8 @@
 B-dec-text          | repo | memory decisions cache
 B-dec-json          | repo | memory decisions cache --json
 B-dec-format-json   | repo | memory decisions cache --format json
-B-dec-proj          | repo | memory decisions cache --project -Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow
-B-dec-proj-json     | repo | memory decisions cache --project -Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow --json
+B-dec-proj          | repo | memory decisions cache --project -Users-developer-dev-dev-year26-jan26-StackUnderflow
+B-dec-proj-json     | repo | memory decisions cache --project -Users-developer-dev-dev-year26-jan26-StackUnderflow --json
 F-dec-phrase        | repo | memory decisions 'cache lookup'
 F-dec-phrase-json   | repo | memory decisions 'cache lookup' --json
 F-dec-operator      | repo | memory decisions 'use NOT null' --json
@@ -57,7 +57,7 @@ B-dec-cwd-py        | py   | memory decisions cache --json
 # ── memory worked ────────────────────────────────────────────────────────────
 B-wrk-text          | repo | memory worked pytest
 B-wrk-json          | repo | memory worked pytest --json
-B-wrk-proj          | repo | memory worked pytest --project -Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow --json
+B-wrk-proj          | repo | memory worked pytest --project -Users-developer-dev-dev-year26-jan26-StackUnderflow --json
 F-wrk-phrase        | repo | memory worked 'add caching' --json
 F-wrk-tool          | repo | memory worked Edit --json
 B-wrk-limit2        | repo | memory worked pytest --limit 2 --json
@@ -68,35 +68,35 @@ B-wrk-empty-json    | repo | memory worked '   ' --json
 B-wrk-cwd-py        | py   | memory worked pytest --json
 
 # ── memory file ──────────────────────────────────────────────────────────────
-F-file-cli          | repo | memory file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py
-F-file-cli-json     | repo | memory file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --json
-F-file-server       | repo | memory file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: server.py
-F-file-server-json  | repo | memory file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: server.py --json
-F-file-discovery    | repo | memory file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: services/discovery.py --json
-B-file-limit5       | repo | memory file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --limit 5 --json
-B-file-since        | repo | memory file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --since 30d --json
-B-file-budget       | repo | memory file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --context-budget 250 --json
+F-file-cli          | repo | memory file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py
+F-file-cli-json     | repo | memory file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --json
+F-file-server       | repo | memory file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: server.py
+F-file-server-json  | repo | memory file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: server.py --json
+F-file-discovery    | repo | memory file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: services/discovery.py --json
+B-file-limit5       | repo | memory file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --limit 5 --json
+B-file-since        | repo | memory file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --since 30d --json
+B-file-budget       | repo | memory file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --context-budget 250 --json
 B-file-missing      | repo | memory file /no/such/file/anywhere.py
 B-file-missing-json | repo | memory file /no/such/file/anywhere.py --json
 B-file-relative     | repo | memory file rust/ci.sh --json
 B-file-tilde        | repo | memory file ~/.claude/settings.json --json
-B-file-dir          | repo | memory file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow --json
+B-file-dir          | repo | memory file /Users/developer/dev_dev/year26/jan26/StackUnderflow --json
 
 # ── memory sessions ──────────────────────────────────────────────────────────
 B-ses-cwd           | repo | memory sessions
 B-ses-cwd-json      | repo | memory sessions --json
-B-ses-dir           | repo | memory sessions /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow
-B-ses-dir-json      | repo | memory sessions /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow --json
-F-ses-file          | repo | memory sessions /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py
-F-ses-file-json     | repo | memory sessions /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --json
+B-ses-dir           | repo | memory sessions /Users/developer/dev_dev/year26/jan26/StackUnderflow
+B-ses-dir-json      | repo | memory sessions /Users/developer/dev_dev/year26/jan26/StackUnderflow --json
+F-ses-file          | repo | memory sessions /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py
+F-ses-file-json     | repo | memory sessions /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --json
 F-ses-file-local    | repo | memory sessions rust/ci.sh --json
-B-ses-proj          | repo | memory sessions --project -Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow --json
+B-ses-proj          | repo | memory sessions --project -Users-developer-dev-dev-year26-jan26-StackUnderflow --json
 B-ses-proj-empty    | repo | memory sessions --project '' --json
-B-ses-since         | repo | memory sessions /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow --since 7d --json
+B-ses-since         | repo | memory sessions /Users/developer/dev_dev/year26/jan26/StackUnderflow --since 7d --json
 V-ses-since-bad     | repo | memory sessions --since notadate --json
-B-ses-limit2        | repo | memory sessions /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow --limit 2 --json
-B-ses-budget150     | repo | memory sessions /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow --context-budget 150 --json
-B-ses-budget0       | repo | memory sessions /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow --context-budget 0 --json
+B-ses-limit2        | repo | memory sessions /Users/developer/dev_dev/year26/jan26/StackUnderflow --limit 2 --json
+B-ses-budget150     | repo | memory sessions /Users/developer/dev_dev/year26/jan26/StackUnderflow --context-budget 150 --json
+B-ses-budget0       | repo | memory sessions /Users/developer/dev_dev/year26/jan26/StackUnderflow --context-budget 0 --json
 B-ses-tilde         | repo | memory sessions ~/.claude --json
 B-ses-cwd-tmp       | tmp  | memory sessions --json
 B-ses-cwd-py        | py   | memory sessions --json
@@ -104,7 +104,7 @@ B-ses-cwd-py        | py   | memory sessions --json
 # ── memory ask (D2) ──────────────────────────────────────────────────────────
 D2-ask-text         | repo | memory ask 'how does caching work'
 D2-ask-json         | repo | memory ask 'how does caching work' --json
-D2-ask-proj         | repo | memory ask 'how does caching work' --project -Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow --json
+D2-ask-proj         | repo | memory ask 'how does caching work' --project -Users-developer-dev-dev-year26-jan26-StackUnderflow --json
 D2-ask-limit        | repo | memory ask pytest --limit 3 --json
 D2-ask-budget       | repo | memory ask pytest --context-budget 300 --json
 D2-ask-empty        | repo | memory ask '' --json
@@ -115,8 +115,8 @@ D2-ask-cwd-tmp      | tmp  | memory ask pytest --json
 # ── resume ───────────────────────────────────────────────────────────────────
 R-res-cwd           | repo | resume
 R-res-cwd-json      | repo | resume --json
-R-res-path          | repo | resume /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow
-R-res-path-json     | repo | resume /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow --json
+R-res-path          | repo | resume /Users/developer/dev_dev/year26/jan26/StackUnderflow
+R-res-path-json     | repo | resume /Users/developer/dev_dev/year26/jan26/StackUnderflow --json
 R-res-provider      | repo | resume --provider claude --json
 R-res-prov-prefix   | repo | resume -p cod --json
 R-res-limit1        | repo | resume --limit-per-provider 1 --json
@@ -129,32 +129,32 @@ R-res-home          | repo | resume ~/.claude --json
 R-res-tieorder      | repo | resume / --limit-per-provider 2000 --json
 
 # ── find-sessions-in-path (alias, RS-1-011) ──────────────────────────────────
-A-inp-text          | repo | find-sessions-in-path /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow
-A-inp-json          | repo | find-sessions-in-path /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow --format json
-A-inp-provider      | repo | find-sessions-in-path /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow --provider codex --format json
-A-inp-prov-claude   | repo | find-sessions-in-path /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow --provider claude --format json
-A-inp-prov-empty    | repo | find-sessions-in-path /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow --provider '' --format json
-A-inp-budget150     | repo | find-sessions-in-path /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow --context-budget 150 --format json
-A-inp-since-limit   | repo | find-sessions-in-path /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow --since 7d --limit 2 --format json
-A-inp-limit-neg     | repo | find-sessions-in-path /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow --limit -1 --format json
-A-inp-since-bad     | repo | find-sessions-in-path /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow --since notadate
+A-inp-text          | repo | find-sessions-in-path /Users/developer/dev_dev/year26/jan26/StackUnderflow
+A-inp-json          | repo | find-sessions-in-path /Users/developer/dev_dev/year26/jan26/StackUnderflow --format json
+A-inp-provider      | repo | find-sessions-in-path /Users/developer/dev_dev/year26/jan26/StackUnderflow --provider codex --format json
+A-inp-prov-claude   | repo | find-sessions-in-path /Users/developer/dev_dev/year26/jan26/StackUnderflow --provider claude --format json
+A-inp-prov-empty    | repo | find-sessions-in-path /Users/developer/dev_dev/year26/jan26/StackUnderflow --provider '' --format json
+A-inp-budget150     | repo | find-sessions-in-path /Users/developer/dev_dev/year26/jan26/StackUnderflow --context-budget 150 --format json
+A-inp-since-limit   | repo | find-sessions-in-path /Users/developer/dev_dev/year26/jan26/StackUnderflow --since 7d --limit 2 --format json
+A-inp-limit-neg     | repo | find-sessions-in-path /Users/developer/dev_dev/year26/jan26/StackUnderflow --limit -1 --format json
+A-inp-since-bad     | repo | find-sessions-in-path /Users/developer/dev_dev/year26/jan26/StackUnderflow --since notadate
 A-inp-cwd-tmp       | tmp  | find-sessions-in-path . --format json
 
 # ── find-sessions-touching-file (alias, RS-1-012) ────────────────────────────
-A-tch-text          | repo | find-sessions-touching-file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py
-A-tch-json          | repo | find-sessions-touching-file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --format json
-A-tch-mode-read     | repo | find-sessions-touching-file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: services/discovery.py --mode read
-A-tch-mode-write    | repo | find-sessions-touching-file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --mode write --format json
-A-tch-mode-any2     | repo | find-sessions-touching-file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: services/discovery.py --mode any --limit 2
-A-tch-budget250     | repo | find-sessions-touching-file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: services/discovery.py --context-budget 250 --format json
-A-tch-limit3        | repo | find-sessions-touching-file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: server.py --limit 3
+A-tch-text          | repo | find-sessions-touching-file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py
+A-tch-json          | repo | find-sessions-touching-file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --format json
+A-tch-mode-read     | repo | find-sessions-touching-file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: services/discovery.py --mode read
+A-tch-mode-write    | repo | find-sessions-touching-file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --mode write --format json
+A-tch-mode-any2     | repo | find-sessions-touching-file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: services/discovery.py --mode any --limit 2
+A-tch-budget250     | repo | find-sessions-touching-file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: services/discovery.py --context-budget 250 --format json
+A-tch-limit3        | repo | find-sessions-touching-file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: server.py --limit 3
 A-tch-tilde         | repo | find-sessions-touching-file '~/.claude/settings.json' --format json
 A-tch-relative      | repo | find-sessions-touching-file rust/ci.sh --format json
 
 # ── search-past-decisions (alias, RS-1-020) ──────────────────────────────────
 A-dec-text          | repo | search-past-decisions cache
 A-dec-json          | repo | search-past-decisions cache --format json
-A-dec-proj-limit3   | repo | search-past-decisions cache --limit 3 --project -Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow --format json
+A-dec-proj-limit3   | repo | search-past-decisions cache --limit 3 --project -Users-developer-dev-dev-year26-jan26-StackUnderflow --format json
 A-dec-empty         | repo | search-past-decisions '' --format json
 A-dec-punct         | repo | search-past-decisions '!!!' --format json
 A-dec-phrase        | repo | search-past-decisions 'cache lookup' --format json
@@ -171,20 +171,20 @@ A-dec-cwd-py        | py   | search-past-decisions pytest --format json
 A-wrk-text          | repo | find-sessions-where-action-worked pytest
 A-wrk-json          | repo | find-sessions-where-action-worked pytest --format json
 A-wrk-verbose       | repo | find-sessions-where-action-worked pytest -v
-A-wrk-file          | repo | find-sessions-where-action-worked pytest --file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --format json
+A-wrk-file          | repo | find-sessions-where-action-worked pytest --file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --format json
 A-wrk-minconf0      | repo | find-sessions-where-action-worked Edit --min-confidence 0.0 --format json
 A-wrk-minconf9      | repo | find-sessions-where-action-worked pytest --min-confidence 0.9 --format json
 A-wrk-phrase        | repo | find-sessions-where-action-worked 'add caching' --format json
 A-wrk-since-bad     | repo | find-sessions-where-action-worked pytest --since notadate
 
 # ── find-failure-modes-for-file (alias, RS-1-010) ────────────────────────────
-A-fail-text         | repo | find-failure-modes-for-file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py
-A-fail-json         | repo | find-failure-modes-for-file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --min-confidence 0.0 --format json
-A-fail-verbose      | repo | find-failure-modes-for-file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py -v
-A-fail-since        | repo | find-failure-modes-for-file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: server.py --since 30d --format json
+A-fail-text         | repo | find-failure-modes-for-file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py
+A-fail-json         | repo | find-failure-modes-for-file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --min-confidence 0.0 --format json
+A-fail-verbose      | repo | find-failure-modes-for-file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py -v
+A-fail-since        | repo | find-failure-modes-for-file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: server.py --since 30d --format json
 A-fail-relative     | repo | find-failure-modes-for-file rust/ci.sh
-A-fail-conf-space   | repo | find-failure-modes-for-file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --min-confidence ' 0.0 ' --format json
-A-fail-since-bad    | repo | find-failure-modes-for-file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --since notadate
+A-fail-conf-space   | repo | find-failure-modes-for-file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --min-confidence ' 0.0 ' --format json
+A-fail-since-bad    | repo | find-failure-modes-for-file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --since notadate
 
 # ── Rust-only commands (round-trip, no Python counterpart) ───────────────────
 rust:anchor-roundtrip  | repo | anchor
@@ -461,8 +461,8 @@ T3-report-7days       | repo | report -p 7days --no-auto-ingest
 T3-report-30days-json | repo | report -p 30days --format json --no-auto-ingest
 T3-report-month       | repo | report -p month --no-auto-ingest
 T3-report-today       | repo | report -p today --no-auto-ingest
-T3-report-project     | repo | report -p all --project -home-tmos --no-auto-ingest
-T3-report-exclude     | repo | report -p all --exclude -home-tmos --format json --no-auto-ingest
+T3-report-project     | repo | report -p all --project -home-user --no-auto-ingest
+T3-report-exclude     | repo | report -p all --exclude -home-user --format json --no-auto-ingest
 T3-report-provider    | repo | report -p all --provider claude --no-auto-ingest
 T3-report-badperiod   | repo | report -p nope --no-auto-ingest
 T3-report-fmt-text    | repo | report -p all --format text --no-auto-ingest
@@ -647,10 +647,10 @@ T5-cmp-fmt-text       | repo | compare -p all --format text --no-auto-ingest
 T5-cmp-prov           | repo | compare -p all --provider claude --no-auto-ingest
 T5-cmp-prov-miss      | repo | compare -p all --provider nosuch --no-auto-ingest
 T5-cmp-prov-empty     | repo | compare -p all --provider '' --no-auto-ingest
-T5-cmp-proj           | repo | compare -p all --project -Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow --no-auto-ingest
+T5-cmp-proj           | repo | compare -p all --project -Users-developer-dev-dev-year26-jan26-StackUnderflow --no-auto-ingest
 T5-cmp-proj-miss      | repo | compare -p all --project nosuchproject --no-auto-ingest
-T5-cmp-proj-two       | repo | compare -p all --project -Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow --project nosuch --no-auto-ingest
-T5-cmp-proj-prov      | repo | compare -p all --project -Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow --provider claude --no-auto-ingest
+T5-cmp-proj-two       | repo | compare -p all --project -Users-developer-dev-dev-year26-jan26-StackUnderflow --project nosuch --no-auto-ingest
+T5-cmp-proj-prov      | repo | compare -p all --project -Users-developer-dev-dev-year26-jan26-StackUnderflow --provider claude --no-auto-ingest
 
 # ── optimize (plain click.echo; `-p` is FREE TEXT, so a bad one is exit 1) ───
 T5-opt-default        | repo | optimize --no-auto-ingest
@@ -658,8 +658,8 @@ T5-opt-json           | repo | optimize --format json --no-auto-ingest
 T5-opt-all            | repo | optimize -p all --no-auto-ingest
 T5-opt-today          | repo | optimize -p today --no-auto-ingest
 T5-opt-badperiod      | repo | optimize -p nope --no-auto-ingest
-T5-opt-proj           | repo | optimize -p all --project -Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow --no-auto-ingest
-T5-opt-exclude-json   | repo | optimize -p all --exclude -Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow --format json --no-auto-ingest
+T5-opt-proj           | repo | optimize -p all --project -Users-developer-dev-dev-year26-jan26-StackUnderflow --no-auto-ingest
+T5-opt-exclude-json   | repo | optimize -p all --exclude -Users-developer-dev-dev-year26-jan26-StackUnderflow --format json --no-auto-ingest
 
 # ── export (a WRITER: every row writes INTO the case-local home, so the
 #    harness's `diff -r` compares the CSV/JSON bytes, not just the echo line) ─
@@ -695,7 +695,7 @@ T5-bm-show-month      | repo | benchmark show --period month
 T5-bm-show-json       | repo | benchmark show --json
 T5-bm-show-badperiod  | repo | benchmark show --period yesterday
 T5-bm-show-intent     | repo | benchmark show --intent fix --json
-T5-bm-show-proj       | repo | benchmark show --project -Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow
+T5-bm-show-proj       | repo | benchmark show --project -Users-developer-dev-dev-year26-jan26-StackUnderflow
 T5-bm-rec             | repo | benchmark recommend --intent fix
 T5-bm-rec-json        | repo | benchmark recommend --intent fix --json
 T5-bm-rec-full        | repo | benchmark recommend --intent build --size large --language python --json
@@ -820,9 +820,9 @@ T6-risk-missing-json  | home@home:risk-corpus | risk file /no/such/file/anywhere
 T6-risk-dir-json      | home@home:risk-corpus | risk file /tmp --format json
 T6-risk-tilde-json    | home@home:risk-corpus | risk file '~/store.db' --format json
 T6-risk-rel-json      | home@home:risk-corpus | risk file store.db --format json
-T6-risk-live          | repo | risk file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py
-T6-risk-live-json     | repo | risk file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --format json
-T6-risk-live-server   | repo | risk file /Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow/python-legacy: server.py --format json
+T6-risk-live          | repo | risk file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py
+T6-risk-live-json     | repo | risk file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: cli.py --format json
+T6-risk-live-server   | repo | risk file /Users/developer/dev_dev/year26/jan26/StackUnderflow/python-legacy: server.py --format json
 T6-risk-live-cwd-tmp  | tmp  | risk file cli.py --format json
 
 # ── etl status (read-only; the WRITER `etl backfill` is a procedure, below) ──

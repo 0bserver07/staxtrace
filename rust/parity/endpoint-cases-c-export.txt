@@ -75,11 +75,11 @@
 # which is inside the differ's 300 s timeout with room to spare.
 #
 # Fixtures, measured on `.parity-state/fresh`:
-#   -media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow   claude, 1,279 messages
-#   -Users-yadkonrad-dev-dev-year26-jun26-worldcup             claude, 32 messages
+#   -media-user-datadisk-dev-dev-year26-jul26-StackUnderflow   claude, 1,279 messages
+#   -Users-developer-dev-dev-year26-jun26-worldcup             claude, 32 messages
 #   providers present: claude, codex, cursor, gemini, grok, antigravity, …
 
-P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 
 # ── CSV, the cheap window: every query-parameter branch ──────────────────────
 X-csv-today         | GET | /api/export?format=csv&period=today | -
@@ -88,12 +88,12 @@ X-csv-prov-none     | GET | /api/export?format=csv&period=today&provider=nosuchp
 # `if provider:` — the EMPTY string is falsy and must filter nothing, rather
 # than becoming `WHERE projects.provider = ''` and emptying the export.
 X-csv-prov-blank    | GET | /api/export?format=csv&period=today&provider= | -
-X-csv-project       | GET | /api/export?format=csv&period=today&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
-X-csv-project-multi | GET | /api/export?format=csv&period=today&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&project=-Users-yadkonrad-dev-dev-year26-jun26-worldcup | -
+X-csv-project       | GET | /api/export?format=csv&period=today&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
+X-csv-project-multi | GET | /api/export?format=csv&period=today&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&project=-Users-developer-dev-dev-year26-jun26-worldcup | -
 X-csv-project-none  | GET | /api/export?format=csv&period=today&project=-no-such-project-anywhere | -
-X-csv-exclude       | GET | /api/export?format=csv&period=today&exclude=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+X-csv-exclude       | GET | /api/export?format=csv&period=today&exclude=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 # include AND exclude naming the same slug: exclude is applied second and wins.
-X-csv-both-filters  | GET | /api/export?format=csv&period=today&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&exclude=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+X-csv-both-filters  | GET | /api/export?format=csv&period=today&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&exclude=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 
 # ── CSV, the full sweep and the rolling windows ──────────────────────────────
 # The flagship: four unbounded passes over the whole messages table, every
@@ -105,7 +105,7 @@ X-csv-all           | GET | /api/export?format=csv&period=all | -
 # so the single `projects` entry reports the first-seen provider with the counts
 # summed across all three. If the port had keyed that map on `(provider, slug)`
 # — the obvious "fix" — this row is where it would show.
-X-csv-multiprov     | GET | /api/export?format=csv&period=all&project=-Users-yadkonrad-dev-dev-year26-feb26-chimera | -
+X-csv-multiprov     | GET | /api/export?format=csv&period=all&project=-Users-developer-dev-dev-year26-feb26-chimera | -
 # Rolling instants. The CSV body does not render `since`/`until`, so these are
 # expected GREEN — a red here means a message landed in the clock gap.
 X-csv-week          | GET | /api/export?format=csv&period=week | -
@@ -120,8 +120,8 @@ X-csv-rollup        | GET | /api/export?format=csv | -
 # name ships ESCAPED here while `/api/projects` ships it raw. If this row is
 # byte-identical the port picked the right one of the two writers.
 X-json-today        | GET | /api/export?format=json&period=today | -
-X-json-project      | GET | /api/export?format=json&period=all&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
-X-json-small-proj   | GET | /api/export?format=json&period=all&project=-Users-yadkonrad-dev-dev-year26-jun26-worldcup | -
+X-json-project      | GET | /api/export?format=json&period=all&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
+X-json-small-proj   | GET | /api/export?format=json&period=all&project=-Users-developer-dev-dev-year26-jun26-worldcup | -
 # Zero candidates: the deep pass produces four empty lists and the daily /
 # projects / models sections are empty too. The `totals` block is the literal's
 # int/float mix (`cost_usd: 0.0`, everything else `0`) — DIV-057's split.
@@ -134,9 +134,9 @@ X-json-last-wins    | GET | /api/export?format=csv&format=json&period=today | -
 # `since` / `until` carry the microsecond of each server's own clock read, so
 # these two are structurally undiffable. Safe to execute (read-only, and both
 # are project-scoped so the deep pass runs once per window, not 300 times).
-!X-json-week        | GET | /api/export?format=json&period=week&project=-Users-yadkonrad-dev-dev-year26-jun26-worldcup | -
+!X-json-week        | GET | /api/export?format=json&period=week&project=-Users-developer-dev-dev-year26-jun26-worldcup | -
 # The rollup additionally embeds `generated`, a full ISO instant.
-!X-json-rollup      | GET | /api/export?format=json&project=-Users-yadkonrad-dev-dev-year26-jun26-worldcup | -
+!X-json-rollup      | GET | /api/export?format=json&project=-Users-developer-dev-dev-year26-jun26-worldcup | -
 
 # ── validation: the 422 and the two 400 shapes ───────────────────────────────
 # `format` is `Query(...)`, i.e. REQUIRED — an absent one is pydantic's

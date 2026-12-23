@@ -3,15 +3,15 @@
   "command": "ask",
   "query": {
     "question": "how does caching work",
-    "project": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
+    "project": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
     "since": null,
     "limit": 2
   },
   "results": [
     {
-      "session_id": "e2cb5172-7154-4d1b-9a8f-a82dc28e17b1",
-      "project_slug": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
-      "project_path": "/Users/yadkonrad/dev/dev/year26/jan26/StackUnderflow",
+      "session_id": "00000000-0000-4000-8000-000000000012",
+      "project_slug": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
+      "project_path": "/Users/developer/dev/dev/year26/jan26/StackUnderflow",
       "provider": "claude",
       "first_ts": "2026-05-14T01:07:51.216Z",
       "last_ts": "2026-05-14T01:07:51.216Z",
@@ -21,8 +21,8 @@
     },
     {
       "session_id": "42f45b99-782c-4f9e-9572-c9d2a726efc6",
-      "project_slug": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
-      "project_path": "/Users/yadkonrad/dev/dev/year26/jan26/StackUnderflow",
+      "project_slug": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
+      "project_path": "/Users/developer/dev/dev/year26/jan26/StackUnderflow",
       "provider": "claude",
       "first_ts": "2026-04-19T23:17:23.311Z",
       "last_ts": "2026-04-20T01:49:25.034Z",
