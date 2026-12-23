@@ -9,7 +9,7 @@ description: Use BEFORE starting any non-trivial coding task in an existing proj
 
 Claude Code sessions are stateless. The user has likely worked on this codebase before — possibly recently, possibly with a different agent — and made decisions, tried approaches, or left half-finished work. Diving straight into the new request risks duplicating effort, contradicting prior choices, or missing context the user assumes you have.
 
-StackUnderflow indexes every prior Claude / Codex / Cursor session by `cwd`. One CLI call surfaces what's been done in this project recently.
+staxtrace indexes every prior Claude / Codex / Cursor session by `cwd`. One CLI call surfaces what's been done in this project recently.
 
 ## When this skill fires
 
@@ -30,7 +30,7 @@ Do NOT fire for:
 Run from the project root (the user's cwd):
 
 ```bash
-stackunderflow find-sessions-in-path "$(pwd)" --format json --limit 5 --since 30d
+stax find-sessions-in-path "$(pwd)" --format json --limit 5 --since 30d
 ```
 
 Optional flags:
@@ -74,20 +74,16 @@ Once you have the prior context:
 The default `--format json` is for the agent to consume. If the user explicitly asks "show me what we worked on recently" or "what was the last session about", run the human-readable form instead:
 
 ```bash
-stackunderflow find-sessions-in-path "$(pwd)" --limit 10 --since 30d
+stax find-sessions-in-path "$(pwd)" --limit 10 --since 30d
 # or for everything (omit --since):
-stackunderflow find-sessions-in-path "$(pwd)" --limit 20
+stax find-sessions-in-path "$(pwd)" --limit 20
 ```
 
 The text output is meant for the user to read directly — sessions sorted newest-first, with timestamps, message counts, and cost.
 
-## Alternate path: MCP
-
-If the StackUnderflow MCP server is connected, the equivalent tool is `find_sessions_in_path` with the same arguments. Skills target the CLI because it's universally available; MCP is faster when configured.
-
 ## Cost
 
-The CLI hits a local SQLite store — no network, no LLM call. Latency: <100 ms even on a 200K-event store. Always cheap to run; never skip out of efficiency concerns.
+The CLI reads a local SQLite store: no network, no LLM call. Never skip it to save time.
 
 ## Trust
 
