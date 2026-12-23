@@ -219,7 +219,7 @@ export default function SessionEfficiencyTable({ data, loading, titles }: Sessio
         Session Efficiency
         <span className="ml-2 text-xs text-gray-500 font-normal">
           {filtered.length === rows.length
-            ? `${rows.length} sessions`
+            ? `${rows.length} session${rows.length === 1 ? '' : 's'}`
             : `${filtered.length} of ${rows.length} sessions`}
         </span>
       </h3>
@@ -405,7 +405,8 @@ export default function SessionEfficiencyTable({ data, loading, titles }: Sessio
         data-testid="session-efficiency-footer"
       >
         <span>
-          {rows.length} sessions{summary ? `: ${summary}` : ''}
+          {rows.length} session{rows.length === 1 ? '' : 's'}
+          {summary ? `: ${summary}` : ''}
         </span>
         {sorted.length > FIRST_ROWS && (
           <button

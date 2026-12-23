@@ -450,7 +450,7 @@ export default function Overview() {
         <div>
           <h1 className="text-xl font-bold text-gray-900 dark:text-gray-100">Projects Overview</h1>
           <p className="text-sm text-gray-500 mt-0.5">
-            {filteredStats.projectCount} projects {dateRange !== 'all' ? `active in last ${dateRange.replace('d', ' days')}` : 'analyzed'}
+            {filteredStats.projectCount} project{filteredStats.projectCount === 1 ? '' : 's'} {dateRange !== 'all' ? `active in last ${dateRange.replace('d', ' days')}` : 'analyzed'}
             {dateRange === 'all' && firstUseDate && (
               <> &middot; since {new Date(firstUseDate).toLocaleDateString(undefined, { month: 'short', year: 'numeric' })}</>
             )}

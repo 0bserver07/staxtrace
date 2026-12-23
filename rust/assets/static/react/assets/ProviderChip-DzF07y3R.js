@@ -1,0 +1,1 @@
+import{j as t}from"./react-vendor-hA3g0G2E.js";import{p as a,o as i,B as n}from"./index-Bkv-VMho.js";function c({provider:o,size:r="sm"}){const e=a(o),s=i(o);return t.jsx(n,{color:e,size:r,children:s})}export{c as P};
