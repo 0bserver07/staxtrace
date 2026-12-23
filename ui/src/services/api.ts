@@ -389,24 +389,6 @@ export async function getCfg(): Promise<CfgResponse> {
   return fetchJson(`${BASE}/cfg`)
 }
 
-export interface CurrenciesResponse {
-  common: string[]
-  supported: string[]
-  current: CurrencyInfo
-}
-
-export async function getCurrencies(): Promise<CurrenciesResponse> {
-  return fetchJson(`${BASE}/cfg/currencies`)
-}
-
-export async function setCurrency(code: string): Promise<{ currency: CurrencyInfo }> {
-  return fetchJson(`${BASE}/cfg/currency`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ code }),
-  })
-}
-
 export interface ModelAliasesResponse {
   aliases: Record<string, string>
 }

@@ -205,8 +205,7 @@ async fn get_cost_data(State(state): State<AppState>, RawQuery(raw): RawQuery) -
         payload.insert(key.to_owned(), value);
     }
 
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
     // `if currency["rate_from_usd"] != 1.0:` — DIV-052 keeps `_convert_in_place`
     // unreachable, so the whole cost-field walk is recorded, not ported.
     payload.insert("currency".to_owned(), currency);
@@ -772,8 +771,7 @@ async fn get_cost_by_provider(
         .await
         .map_err(|err| join_failure(&err))??;
 
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
     // `if rate != 1.0:` — DIV-052.
     // `out_rows.sort(key=..., reverse=True)` — stable, so ties keep the
     // first-appearance order the rollup produced.
@@ -1028,8 +1026,7 @@ async fn get_cost_by_model(
             .await
             .map_err(|err| join_failure(&err))??;
 
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
     // `rate` is 1.0 (DIV-052), but the MULTIPLICATION is still performed: it is
     // what produces the float, and `cost * 1.0` of an int-shaped mart value is
     // still a float. Kept explicit rather than optimised away.

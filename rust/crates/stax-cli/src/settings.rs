@@ -405,26 +405,17 @@ pub fn get(key: &str, config: &ConfigFile, env: &dyn Env) -> Option<Value> {
     spec_of(key).map(|spec| resolve(spec, config, env))
 }
 
-/// `settings._validate_currency` — the one validator in the model.
+/// Dollars, whichever way they are written: there are no exchange rates here to
+/// show anything else.
 ///
 /// # Errors
-/// The verbatim `ValueError` message, which `cfg set` re-raises as a
-/// `BadParameter` on `VALUE`.
+/// What `cfg set` says about any other value.
 pub fn validate_currency(value: &Value) -> Result<Value, String> {
-    const MESSAGE: &str = "currency must be a 3-letter ISO 4217 code (e.g. USD, EUR, GBP)";
-    let Value::Str(text) = value else {
-        return Err(MESSAGE.to_owned());
-    };
-    // `value.strip().upper()` then `^[A-Z]{3}$`. `str.upper()` is full Unicode
-    // case mapping, so the ASCII-only regex rejects anything that is not three
-    // ASCII letters after folding — `.to_uppercase()` is the faithful call and
-    // the length test below is on the folded form, exactly as Python's is.
-    let code: String = text.trim_matches(is_py_space).to_uppercase();
-    let ascii_upper = code.len() == 3 && code.chars().all(|ch| ch.is_ascii_uppercase());
-    if ascii_upper {
-        Ok(Value::Str(code))
-    } else {
-        Err(MESSAGE.to_owned())
+    match value {
+        Value::Str(text) if text.trim_matches(is_py_space).eq_ignore_ascii_case("USD") => {
+            Ok(Value::Str("USD".to_owned()))
+        }
+        _ => Err("costs are shown in US dollars; no other currency is available".to_owned()),
     }
 }
 
@@ -671,20 +662,20 @@ mod tests {
     }
 
     #[test]
-    fn currency_validation_matches_the_reference_message() {
-        assert_eq!(
-            validate_currency(&Value::Str("eur".into())),
-            Ok(Value::Str("EUR".into()))
-        );
-        assert_eq!(
-            validate_currency(&Value::Str("  gbp  ".into())),
-            Ok(Value::Str("GBP".into()))
-        );
-        let expected =
-            Err("currency must be a 3-letter ISO 4217 code (e.g. USD, EUR, GBP)".to_owned());
-        assert_eq!(validate_currency(&Value::Str("zz".into())), expected);
-        assert_eq!(validate_currency(&Value::Str("EUROS".into())), expected);
-        assert_eq!(validate_currency(&Value::Int(3)), expected);
+    fn only_dollars_can_be_chosen() {
+        let usd = Ok(Value::Str("USD".into()));
+        assert_eq!(validate_currency(&Value::Str("  usd ".into())), usd);
+        for other in [
+            Value::Str("GBP".into()),
+            Value::Str("zz".into()),
+            Value::Int(3),
+        ] {
+            assert!(
+                validate_currency(&other)
+                    .unwrap_err()
+                    .contains("US dollars")
+            );
+        }
     }
 
     #[test]

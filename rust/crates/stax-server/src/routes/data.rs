@@ -165,8 +165,7 @@ async fn get_stats(State(state): State<AppState>, RawQuery(raw): RawQuery) -> Ha
         }
     }
 
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
     // `if currency["rate_from_usd"] != 1.0: _convert_in_place(...)` — DIV-052
     // makes the non-USD branch unreachable, so it is not ported rather than
     // ported blind.
@@ -763,8 +762,7 @@ async fn get_dashboard_data(
     .await
     .map_err(|err| join_failure(&err))??;
 
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
 
     // The provider-excluded early return is a DIFFERENT literal from the normal
     // body: its `messages_page` is a four-key dict (no `total_pages` /

@@ -359,8 +359,7 @@ async fn get_forks(State(state): State<AppState>, RawQuery(raw): RawQuery) -> Ha
         .await
         .map_err(|err| join_failure(&err))??;
 
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
     let rate = currency
         .get("rate_from_usd")
         .and_then(Value::as_f64)

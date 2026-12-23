@@ -191,8 +191,7 @@ async fn get_commands(State(state): State<AppState>, RawQuery(raw): RawQuery) ->
         .min(total);
     let page = &commands[start..end];
 
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
     // `if rate != 1.0:` — DIV-052 keeps the non-USD leg unreachable, so the
     // conversion loop is not ported rather than ported blind.
 

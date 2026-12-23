@@ -26,9 +26,7 @@ use anyhow::Result;
 use clap::{Args, Subcommand};
 use serde_json::Value;
 use stax_reports::scope::Instant;
-use stax_reports::worktrees::{
-    SystemHost, assemble_worktrees_payload, attribute_fragments, usd_currency_payload,
-};
+use stax_reports::worktrees::{SystemHost, assemble_worktrees_payload, attribute_fragments};
 
 use crate::click::Output;
 use crate::compare::sort_keys;
@@ -47,7 +45,7 @@ pub struct WorktreesArgs {
 pub enum WorktreesVerb {
     /// List known worktrees with a verdict: ACTIVE, MERGED_SAFE_TO_PRUNE, or HAS_UNIQUE_WORK.
     ///
-    /// Reads the live store and renders the same payload ``GET /api/worktrees``
+    /// Reads the live store and renders the same payload `GET /api/worktrees`
     /// returns. Works without a running server. Read-only: git is only queried,
     /// never mutated — prune commands ship in the json payload as a preview for
     /// you to run yourself.
@@ -92,7 +90,7 @@ fn run_list(args: &ListArgs) -> Result<Output> {
         .and_then(stax_core::queries::pyjson::Value::as_str)
         .unwrap_or("USD")
         .to_owned();
-    let currency = usd_currency_payload(&configured).map_err(|message| anyhow::anyhow!(message))?;
+    let currency = stax_reports::currency::active_currency_payload(&configured);
 
     let conn = open_store()?;
     // `datetime.now(UTC).isoformat()` is read INSIDE the assembler, i.e. after
@@ -400,20 +398,5 @@ mod tests {
         );
         value.as_object_mut().unwrap().remove("currency");
         assert!(render_worktrees_text(&value).contains("$2.00"));
-    }
-
-    #[test]
-    fn the_usd_payload_is_the_four_keys_with_a_float_rate() {
-        let payload = usd_currency_payload("USD").expect("USD");
-        assert_eq!(
-            stax_reports::render::render_json(&payload),
-            "{\n  \"code\": \"USD\",\n  \"symbol\": \"$\",\n  \"rate_from_usd\": 1.0,\n  \"warning\": null\n}",
-            "`rate_from_usd` is the FLOAT 1.0"
-        );
-        // A non-ISO code silently becomes USD before resolution.
-        assert!(usd_currency_payload("us").is_ok());
-        assert!(usd_currency_payload("").is_ok());
-        assert!(usd_currency_payload("usd").is_ok(), "uppercased first");
-        assert!(usd_currency_payload("EUR").is_err(), "DIV-052");
     }
 }

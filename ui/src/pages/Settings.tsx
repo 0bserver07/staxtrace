@@ -5,7 +5,6 @@ import {
   IconArrowLeft,
   IconMoon,
   IconSun,
-  IconCurrencyDollar,
   IconArrowRight,
   IconTrash,
   IconPlus,
@@ -16,9 +15,7 @@ import {
 } from '@tabler/icons-react'
 import { useTheme } from '../hooks/useTheme'
 import { useBetaFeatures, type TabVisibility } from '../hooks/useBetaFeatures'
-import { useCurrency } from '../services/currency'
 import {
-  getCurrencies,
   getModelAliases,
   setModelAlias,
   deleteModelAlias,
@@ -34,140 +31,6 @@ import ContextBudgetCard from '../components/settings/ContextBudgetCard'
 // dashboard actually renders. Standalone module — importing it does not pull in
 // the ProjectDashboard route bundle.
 import { TABS } from '../config/dashboardTabs'
-
-// Common currencies always shown in the dropdown. Anything else can be
-// typed into the "Other" input. Mirrors the backend's _COMMON_CURRENCIES
-// in routes/cfg.py — keep them aligned when editing.
-const COMMON_CURRENCIES: string[] = [
-  'USD', 'EUR', 'GBP', 'JPY', 'CHF', 'CAD', 'AUD', 'CNY', 'INR',
-  'KRW', 'MXN', 'BRL', 'SEK', 'NOK', 'DKK', 'PLN', 'RUB', 'TRY',
-  'ZAR', 'AED', 'SAR', 'SGD', 'HKD', 'NZD',
-]
-
-function CurrencySection() {
-  const { currency, isLoading, setCurrencyCode } = useCurrency()
-  const { data: catalogs } = useQuery({
-    queryKey: ['currencies'],
-    queryFn: getCurrencies,
-    staleTime: 60 * 60_000, // FX list is stable enough to cache for an hour
-  })
-  const [otherCode, setOtherCode] = useState('')
-  // Reveals the free-text ISO-code input when the user picks "Other…" from the
-  // dropdown. Without this, selecting "Other" was a dead-end: handleSelect just
-  // returned and the input only appeared when the *active* currency was already
-  // a non-common one.
-  const [showOther, setShowOther] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const [pending, setPending] = useState(false)
-
-  const current = currency?.code ?? 'USD'
-  const isOther = !COMMON_CURRENCIES.includes(current)
-
-  const handleSelect = async (code: string) => {
-    setError(null)
-    if (code === 'OTHER') {
-      setShowOther(true)
-      return
-    }
-    setShowOther(false)
-    setPending(true)
-    try {
-      await setCurrencyCode(code)
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to set currency')
-    } finally {
-      setPending(false)
-    }
-  }
-
-  const handleOtherSubmit = async () => {
-    setError(null)
-    const code = otherCode.trim().toUpperCase()
-    if (!/^[A-Z]{3}$/.test(code)) {
-      setError('Enter a 3-letter ISO 4217 code (e.g. EUR, GBP, JPY).')
-      return
-    }
-    setPending(true)
-    try {
-      await setCurrencyCode(code)
-      setOtherCode('')
-      setShowOther(false)
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to set currency')
-    } finally {
-      setPending(false)
-    }
-  }
-
-  return (
-    <section className="bg-white dark:bg-gray-900 rounded-lg border border-gray-200 dark:border-gray-800 p-5">
-      <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">Currency</h2>
-      <p className="text-xs text-gray-500 mt-1">
-        Costs are computed in USD using model rate cards, then converted on the fly via Frankfurter
-        (ECB) rates. Cached for 24h; falls back to USD if the network is unavailable.
-      </p>
-
-      <div className="mt-4 flex items-center gap-3">
-        <IconCurrencyDollar size={18} className="text-gray-600 dark:text-gray-400 flex-shrink-0" />
-        <div className="flex-1 min-w-0">
-          <div className="text-sm font-medium text-gray-900 dark:text-gray-100">
-            Active: <span className="font-mono">{current}</span>{' '}
-            <span className="text-gray-500">({currency?.symbol ?? '$'})</span>
-          </div>
-          <div className="text-xs text-gray-500">
-            {isLoading
-              ? 'Loading…'
-              : currency?.rate_from_usd === 1
-                ? 'No conversion (USD-equivalent)'
-                : `1 USD ≈ ${currency?.rate_from_usd?.toFixed(4) ?? '—'} ${current}`}
-          </div>
-        </div>
-        <select
-          value={isOther || showOther ? 'OTHER' : current}
-          onChange={e => handleSelect(e.target.value)}
-          disabled={pending}
-          className="bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-700 rounded px-2 py-1.5 text-sm text-gray-700 dark:text-gray-300 focus:outline-none focus:border-indigo-500 disabled:opacity-50"
-          aria-label="Active currency"
-        >
-          {COMMON_CURRENCIES.map(code => (
-            <option key={code} value={code}>{code}</option>
-          ))}
-          <option value="OTHER">Other (any 3-letter ISO)…</option>
-        </select>
-      </div>
-
-      {(isOther || showOther) && (
-        <div className="mt-3 flex items-center gap-2">
-          <input
-            type="text"
-            value={otherCode}
-            onChange={e => setOtherCode(e.target.value.toUpperCase())}
-            placeholder={isOther ? current : 'e.g. CZK'}
-            maxLength={3}
-            autoFocus
-            className="bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-700 rounded px-2 py-1.5 text-sm text-gray-700 dark:text-gray-300 placeholder-gray-500 focus:outline-none focus:border-indigo-500 font-mono w-24"
-            aria-label="Custom ISO 4217 currency code"
-          />
-          <button
-            type="button"
-            onClick={handleOtherSubmit}
-            disabled={pending || otherCode.length !== 3}
-            className="px-3 py-1.5 text-sm rounded border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-200 hover:border-gray-400 dark:hover:border-gray-600 disabled:opacity-50"
-          >
-            Apply
-          </button>
-          <span className="text-[11px] text-gray-500">
-            {catalogs?.supported.length
-              ? `Supported: ${catalogs.supported.length} codes (cached)`
-              : 'Frankfurter cache empty — fetched on first conversion.'}
-          </span>
-        </div>
-      )}
-
-      {error && <div className="mt-3 text-xs text-red-600 dark:text-red-400">{error}</div>}
-    </section>
-  )
-}
 
 function ModelAliasSection() {
   const queryClient = useQueryClient()
@@ -679,7 +542,7 @@ export default function Settings() {
       <div>
         <h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100">Settings</h1>
         <p className="text-sm text-gray-500 mt-1">
-          Customize appearance, currency, model aliases, and which dashboard tabs are visible.
+          Customize appearance, model aliases, and which dashboard tabs are visible.
         </p>
       </div>
 
@@ -708,13 +571,10 @@ export default function Settings() {
         </div>
       </section>
 
-      {/* 2. Currency ----------------------------------------------------- */}
-      <CurrencySection />
-
-      {/* 3. Model aliases ------------------------------------------------ */}
+      {/* 2. Model aliases ------------------------------------------------ */}
       <ModelAliasSection />
 
-      {/* 4. Beta features ------------------------------------------------ */}
+      {/* 3. Beta features ------------------------------------------------ */}
       <section className="bg-white dark:bg-gray-900 rounded-lg border border-gray-200 dark:border-gray-800 p-5">
         <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">Beta features</h2>
         <p className="text-xs text-gray-500 mt-1">
@@ -742,7 +602,7 @@ export default function Settings() {
         </label>
       </section>
 
-      {/* 5. Tab visibility ----------------------------------------------- */}
+      {/* 4. Tab visibility ----------------------------------------------- */}
       <section className="bg-white dark:bg-gray-900 rounded-lg border border-gray-200 dark:border-gray-800 p-5">
         <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">Tab visibility</h2>
         <p className="text-xs text-gray-500 mt-1">
@@ -779,13 +639,13 @@ export default function Settings() {
         </div>
       </section>
 
-      {/* 6. Context budget (v0.6.0) ------------------------------------- */}
+      {/* 5. Context budget (v0.6.0) ------------------------------------- */}
       <ContextBudgetCard />
 
-      {/* 7. ETL pipeline (Wave 4F) -------------------------------------- */}
+      {/* 6. ETL pipeline (Wave 4F) -------------------------------------- */}
       <EtlPipelineSection />
 
-      {/* 8. Danger zone / reset ------------------------------------------ */}
+      {/* 7. Danger zone / reset ------------------------------------------ */}
       <section className="bg-white dark:bg-gray-900 rounded-lg border border-red-200 dark:border-red-900/50 p-5">
         <h2 className="text-base font-semibold text-red-700 dark:text-red-400">Danger zone</h2>
         <p className="text-xs text-gray-500 mt-1">

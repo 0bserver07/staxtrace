@@ -654,8 +654,7 @@ fn compute_global_stats(state: &AppState) -> Result<Value, String> {
     let mut stats = global_stats(state, &conn).map_err(|err| err.to_string())?;
     drop(conn);
 
-    let currency =
-        active_currency_payload(&state.config().currency).map_err(|err| err.to_string())?;
+    let currency = active_currency_payload(&state.config().currency);
     // `if rate != 1.0: _convert_global_stats_costs(stats, rate)`. DIV-052 keeps
     // every non-USD code unreachable — `active_currency_payload` refuses rather
     // than inventing a rate — so the rate here is always 1.0 and the walker is
@@ -1324,8 +1323,7 @@ fn compute_projects_payload(state: &AppState, params: &ProjectsParams) -> anyhow
     }
     drop(conn);
 
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    let currency = active_currency_payload(&state.config().currency);
     let rate = currency
         .get("rate_from_usd")
         .and_then(Value::as_f64)

@@ -80,7 +80,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use serde_json::{Map, Value};
 
-use crate::currency::active_currency_payload;
+use crate::currency::{USD, active_currency_payload};
 use crate::json::{HttpError, JsonBody};
 use crate::qs::Query;
 use crate::state::AppState;
@@ -216,29 +216,13 @@ fn default_for(key: &str) -> Value {
     }
 }
 
-/// `_COMMON_CURRENCIES` — the UI's dropdown shortlist, in the literal's order.
-const COMMON_CURRENCIES: [&str; 24] = [
-    "USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "CNY", "INR", "KRW", "MXN", "BRL", "SEK",
-    "NOK", "DKK", "PLN", "RUB", "TRY", "ZAR", "AED", "SAR", "SGD", "HKD", "NZD",
-];
-
-/// `RATES_SNAPSHOT`'s keys — the codes, not the rates.
-///
-/// Only the key set reaches `list_supported`, so the rates are deliberately not
-/// duplicated here: this module must never become a second price list.
-const RATES_SNAPSHOT_CODES: [&str; 35] = [
-    "USD", "EUR", "GBP", "CHF", "CAD", "AUD", "NZD", "JPY", "CNY", "INR", "KRW", "SGD", "HKD",
-    "TWD", "THB", "MYR", "IDR", "PHP", "MXN", "BRL", "ILS", "AED", "SAR", "TRY", "ZAR", "NOK",
-    "SEK", "DKK", "PLN", "RUB", "CZK", "HUF", "RON", "BGN", "ARS",
-];
-
 // ── GET /api/cfg ─────────────────────────────────────────────────────────────
 
 async fn get_cfg(State(state): State<AppState>) -> Result<JsonBody, HttpError> {
     let app_dir = app_dir(&state);
     let mut payload = Map::new();
     payload.insert("settings".to_owned(), Value::Object(get_all(&app_dir)));
-    payload.insert("currency".to_owned(), currency_payload(&state)?);
+    payload.insert("currency".to_owned(), currency_payload(&state));
     Ok(JsonBody::ok(Value::Object(payload)))
 }
 
@@ -291,55 +275,12 @@ fn cast(raw: &str, shape: Shape, default: Value) -> Value {
 
 // ── GET /api/cfg/currencies ──────────────────────────────────────────────────
 
-async fn get_currencies(State(state): State<AppState>) -> Result<JsonBody, HttpError> {
-    let app_dir = app_dir(&state);
+async fn get_currencies(State(state): State<AppState>) -> JsonBody {
     let mut payload = Map::new();
-    payload.insert(
-        "common".to_owned(),
-        Value::Array(COMMON_CURRENCIES.iter().map(|c| Value::from(*c)).collect()),
-    );
-    payload.insert(
-        "supported".to_owned(),
-        Value::Array(
-            list_supported(&app_dir)
-                .into_iter()
-                .map(Value::from)
-                .collect(),
-        ),
-    );
-    payload.insert("current".to_owned(), currency_payload(&state)?);
-    Ok(JsonBody::ok(Value::Object(payload)))
-}
-
-/// `currency.list_supported()` — `["USD"] + sorted(seen - {"USD"})`.
-///
-/// USD is pinned to the front rather than sorted into place, which puts it
-/// before `AED`; a plain `sorted()` over the whole set would not.
-fn list_supported(app_dir: &Path) -> Vec<String> {
-    let mut seen: std::collections::BTreeSet<String> = RATES_SNAPSHOT_CODES
-        .iter()
-        .filter(|code| is_iso_code(code))
-        .map(|code| (*code).to_owned())
-        .collect();
-    // The disk cache `$STACKUNDERFLOW_HOME/cache/exchange-rate.json`, whose
-    // `rates` keys join the picker. Unreadable or absent is not an error.
-    if let Some(rates) = std::fs::read_to_string(app_dir.join("cache").join("exchange-rate.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| value.get("rates").cloned())
-        .and_then(|rates| rates.as_object().cloned())
-    {
-        seen.extend(rates.keys().filter(|k| is_iso_code(k)).cloned());
-    }
-    seen.remove("USD");
-    let mut out = vec!["USD".to_owned()];
-    out.extend(seen);
-    out
-}
-
-/// `_ISO_CODE_RE = ^[A-Z]{3}$`.
-fn is_iso_code(code: &str) -> bool {
-    code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase())
+    payload.insert("common".to_owned(), serde_json::json!([USD]));
+    payload.insert("supported".to_owned(), serde_json::json!([USD]));
+    payload.insert("current".to_owned(), currency_payload(&state));
+    JsonBody::ok(Value::Object(payload))
 }
 
 // ── POST /api/cfg/currency ───────────────────────────────────────────────────
@@ -362,26 +303,22 @@ async fn set_currency(State(state): State<AppState>, body: Bytes) -> Result<Json
 
     let app_dir = app_dir(&state);
     let mut file = load_config(&app_dir);
-    file.insert("currency".to_owned(), Value::from(validated));
+    file.insert("currency".to_owned(), Value::from(validated.as_str()));
     save_config(&app_dir, &file)?;
 
-    // `clear_currency_memo()` — no memo exists in the port; see the module docs.
     let mut payload = Map::new();
-    payload.insert(
-        "currency".to_owned(),
-        currency_payload_for(&app_dir, &state)?,
-    );
+    payload.insert("currency".to_owned(), active_currency_payload(&validated));
     Ok(JsonBody::ok(Value::Object(payload)))
 }
 
-/// `settings._validate_currency` — one message for both rejections.
+/// Dollars, whichever way they are written.
 fn validate_currency(value: &str) -> Result<String, HttpError> {
     let code = value.trim().to_ascii_uppercase();
-    if is_iso_code(&code) {
+    if code == USD {
         Ok(code)
     } else {
         Err(HttpError::bad_request(
-            "currency must be a 3-letter ISO 4217 code (e.g. USD, EUR, GBP)",
+            "costs are shown in US dollars; no other currency is available",
         ))
     }
 }
@@ -482,22 +419,8 @@ fn app_dir(state: &AppState) -> std::path::PathBuf {
         .map_or_else(|| std::path::PathBuf::from("."), Path::to_path_buf)
 }
 
-fn currency_payload(state: &AppState) -> Result<Value, HttpError> {
+fn currency_payload(state: &AppState) -> Value {
     active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
-}
-
-/// The payload after a write, which must read the code back off disk rather
-/// than from the startup-resolved config.
-fn currency_payload_for(app_dir: &Path, state: &AppState) -> Result<Value, HttpError> {
-    let file = load_config(app_dir);
-    let code = file
-        .get("currency")
-        .and_then(Value::as_str)
-        .unwrap_or(&state.config().currency)
-        .to_owned();
-    active_currency_payload(&code)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
 }
 
 /// The bare `data: dict` body parameter — DIV-367's container-only member.
@@ -707,16 +630,6 @@ mod tests {
     }
 
     #[test]
-    fn supported_currencies_pin_usd_in_front_of_the_sort() {
-        let dir = std::path::PathBuf::from("/nonexistent-app-dir");
-        let codes = list_supported(&dir);
-        assert_eq!(codes[0], "USD");
-        assert_eq!(codes[1], "AED", "the rest is sorted, USD is not in it");
-        assert_eq!(codes.len(), RATES_SNAPSHOT_CODES.len());
-        assert!(codes.iter().filter(|c| *c == "USD").count() == 1);
-    }
-
-    #[test]
     fn the_code_falls_through_from_code_to_currency_on_a_falsy_value() {
         let mut body = Map::new();
         body.insert("code".to_owned(), Value::from(""));
@@ -726,14 +639,13 @@ mod tests {
     }
 
     #[test]
-    fn the_currency_validator_uppercases_and_rejects_by_shape() {
-        assert_eq!(validate_currency("eur").expect("valid"), "EUR");
-        assert_eq!(validate_currency("  gbp ").expect("valid"), "GBP");
-        for bad in ["EURO", "e", "12", "€€€"] {
+    fn only_dollars_can_be_chosen() {
+        assert_eq!(validate_currency(" usd ").expect("valid"), "USD");
+        for bad in ["EUR", "e", "12", "€€€"] {
             let err = validate_currency(bad).expect_err("rejected");
             assert_eq!(
                 err.body().render(),
-                r#"{"detail":"currency must be a 3-letter ISO 4217 code (e.g. USD, EUR, GBP)"}"#
+                r#"{"detail":"costs are shown in US dollars; no other currency is available"}"#
             );
         }
     }

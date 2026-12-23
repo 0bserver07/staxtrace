@@ -111,8 +111,7 @@ async fn get_whatif(State(state): State<AppState>, RawQuery(raw): RawQuery) -> H
 
     // Python reads the currency payload BEFORE opening the connection. The order
     // is only observable when it raises, which is exactly the DIV-052 leg.
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
 
     let worker = state.clone();
     let worker_path = path.clone();

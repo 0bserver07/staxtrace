@@ -421,8 +421,7 @@ async fn get_prescriptions(
 
     // The currency stamp is resolved before the worker so a non-USD
     // configuration fails fast rather than after a mart sweep.
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
 
     // Captured BEFORE the scope moves into the worker: one clock read, one
     // label. Re-deriving it afterwards would be a second `parse_period`.
@@ -563,8 +562,7 @@ async fn post_claudemd_preview(State(state): State<AppState>, body: Bytes) -> Ha
         ));
     }
 
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
 
     let worker = state.clone();
     let preview = tokio::task::spawn_blocking(move || -> Result<Value, HttpError> {

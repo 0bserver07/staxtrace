@@ -113,8 +113,7 @@ async fn get_plan_status(State(state): State<AppState>) -> HandlerResult {
 fn build_payload(state: &AppState) -> HandlerResult {
     // `currency = active_currency_payload()` runs FIRST, before the plan lookup,
     // so a currency failure is reported even when there is no plan at all.
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
 
     let app_dir = app_dir(state);
     let config = load_config(&app_dir);

@@ -1267,7 +1267,7 @@ pub fn summarise_infos(infos: &[WorktreeInfo]) -> Value {
 /// fixed deliberately rather than noticed.
 ///
 /// The `rate != 1.0` re-scaling loop is reproduced but is unreachable while
-/// [`usd_currency_payload`] is the only producer — see DIV-052/DIV-112.
+/// [`crate::currency::active_currency_payload`] makes it.
 #[must_use]
 pub fn assemble_worktrees_payload(
     conn: &Connection,
@@ -1325,40 +1325,6 @@ pub fn assemble_worktrees_payload(
     payload.insert("scanned_at".to_owned(), Value::String(scanned_at()));
     payload.insert("currency".to_owned(), currency);
     Value::Object(payload)
-}
-
-/// `active_currency_payload()` for the USD leg — the only leg with no network.
-///
-/// **The twin of `stax_server::currency::active_currency_payload`**, and it is
-/// here for the same reason [`assemble_worktrees_payload`] is: `stax-cli` may
-/// not link `stax-server`. Key order is `format_in_currency`'s dict literal
-/// minus the popped `amount`, and `rate_from_usd` is the **float** `1.0`, so it
-/// renders `1.0` and never `1`.
-///
-/// # Errors
-/// A configured currency that resolves to anything but USD: the rate chain ends
-/// at a Frankfurter HTTP fetch, which is not ported (DIV-052). Refusing beats
-/// inventing a rate — the reference's own stated rule is "never silently emit
-/// `rate_from_usd=1.0` for a non-USD code".
-pub fn usd_currency_payload(configured: &str) -> Result<Value, String> {
-    // `requested = (target or "USD").upper()`, then a non-`^[A-Z]{3}$` code
-    // silently becomes USD *before* resolution.
-    let mut requested = configured.to_ascii_uppercase();
-    if requested.len() != 3 || !requested.bytes().all(|b| b.is_ascii_uppercase()) {
-        requested = "USD".to_owned();
-    }
-    if requested != "USD" {
-        return Err(format!(
-            "currency {requested} needs the Frankfurter rate chain, which this port does not \
-             carry (DIV-052)"
-        ));
-    }
-    let mut payload = Map::new();
-    payload.insert("code".to_owned(), Value::String("USD".to_owned()));
-    payload.insert("symbol".to_owned(), Value::String("$".to_owned()));
-    payload.insert("rate_from_usd".to_owned(), Value::from(1.0_f64));
-    payload.insert("warning".to_owned(), Value::Null);
-    Ok(Value::Object(payload))
 }
 
 #[cfg(test)]
@@ -2124,7 +2090,7 @@ mod tests {
             &conn,
             Some("/repo"),
             &host,
-            usd_currency_payload("USD").expect("usd"),
+            crate::currency::active_currency_payload("USD"),
             || {
                 reads.set(reads.get() + 1);
                 // The fan-out has already happened when the clock is read.
@@ -2167,7 +2133,7 @@ mod tests {
             &conn,
             None,
             &host,
-            usd_currency_payload("USD").expect("usd"),
+            crate::currency::active_currency_payload("USD"),
             || "STAMP".to_owned(),
         );
         assert_eq!(

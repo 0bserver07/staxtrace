@@ -60,6 +60,7 @@ pub mod burn;
 pub mod compare;
 pub mod context_budget;
 pub mod context_replay;
+pub mod currency;
 pub mod etl_status;
 pub mod export;
 pub mod forks;

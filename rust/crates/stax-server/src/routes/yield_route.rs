@@ -117,8 +117,7 @@ async fn get_yield(State(state): State<AppState>, RawQuery(raw): RawQuery) -> Ha
     .await
     .map_err(|err| join_failure(&err))??;
 
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
     // `if rate != 1.0:` then a walk over `_ENTRY_COST_FIELDS` and
     // `_SUMMARY_COST_FIELDS`. DIV-052 makes `active_currency_payload` USD-only,
     // so the branch cannot fire; recorded rather than ported blind, exactly as

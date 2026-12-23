@@ -356,8 +356,7 @@ fn jsonl_files_payload(
     if let Some(filter) = provider_filter {
         project_rows.retain(|row| filter.iter().any(|p| *p == row.provider.to_lowercase()));
     }
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| FilesError::Other(err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
     if project_rows.is_empty() {
         let mut obj = Map::new();
         obj.insert("files".to_owned(), Value::Array(Vec::new()));
@@ -600,8 +599,7 @@ async fn compare_sessions(State(state): State<AppState>, RawQuery(raw): RawQuery
 
     // `currency = active_currency_payload()` runs AFTER the try/except that
     // produces the 500, so a currency failure is not "Failed to load stats".
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
     // `if rate != 1.0:` rewrites `a.cost`, `b.cost` and `diff.cost` in place
     // (`{**sa, "cost": …}` keeps `cost` where it already was). DIV-052 makes
     // the non-USD leg unreachable, so — as in `routes/commands.rs` and
