@@ -95,14 +95,14 @@ export function formatModelName(modelId: string): string {
   id = id.replace(/-(\d{2})-(\d{2})$/, '')
 
   // ── Anthropic families ────────────────────────────────────────────────
-  // Native:  claude-opus-4-7, claude-sonnet-4-6, claude-haiku-4-5
+  // Native:  claude-opus-4-7, claude-fable-5
   // Cursor:  claude-4.5-sonnet, claude-4.5-sonnet-thinking, claude-3.5-haiku
   // (`!` after match groups: TypeScript's `noUncheckedIndexedAccess` widens
   // capture groups to `string | undefined`; a successful match guarantees the
   // numbered groups in the patterns below are present.)
-  const native = id.match(/^claude-(opus|sonnet|haiku)-(\d+)-(\d+)$/i)
+  const native = id.match(/^claude-([a-z]+)-(\d+)(?:-(\d+))?$/i)
   if (native) {
-    return `${cap(native[1]!)} ${native[2]!}.${native[3]!}`
+    return `${cap(native[1]!)} ${native[2]!}${native[3] ? `.${native[3]}` : ''}`
   }
   const cursorClaude = id.match(/^claude-(\d+(?:\.\d+)?)-(opus|sonnet|haiku)(?:-(.+))?$/i)
   if (cursorClaude) {
@@ -112,10 +112,6 @@ export function formatModelName(modelId: string): string {
     const tail = suffix ? ` (${suffix.replace(/-/g, ' ')})` : ''
     return `${cap(family)} ${version}${tail}`
   }
-
-  // ── GLM ───────────────────────────────────────────────────────────────
-  const glm = id.match(/^glm-(\d+(?:\.\d+)?)$/i)
-  if (glm) return `GLM ${glm[1]!}`
 
   // ── OpenAI / Codex ────────────────────────────────────────────────────
   // gpt-5 → GPT-5; gpt-5-codex → GPT-5 Codex; gpt-4o → GPT-4o
@@ -136,18 +132,18 @@ export function formatModelName(modelId: string): string {
     return `Gemini ${version} ${parts}`
   }
 
-  // ── Cursor / Cline auto-pickers and Composer ──────────────────────────
-  if (/^cursor-auto$/i.test(id)) return 'Cursor Auto'
-  if (/^cursor-fast$/i.test(id)) return 'Cursor Fast'
-  if (/^cline-auto$/i.test(id)) return 'Cline Auto'
-  const composer = id.match(/^composer-(\d+)$/i)
-  if (composer) return `Composer ${composer[1]!}`
-
-  // ── Synthetic / unknown — pass through so nothing surprises the caller
-  return id
+  // ── Everything else: cursor-auto → Cursor Auto, grok-4.7 → Grok 4.7 ────
+  // Names with a vendor path or a region in them are shown as they are.
+  const plain = /^[a-z0-9.]+(?:[-:][a-z0-9.]+)*$/i.test(id) && !/[a-z]\.[a-z]/i.test(id)
+  return plain ? id.split(/[-:]/).map(cap).join(' ') : id
 }
+
+/** Words that are not written with one capital. */
+const WORDS: Record<string, string> = { glm: 'GLM', deepseek: 'DeepSeek', minimax: 'MiniMax', oss: 'OSS' }
 
 function cap(word: string): string {
   if (!word) return word
+  const known = WORDS[word.toLowerCase()]
+  if (known) return known
   return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase()
 }

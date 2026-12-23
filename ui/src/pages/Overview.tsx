@@ -465,7 +465,7 @@ export default function Overview() {
       </div>
 
       {/* Global Stats Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
         <div className="bg-gray-100/70 dark:bg-gray-800/50 rounded-lg p-4 border border-gray-200 dark:border-gray-800">
           <div className="text-xs text-gray-500 uppercase tracking-wider">Projects</div>
           <div className="text-2xl font-bold text-gray-900 dark:text-gray-100 mt-1">{filteredStats.projectCount}</div>
@@ -501,12 +501,6 @@ export default function Overview() {
               models" when a model filter is active. */}
           <div className="text-[9px] text-gray-400 dark:text-gray-600 mt-0.5">
             {filteredStats.commandsWindowed ? rangeLabel(dateRange, firstUseDate) : 'lifetime'}{modelFilterLabel ? ' · all models' : ''}
-          </div>
-        </div>
-        <div className="bg-gray-100/70 dark:bg-gray-800/50 rounded-lg p-4 border border-gray-200 dark:border-gray-800">
-          <div className="text-xs text-gray-500 uppercase tracking-wider">Cached</div>
-          <div className="text-2xl font-bold text-gray-900 dark:text-gray-100 mt-1">
-            {projectsPages?.pages[0]?.cache_status?.cached_count ?? 0}/{totalCount}
           </div>
         </div>
       </div>
@@ -677,7 +671,12 @@ export default function Overview() {
                       {p.stats?.avg_steps_per_command ? p.stats.avg_steps_per_command.toFixed(1) : '-'}
                     </td>
                     <td className="px-4 py-3 text-right text-gray-700 dark:text-gray-300">
-                      {p.stats?.total_cost != null ? formatCost(p.stats.total_cost, currency) : '-'}
+                      <div>{p.stats?.total_cost != null ? formatCost(p.stats.total_cost, currency) : '-'}</div>
+                      {!!p.worktree_count && (
+                        <div className="text-[10px] text-gray-400 dark:text-gray-600">
+                          + {formatCost(p.worktree_cost ?? 0, currency)} in {p.worktree_count} worktree{p.worktree_count === 1 ? '' : 's'}
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-right text-gray-600 dark:text-gray-400">
                       {p.total_size_mb.toFixed(1)} MB
