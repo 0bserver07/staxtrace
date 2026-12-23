@@ -21,10 +21,12 @@
 //! verbatim in `raw_json` upstream.
 //!
 //! The event carries the id of its reply, because the same tokens are on every
-//! line of it ([`crate::replies`]).
+//! line of it, and how much of the cache writes was for an hour, which costs
+//! more ([`crate::replies`]).
 
 use super::base::{EventSpec, NormalizeContext, Normalizer, UsageEvent};
 use super::row::{MsgRow, PyRaise, as_nonempty_str, int_or_zero, str_or_empty, truthy};
+use crate::replies::Reply;
 
 /// The `claude` normalizer.
 #[derive(Debug, Clone, Copy, Default)]
@@ -74,7 +76,11 @@ impl Normalizer for ClaudeNormalizer {
                     cost_source,
                 )
                 .model(model)
-                .reply(as_nonempty_str(row.get("raw_json")).and_then(crate::replies::id_in)),
+                .reply(
+                    as_nonempty_str(row.get("raw_json"))
+                        .map(Reply::of)
+                        .unwrap_or_default(),
+                ),
             ),
         ])
     }

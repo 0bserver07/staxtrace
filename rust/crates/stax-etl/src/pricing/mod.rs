@@ -2,14 +2,17 @@
 //!
 //! [`manifest`] reads the price table, `assets/data/models.toml`, [`lines`] finds
 //! the entry a logged model name means, and [`costs`] prices tokens with it.
+//! [`usage`] is what many requests used, to price on another model.
 
 pub mod costs;
 pub mod lines;
 pub mod manifest;
 pub mod toml_lite;
+pub mod usage;
 
 pub use costs::{PricingEngine, format_dollars};
 pub use manifest::Manifest;
+pub use usage::Usage;
 
 /// The price table, compiled in.
 pub const EMBEDDED_MANIFEST: &str = include_str!("../../../../assets/data/models.toml");
@@ -17,7 +20,7 @@ pub const EMBEDDED_MANIFEST: &str = include_str!("../../../../assets/data/models
 /// Prices are given per this many tokens.
 pub const MILLION: f64 = 1_000_000.0;
 
-/// Token counts, each token in one of the four.
+/// What a request used, or several did: each token is in one of the first four.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Tokens {
     /// Input that was neither read from the cache nor written to it.
@@ -28,10 +31,22 @@ pub struct Tokens {
     pub cache_creation: i64,
     /// Input read from the cache.
     pub cache_read: i64,
+    /// The part of `cache_creation` that stays for an hour, not five minutes.
+    pub cache_creation_1h: i64,
+}
+
+impl std::ops::AddAssign for Tokens {
+    fn add_assign(&mut self, more: Self) {
+        self.input += more.input;
+        self.output += more.output;
+        self.cache_creation += more.cache_creation;
+        self.cache_read += more.cache_read;
+        self.cache_creation_1h += more.cache_creation_1h;
+    }
 }
 
 impl Tokens {
-    /// All four counts, in this order.
+    /// All four counts, in this order. Nothing was written for an hour.
     #[must_use]
     pub const fn new(input: i64, output: i64, cache_creation: i64, cache_read: i64) -> Self {
         Self {
@@ -39,14 +54,30 @@ impl Tokens {
             output,
             cache_creation,
             cache_read,
+            cache_creation_1h: 0,
         }
+    }
+
+    /// The same counts, `tokens` of the cache writes being for an hour.
+    #[must_use]
+    pub fn with_1h(self, tokens: i64) -> Self {
+        Self {
+            cache_creation_1h: tokens.clamp(0, self.cache_creation.max(0)),
+            ..self
+        }
+    }
+
+    /// Everything that was sent to the model.
+    #[must_use]
+    pub const fn sent(&self) -> i64 {
+        self.input + self.cache_creation + self.cache_read
     }
 
     /// How much of what was sent to the model came out of its cache, from 0 to 1.
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn cache_hit_rate(&self) -> f64 {
-        let sent = self.input + self.cache_creation + self.cache_read;
+        let sent = self.sent();
         if sent == 0 {
             0.0
         } else {
@@ -55,7 +86,7 @@ impl Tokens {
     }
 }
 
-/// Dollars per million tokens, for each of [`Tokens`]' four.
+/// Dollars per million tokens, for each of [`Tokens`]' counts.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rates {
     /// Fresh input.
@@ -64,19 +95,23 @@ pub struct Rates {
     pub output: f64,
     /// Cache writes.
     pub cache_write: f64,
+    /// Cache writes that stay for an hour.
+    pub cache_write_1h: f64,
     /// Cache reads.
     pub cache_read: f64,
 }
 
 impl Rates {
-    /// Every rate times `factor`.
+    /// Every rate of what is sent times `input`, and that of the output times
+    /// `output`.
     #[must_use]
-    pub fn times(self, factor: f64) -> Self {
+    pub fn times(self, input: f64, output: f64) -> Self {
         Self {
-            input: self.input * factor,
-            output: self.output * factor,
-            cache_write: self.cache_write * factor,
-            cache_read: self.cache_read * factor,
+            input: self.input * input,
+            output: self.output * output,
+            cache_write: self.cache_write * input,
+            cache_write_1h: self.cache_write_1h * input,
+            cache_read: self.cache_read * input,
         }
     }
 
@@ -86,7 +121,10 @@ impl Rates {
     pub fn cost_of(&self, tokens: &Tokens) -> CostBreakdown {
         let input_cost = tokens.input as f64 * self.input / MILLION;
         let output_cost = tokens.output as f64 * self.output / MILLION;
-        let cache_creation_cost = tokens.cache_creation as f64 * self.cache_write / MILLION;
+        let for_an_hour = tokens.cache_creation_1h;
+        let cache_creation_cost = ((tokens.cache_creation - for_an_hour) as f64 * self.cache_write
+            + for_an_hour as f64 * self.cache_write_1h)
+            / MILLION;
         let cache_read_cost = tokens.cache_read as f64 * self.cache_read / MILLION;
         CostBreakdown {
             input_cost,

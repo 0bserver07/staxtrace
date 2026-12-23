@@ -1482,15 +1482,15 @@ impl CacheCollector {
         if r.kind != "assistant" {
             return;
         }
-        let cc = r.tokens.cache_creation;
-        let cr = r.tokens.cache_read;
-        self.tokens.input += r.tokens.input;
-        self.tokens.cache_creation += cc;
-        self.tokens.cache_read += cr;
-        if cc != 0 || cr != 0 {
+        let tokens = r.tokens.billed();
+        self.tokens.input += tokens.input;
+        self.tokens.cache_creation += tokens.cache_creation;
+        self.tokens.cache_read += tokens.cache_read;
+        if tokens.cache_creation != 0 || tokens.cache_read != 0 {
             let cost = r.cost(engine);
-            let uncached = r.cost_of(engine, &Tokens::new(cr + cc, 0, 0, 0));
-            self.saved_usd += uncached.input_cost - cost.cache_read_cost - cost.cache_creation_cost;
+            let uncached = r.cost_of(engine, &Tokens::new(tokens.sent(), 0, 0, 0));
+            self.saved_usd += uncached.input_cost
+                - (cost.input_cost + cost.cache_read_cost + cost.cache_creation_cost);
         }
     }
 

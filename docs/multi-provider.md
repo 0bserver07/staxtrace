@@ -70,9 +70,9 @@ stax pricing doctor
 says when the prices were last checked, and which of your models have none or are priced like a similar one. To tell staxtrace what a model is, for example one behind a proxy:
 
 ```sh
-stax cfg model-alias set my-proxy-model claude-opus-5-5
+stax cfg model-alias set my-proxy-model claude-opus-5-6
 ```
 
 A corrected price or a new alias is applied to stored sessions at the next `stax start` or `stax etl backfill`.
 
-Some things make a cost read lower than the vendor's bill: Claude's 1-hour cache writes are counted at the 5-minute price, and surcharges for very long prompts, priority processing and web search are left out. The prices and their sources are in [`rust/assets/data/models.toml`](../rust/assets/data/models.toml).
+Claude's 1-hour cache writes have their own price, and so do long prompts where a vendor charges more for them. Some things are left out and make a cost read lower than the vendor's bill: OpenAI's priority processing, keeping data in one country, Qwen's prices for longer prompts, and web searches. The prices and their sources are in [`rust/assets/data/models.toml`](../rust/assets/data/models.toml).

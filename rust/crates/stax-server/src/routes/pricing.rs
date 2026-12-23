@@ -35,6 +35,7 @@ async fn get_pricing(State(state): State<AppState>) -> HandlerResult {
                     "input_cost_per_token": rates.input / MILLION,
                     "output_cost_per_token": rates.output / MILLION,
                     "cache_creation_cost_per_token": rates.cache_write / MILLION,
+                    "cache_creation_1h_cost_per_token": rates.cache_write_1h / MILLION,
                     "cache_read_cost_per_token": rates.cache_read / MILLION,
                 }),
             );
@@ -102,6 +103,7 @@ mod tests {
         assert_eq!(list["checked"], PricingEngine::embedded().checked());
         let opus = &list["pricing"]["claude-opus-5-6"];
         assert_eq!(opus["input_cost_per_token"], 4e-6);
+        assert_eq!(opus["cache_creation_1h_cost_per_token"], 8e-6);
         std::fs::remove_dir_all(&dir).expect("clean up");
     }
 }

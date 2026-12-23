@@ -434,14 +434,15 @@ models have none.
 - A model that is newer than the price list is priced like the version before it.
   A model of an unknown name has no price, and its tokens are counted without
   one.
+- What Claude keeps in its cache for an hour costs more than what it keeps for five
+  minutes, and with some models a request costs more when its prompt is long. Both
+  have their own price.
 - If a proxy renames your models, map the names with
   [`stax cfg model-alias`](#stax-cfg-model-alias-set).
 
 These are list prices of the API, not what a subscription charges. Not included:
-the higher price of one-hour cache writes (they are priced as five-minute ones, so
-Claude costs read somewhat low), surcharges for long prompts and for keeping data
-in one country, OpenAI's priority tier, off-peak discounts and fees for web
-searches.
+surcharges for keeping data in one country, OpenAI's priority tier, Qwen's prices
+for longer prompts, off-peak discounts and fees for web searches.
 
 ## Memory
 

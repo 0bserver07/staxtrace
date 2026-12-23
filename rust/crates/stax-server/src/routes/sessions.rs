@@ -1141,9 +1141,10 @@ mod compare_tests {
                  seq INTEGER NOT NULL, timestamp TEXT, raw_json TEXT);
              CREATE TABLE usage_events (source_message_fk INTEGER UNIQUE, model TEXT, \
                  speed TEXT, input_tokens INTEGER, output_tokens INTEGER, \
-                 cache_create_tokens INTEGER, cache_read_tokens INTEGER);
+                 cache_create_tokens INTEGER, cache_read_tokens INTEGER, \
+                 cache_create_1h_tokens INTEGER);
              INSERT INTO usage_events VALUES
-                 (3, 'claude-opus-4-8', 'standard', 100, 200, 300, 400);
+                 (3, 'claude-opus-4-8', 'standard', 100, 200, 300, 400, 0);
              INSERT INTO projects (id, provider, slug) VALUES
                  (1, 'claude', '-p-one'), (2, 'claude', '-p-two');
              INSERT INTO sessions (id, project_id, session_id) VALUES

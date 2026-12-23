@@ -14,6 +14,7 @@
 use anyhow::Result;
 use rusqlite::{Connection, Result as SqlResult, params};
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::marts::lookup::messages_by_id;
 use crate::marts::watermark::{get_watermark, set_watermark};
@@ -21,22 +22,45 @@ use crate::marts::{in_one_commit, max_event_id};
 use crate::normalize::{NormalizeContext, UsageEvent};
 use crate::pricing::Tokens;
 
-/// The id of the reply that a line of Claude Code's log is part of.
-#[must_use]
-pub fn id_in(line: &str) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Line {
-        message: Option<Message>,
+/// What a line of Claude Code's log says about its reply that `messages` has no
+/// column for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reply {
+    /// The id the vendor gave it. `None` on a line that is part of none.
+    pub id: Option<String>,
+    /// How many of the tokens written to the cache stay there for an hour.
+    pub cache_create_1h: i64,
+}
+
+impl Reply {
+    /// The reply that `line` is part of.
+    #[must_use]
+    pub fn of(line: &str) -> Self {
+        #[derive(Deserialize)]
+        struct Line {
+            message: Message,
+        }
+        #[derive(Deserialize)]
+        struct Message {
+            id: Option<String>,
+            #[serde(default)]
+            usage: Value,
+        }
+        let Ok(Line { message }) = serde_json::from_str(line) else {
+            return Self::default();
+        };
+        Self {
+            id: message.id.filter(|id| !id.is_empty()),
+            cache_create_1h: kept_for_an_hour(&message.usage),
+        }
     }
-    #[derive(Deserialize)]
-    struct Message {
-        id: Option<String>,
-    }
-    serde_json::from_str::<Line>(line)
-        .ok()?
-        .message?
-        .id
-        .filter(|id| !id.is_empty())
+}
+
+/// How many tokens a reply's `usage` says are kept in the cache for an hour.
+pub(crate) fn kept_for_an_hour(usage: &Value) -> i64 {
+    usage["cache_creation"]["ephemeral_1h_input_tokens"]
+        .as_i64()
+        .unwrap_or_default()
 }
 
 /// `event`, less what the stored events of its reply count already.
@@ -51,7 +75,8 @@ pub(crate) fn uncounted(
             event.output_tokens,
             event.cache_create_tokens,
             event.cache_read_tokens,
-        );
+        )
+        .with_1h(event.cache_create_1h_tokens);
         let (lines, counted) = counted(conn, reply)?;
         event.calls = i64::from(lines == 0);
         let rest = less(used, counted);
@@ -59,10 +84,11 @@ pub(crate) fn uncounted(
             event.input_tokens = rest.input;
             event.output_tokens = rest.output;
             event.cache_create_tokens = rest.cache_creation;
+            event.cache_create_1h_tokens = rest.cache_creation_1h;
             event.cache_read_tokens = rest.cache_read;
             event.cost_usd = ctx
                 .engine()
-                .compute_cost(&rest, &event.model, &event.speed, &event.ts)
+                .request_cost(&rest, &event.model, &event.speed, &event.ts)
                 .total_cost;
         }
     }
@@ -73,12 +99,13 @@ pub(crate) fn uncounted(
 fn counted(conn: &Connection, reply: &str) -> SqlResult<(i64, Tokens)> {
     conn.prepare_cached(
         "SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), \
-                COALESCE(SUM(cache_create_tokens), 0), COALESCE(SUM(cache_read_tokens), 0) \
+                COALESCE(SUM(cache_create_tokens), 0), COALESCE(SUM(cache_read_tokens), 0), \
+                COALESCE(SUM(cache_create_1h_tokens), 0) \
            FROM usage_events WHERE reply_id = ?",
     )?
     .query_row([reply], |row| {
         let tokens = Tokens::new(row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
-        Ok((row.get(0)?, tokens))
+        Ok((row.get(0)?, tokens.with_1h(row.get(5)?)))
     })
 }
 
@@ -90,6 +117,7 @@ fn less(used: Tokens, counted: Tokens) -> Tokens {
         rest(used.cache_creation, counted.cache_creation),
         rest(used.cache_read, counted.cache_read),
     )
+    .with_1h(rest(used.cache_creation_1h, counted.cache_creation_1h))
 }
 
 /// The row of `mart_watermark` with the last event [`recount`] has looked at.
@@ -105,11 +133,13 @@ pub struct Recount {
     pub events: u64,
     /// The dollars that took away.
     pub less_usd: f64,
+    /// The dollars that cache writes for an hour cost more than was counted.
+    pub more_usd: f64,
 }
 
 /// Count every reply once whose events were written by a build that counted it
-/// once per line. The summaries follow with
-/// [`crate::marts::watermark::recount_if_off`].
+/// once per line, and what it wrote to the cache for an hour at its own price.
+/// The summaries follow with [`crate::marts::watermark::recount_if_off`].
 ///
 /// Events are looked at once: the next call begins after the last one. A stop
 /// leaves some replies put right, and the next call does the others.
@@ -134,12 +164,12 @@ pub fn recount(
         after = last.id;
         let messages = events.iter().filter_map(|event| event.message_id);
         let replies = messages_by_id(conn, "raw_json", messages, |row| {
-            Ok(row.get_ref("raw_json")?.as_str().ok().and_then(id_in))
+            let line = row.get_ref("raw_json")?;
+            Ok(line.as_str().map(Reply::of).unwrap_or_default())
         })?;
         in_one_commit(conn, || {
             for event in &events {
-                let reply = event.message_id.and_then(|id| replies.get(&id));
-                if let Some(Some(reply)) = reply {
+                if let Some(reply) = event.message_id.and_then(|id| replies.get(&id)) {
                     put_right(conn, ctx, event, reply, &mut report)?;
                 }
             }
@@ -156,30 +186,43 @@ fn put_right(
     conn: &Connection,
     ctx: &NormalizeContext,
     event: &Stored,
-    reply: &str,
+    reply: &Reply,
     report: &mut Recount,
 ) -> Result<()> {
-    let (lines, counted) = counted(conn, reply)?;
-    let rest = less(event.used, counted);
+    let used = event.used.with_1h(reply.cache_create_1h);
+    let (lines, counted) = match &reply.id {
+        Some(id) => counted(conn, id)?,
+        None => Default::default(),
+    };
+    let rest = less(used, counted);
+    let price = |tokens: &Tokens| {
+        ctx.engine()
+            .request_cost(tokens, &event.model, &event.speed, &event.ts)
+            .total_cost
+    };
     let mut cost_usd = event.cost_usd;
-    if rest != event.used {
-        cost_usd = ctx
-            .engine()
-            .compute_cost(&rest, &event.model, &event.speed, &event.ts)
-            .total_cost;
+    if rest != used {
+        cost_usd = price(&rest.with_1h(0));
         report.events += 1;
         report.less_usd += event.cost_usd - cost_usd;
     }
+    if rest.cache_creation_1h > 0 {
+        let more = price(&rest) - price(&rest.with_1h(0));
+        cost_usd += more;
+        report.more_usd += more;
+    }
     conn.prepare_cached(
         "UPDATE usage_events SET reply_id = ?, calls = ?, input_tokens = ?, output_tokens = ?, \
-                cache_create_tokens = ?, cache_read_tokens = ?, cost_usd = ? WHERE id = ?",
+                cache_create_tokens = ?, cache_create_1h_tokens = ?, cache_read_tokens = ?, \
+                cost_usd = ? WHERE id = ?",
     )?
     .execute(params![
-        reply,
+        reply.id,
         i64::from(lines == 0),
         rest.input,
         rest.output,
         rest.cache_creation,
+        rest.cache_creation_1h,
         rest.cache_read,
         cost_usd,
         event.id
@@ -242,7 +285,9 @@ mod tests {
                 "message": {"id": reply, "role": "assistant", "model": MODEL,
                             "usage": {"input_tokens": 10, "output_tokens": output,
                                       "cache_creation_input_tokens": 1_000,
-                                      "cache_read_input_tokens": 20_000}},
+                                      "cache_read_input_tokens": 20_000,
+                                      "cache_creation": {"ephemeral_5m_input_tokens": 400,
+                                                         "ephemeral_1h_input_tokens": 600}}},
             }),
             ..testdb::billable_record(seq)
         }
@@ -256,23 +301,22 @@ mod tests {
         ingest::ingest_file(conn, &adapter, &file, since, &testdb::ctx(), &clock).unwrap();
     }
 
-    /// Output, input, cache writes, cache reads and dollars of every event.
-    fn events(conn: &Connection) -> Vec<(i64, i64, i64, i64, bool)> {
+    /// Output, input, cache writes, those for an hour, cache reads, and whether
+    /// it cost anything, of every event.
+    fn events(conn: &Connection) -> Vec<(i64, i64, i64, i64, i64, bool)> {
         conn.prepare(
-            "SELECT output_tokens, input_tokens, cache_create_tokens, cache_read_tokens, \
-                    cost_usd > 0 FROM usage_events ORDER BY id",
+            "SELECT output_tokens, input_tokens, cache_create_tokens, cache_create_1h_tokens, \
+                    cache_read_tokens, cost_usd > 0 FROM usage_events ORDER BY id",
         )
         .unwrap()
-        .query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })
+        .query_map([], |r| r.try_into())
         .unwrap()
         .collect::<SqlResult<_>>()
         .unwrap()
     }
 
-    const WHOLE: (i64, i64, i64, i64, bool) = (100, 10, 1_000, 20_000, true);
-    const NOTHING: (i64, i64, i64, i64, bool) = (0, 0, 0, 0, false);
+    const WHOLE: (i64, i64, i64, i64, i64, bool) = (100, 10, 1_000, 600, 20_000, true);
+    const NOTHING: (i64, i64, i64, i64, i64, bool) = (0, 0, 0, 0, 0, false);
 
     /// Every sum the summaries hold, and the tools and commands.
     fn sums(conn: &Connection) -> Vec<String> {
@@ -321,6 +365,24 @@ mod tests {
     }
 
     #[test]
+    fn the_statistics_cost_what_the_events_do() {
+        let conn = testdb::store();
+        let lines = vec![
+            line(1, "msg_a", 3, &[]),
+            line(2, "msg_a", 100, &["Read"]),
+            line(3, "msg_b", 100, &[]),
+        ];
+        read(&conn, "s1", 0, lines);
+        let ctx = testdb::ctx();
+        let stats = crate::stats::dataset::project_stats(&conn, &[1], 0, ctx.engine()).unwrap();
+        let paid: f64 = conn
+            .query_row("SELECT SUM(cost_usd) FROM usage_events", [], |r| r.get(0))
+            .unwrap();
+        let shown = stats["overview"]["total_cost"].as_f64().unwrap();
+        assert!((shown - paid).abs() < 1e-9, "{shown} is not {paid}");
+    }
+
+    #[test]
     fn a_line_that_comes_later_or_in_another_file_adds_nothing() {
         let conn = testdb::store();
         read(&conn, "s1", 0, vec![line(1, "msg_a", 100, &[])]);
@@ -349,12 +411,16 @@ mod tests {
         );
         assert_eq!(
             events(&conn),
-            [(3, 10, 1_000, 20_000, true), (97, 0, 0, 0, true), NOTHING]
+            [
+                (3, 10, 1_000, 600, 20_000, true),
+                (97, 0, 0, 0, 0, true),
+                NOTHING
+            ]
         );
         let whole = testdb::ctx()
             .engine()
             .compute_cost(
-                &Tokens::new(10, 100, 1_000, 20_000),
+                &Tokens::new(10, 100, 1_000, 20_000).with_1h(600),
                 MODEL,
                 "standard",
                 "2026-04-25",
@@ -374,11 +440,16 @@ mod tests {
         plain.seq = 2;
         plain.raw = serde_json::json!({"type": "assistant"});
         read(&conn, "s1", 1, vec![plain]);
-        assert_eq!(events(&conn), [WHOLE, WHOLE]);
-        assert_eq!(id_in("not a line"), None);
-        assert_eq!(id_in(r#"{"message":"text"}"#), None);
+        assert_eq!(events(&conn), [WHOLE, (100, 10, 1_000, 0, 20_000, true)]);
+        for nothing in [
+            "not a line",
+            r#"{"message":"text"}"#,
+            r#"{"message":{"id":""}}"#,
+        ] {
+            assert_eq!(Reply::of(nothing), Reply::default());
+        }
         assert_eq!(
-            id_in(r#"{"message":{"id":"msg_a"}}"#).as_deref(),
+            Reply::of(r#"{"message":{"id":"msg_a"}}"#).id.as_deref(),
             Some("msg_a")
         );
     }
@@ -449,7 +520,8 @@ mod tests {
                 .total_cost;
             old.execute(
                 "UPDATE usage_events SET reply_id = NULL, calls = 1, input_tokens = 10, output_tokens = ?, \
-                        cache_create_tokens = 1000, cache_read_tokens = 20000, cost_usd = ? \
+                        cache_create_tokens = 1000, cache_read_tokens = 20000, cost_usd = ?, \
+                        cache_create_1h_tokens = 0 \
                   WHERE id = ?",
                 params![output, cost, id],
             )
@@ -463,6 +535,8 @@ mod tests {
         let done = recount(&old, &engine, "t", &|| true).unwrap();
         assert_eq!(done.events, 6, "all but the first line of each reply");
         assert!(done.less_usd > 0.0);
+        // 600 tokens of each of the two replies, at $6 a million and not $3.75.
+        assert!((done.more_usd - 0.0027).abs() < 1e-12, "{done:?}");
         assert_eq!(events(&old), events(&new));
         crate::marts::watermark::recount_if_off(&old).unwrap();
         assert_eq!(sums(&old), sums(&new));

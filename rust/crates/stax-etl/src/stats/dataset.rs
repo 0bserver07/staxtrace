@@ -523,7 +523,8 @@ mod tests {
                                     agent_role TEXT, spawned_by_session_id TEXT);
              CREATE TABLE usage_events (source_message_fk INTEGER UNIQUE, model TEXT, speed TEXT,
                  input_tokens INTEGER, output_tokens INTEGER,
-                 cache_create_tokens INTEGER, cache_read_tokens INTEGER);
+                 cache_create_tokens INTEGER, cache_read_tokens INTEGER,
+                 cache_create_1h_tokens INTEGER);
              CREATE UNIQUE INDEX by_name ON sessions(project_id, session_id);
              INSERT INTO projects VALUES (1, '/p', 'p', 'claude'), (2, '/p', 'p', 'anthropic');
              INSERT INTO sessions (id, project_id, session_id, message_count)

@@ -144,7 +144,8 @@ pub mod testdb {
             cost_usd REAL NOT NULL DEFAULT 0.0,
             cost_source TEXT NOT NULL DEFAULT 'rate_card',
             raw_extras TEXT, reply_id TEXT, agent TEXT,
-            calls INTEGER NOT NULL DEFAULT 1);
+            calls INTEGER NOT NULL DEFAULT 1,
+            cache_create_1h_tokens INTEGER NOT NULL DEFAULT 0);
         CREATE UNIQUE INDEX uniq_events_msg ON usage_events(source_message_fk);
         CREATE TABLE daily_mart (
             day TEXT NOT NULL, project_id INTEGER NOT NULL, provider TEXT NOT NULL,

@@ -1,39 +1,16 @@
-//! `routes/whatif.py` — 1 endpoint, wave 5 (batch D).
+//! `GET /api/whatif`: what a project's tokens, or all of them, would cost on the
+//! models vendors offer today.
 //!
-//! | Item | Method | FastAPI path | axum path | State |
-//! |---|---|---|---|---|
-//! | `RS-5-113` | `GET` | `/api/whatif` | `/api/whatif` | ported |
-//!
-//! # What this endpoint actually is
-//!
-//! A rate-card swap. It reads the four token totals a scope really consumed out
-//! of `usage_events`, then reprices *that same token shape* at today's price of
-//! every entry in `infra/model_candidates.json`.
-//!
-//! # Two Python details that are not typos
-//!
-//! * **`delta_pct` is `None`, not `0.0`, when there is no actual spend.** The
-//!   guard is `actual_cost_usd > 0`, so a zero-cost scope emits `null` for every
-//!   candidate and the UI renders "n/a" rather than "0%".
-//! * **The `model <> ''` filter is spliced two different ways** — `AND` when a
-//!   project scope already wrote a `WHERE`, `WHERE` when it did not. Both
-//!   branches are reproduced rather than normalised into one, because the
-//!   `WHERE`-less branch is the whole-store query and its plan is the one that
-//!   matters.
-//!
-//! FX conversion is a no-op at rate 1.0 (`_convert_payload` returns the payload
-//! untouched before reading a field), which is the only rate
-//! [`crate::currency`] resolves — DIV-052.
-
-use std::path::Path as StdPath;
+//! It is the same tokens at other prices, no more. Another model splits text into
+//! tokens its own way and may need more or fewer of them for the same work.
 
 use axum::Router;
 use axum::extract::{RawQuery, State};
 use axum::http::StatusCode;
 use axum::routing::get;
-use rusqlite::Connection;
-use serde_json::{Map, Value};
-use stax_etl::pricing::{PricingEngine, Tokens, today};
+use rusqlite::{Connection, params_from_iter};
+use serde_json::{Value, json};
+use stax_etl::pricing::{PricingEngine, Usage, today};
 
 use crate::currency::active_currency_payload;
 use crate::json::{HandlerResult, HttpError, JsonBody, join_failure};
@@ -47,260 +24,118 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
     router.route("/api/whatif", get(get_whatif))
 }
 
-/// One row of `infra/model_candidates.json` — `(pricer, model, label)`.
-///
-/// `whatif_candidates()` takes **every** entry, `routing_candidate` and all;
-/// only `reports/prescribe.py` filters on that flag. Reproduced as written.
-#[derive(Debug, Clone)]
-struct Candidate {
-    pricer: String,
-    model: String,
-    label: String,
-}
-
-/// `TokenTotals` — the 4-way aggregate a repricing operates on.
-#[derive(Debug, Clone, Copy, Default)]
-struct TokenTotals {
-    input: i64,
-    output: i64,
-    cache_read: i64,
-    cache_create: i64,
-}
-
-impl TokenTotals {
-    /// `TokenTotals.total`.
-    const fn total(self) -> i64 {
-        self.input + self.output + self.cache_read + self.cache_create
-    }
-
-    /// In the order the price table takes them: writes to the cache before reads.
-    fn as_cost_tokens(self) -> Tokens {
-        Tokens::new(self.input, self.output, self.cache_create, self.cache_read)
-    }
+/// What was used, what it cost, and the models it was used on.
+#[derive(Debug, Default)]
+struct Spent {
+    used: Usage,
+    cost_usd: f64,
+    models: Vec<String>,
 }
 
 // ── GET /api/whatif ──────────────────────────────────────────────────────────
 
 async fn get_whatif(State(state): State<AppState>, RawQuery(raw): RawQuery) -> HandlerResult {
     let query = Query::parse(raw.as_deref().unwrap_or_default());
-    // `log_path: str | None = None`, with no `Query(...)` wrapper: an absent
-    // param is `None` and `?log_path=` is `""`. Both are falsy, and both fall
-    // through to `deps.current_log_path`.
-    let from_query = query.get("log_path").unwrap_or_default().to_owned();
-    let path = if from_query.is_empty() {
-        state.current_project().log_path.unwrap_or_default()
-    } else {
-        from_query
+    // An empty `log_path=` is none: the project that is open, or everything.
+    let path = match query.get("log_path").filter(|path| !path.is_empty()) {
+        Some(path) => path.to_owned(),
+        None => state.current_project().log_path.unwrap_or_default(),
     };
-
-    // Python reads the currency payload BEFORE opening the connection. The order
-    // is only observable when it raises, which is exactly the DIV-052 leg.
+    let slug = (!path.is_empty()).then(|| path_name(&path));
     let currency = active_currency_payload(&state.config().currency);
 
-    let worker = state.clone();
-    let worker_path = path.clone();
-    let (totals, actual_cost, models, engine) =
-        tokio::task::spawn_blocking(move || -> Result<_, HttpError> {
-            let conn = worker.connect().map_err(|err| any_500(&err))?;
-            let engine =
-                crate::pricing::engine(&conn, worker.package_dir()).map_err(|err| any_500(&err))?;
-            let (totals, actual_cost, models) = if worker_path.is_empty() {
-                token_totals(&conn, None)?
-            } else {
-                let ids = project_ids_for(&conn, &worker_path)?;
-                token_totals(&conn, Some(&ids))?
-            };
-            Ok((totals, actual_cost, models, engine))
-        })
-        .await
-        .map_err(|err| join_failure(&err))??;
-
-    let (scope, slug) = if path.is_empty() {
-        ("all", Value::Null)
-    } else {
-        ("project", Value::from(path_name(&path)))
+    let answer = move || -> Result<Value, HttpError> {
+        let conn = state.connect().map_err(|err| failed(&err))?;
+        let engine =
+            crate::pricing::engine(&conn, state.package_dir()).map_err(|err| failed(&err))?;
+        let projects = slug.as_deref().map(|slug| projects(&conn, slug));
+        let spent = spent(&conn, &engine, projects.transpose()?.as_deref());
+        let mut answer = compared(&engine, &spent.map_err(|err| failed(&err))?);
+        let scope = if slug.is_some() { "project" } else { "all" };
+        answer["scope"] = scope.into();
+        answer["project_slug"] = slug.into();
+        answer["currency"] = currency;
+        Ok(answer)
     };
-
-    let candidates = load_candidates(state.package_dir()).map_err(|err| any_500(&err))?;
-    let mut payload = build_whatif(&engine, totals, actual_cost, &models, &candidates);
-    // `_convert_payload` returns before touching a field at rate 1.0, which is
-    // the only rate the port resolves (DIV-052) — nothing to scale.
-    payload.insert("scope".to_owned(), Value::from(scope));
-    payload.insert("project_slug".to_owned(), slug);
-    payload.insert("currency".to_owned(), currency);
-    Ok(JsonBody::ok(Value::Object(payload)))
+    let answer = tokio::task::spawn_blocking(answer);
+    let answer = answer.await.map_err(|err| join_failure(&err))??;
+    Ok(JsonBody::ok(answer))
 }
 
-/// `build_whatif` — key order `tokens`, `actual`, `candidates`, `cheapest`.
-fn build_whatif(
-    engine: &PricingEngine,
-    totals: TokenTotals,
-    actual_cost_usd: f64,
-    actual_models: &[String],
-    candidates: &[Candidate],
-) -> Map<String, Value> {
-    let rows = reprice(engine, totals, actual_cost_usd, candidates);
-
-    let mut tokens = Map::new();
-    tokens.insert("input".to_owned(), Value::from(totals.input));
-    tokens.insert("output".to_owned(), Value::from(totals.output));
-    tokens.insert("cache_read".to_owned(), Value::from(totals.cache_read));
-    tokens.insert("cache_create".to_owned(), Value::from(totals.cache_create));
-    tokens.insert("total".to_owned(), Value::from(totals.total()));
-
-    // `sorted(actual_models or [])`. Python compares strings by code point and
-    // UTF-8 byte order agrees with code-point order, so `str::cmp` is the same
-    // ordering rather than merely a close one.
-    let mut sorted_models: Vec<&String> = actual_models.iter().collect();
-    sorted_models.sort();
-
-    let mut actual = Map::new();
-    // `float(actual_cost_usd)` — always a float, so `0.0` and never `0`.
-    actual.insert("cost_usd".to_owned(), Value::from(actual_cost_usd));
-    actual.insert(
-        "models".to_owned(),
-        Value::Array(
-            sorted_models
-                .into_iter()
-                .map(|model| Value::from(model.clone()))
-                .collect(),
-        ),
-    );
-
-    let cheapest = rows.first().cloned().map_or(Value::Null, Value::Object);
-
-    let mut payload = Map::new();
-    payload.insert("tokens".to_owned(), Value::Object(tokens));
-    payload.insert("actual".to_owned(), Value::Object(actual));
-    payload.insert(
-        "candidates".to_owned(),
-        Value::Array(rows.into_iter().map(Value::Object).collect()),
-    );
-    payload.insert("cheapest".to_owned(), cheapest);
-    payload
-}
-
-/// `reprice` — one row per candidate, cheapest first.
-fn reprice(
-    engine: &PricingEngine,
-    totals: TokenTotals,
-    actual_cost_usd: f64,
-    candidates: &[Candidate],
-) -> Vec<Map<String, Value>> {
-    let cost_tokens = totals.as_cost_tokens();
+/// What was spent, and what it would cost on each model, the cheapest first.
+fn compared(engine: &PricingEngine, spent: &Spent) -> Value {
     let today = today();
-    let mut rows: Vec<(f64, Map<String, Value>)> = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        let cost = engine
-            .compute_cost(&cost_tokens, &candidate.model, "standard", &today)
-            .total_cost;
-        let delta = cost - actual_cost_usd;
-        let delta_pct = if actual_cost_usd > 0.0 {
-            Value::from(delta / actual_cost_usd * 100.0)
-        } else {
-            // `None`, not `0.0` — see the module docs.
-            Value::Null
-        };
-        let mut row = Map::new();
-        row.insert("provider".to_owned(), Value::from(candidate.pricer.clone()));
-        row.insert("model".to_owned(), Value::from(candidate.model.clone()));
-        row.insert("label".to_owned(), Value::from(candidate.label.clone()));
-        row.insert("cost_usd".to_owned(), Value::from(cost));
-        row.insert("delta_usd".to_owned(), Value::from(delta));
-        row.insert("delta_pct".to_owned(), delta_pct);
-        rows.push((cost, row));
-    }
-    // `rows.sort(key=lambda r: r["cost_usd"])` — Timsort is stable, so equal
-    // costs keep catalogue order. `sort_by` is stable too; `sort_unstable_by`
-    // would be a silent divergence across the several $0.00 candidates an
-    // unpriced token shape produces.
-    rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    rows.into_iter().map(|(_, row)| row).collect()
-}
-
-/// `_token_totals` — the four sums, the actual cost, and the distinct models.
-fn token_totals(
-    conn: &Connection,
-    project_ids: Option<&[i64]>,
-) -> Result<(TokenTotals, f64, Vec<String>), HttpError> {
-    if !table_exists(conn, "usage_events").map_err(sql_500)? {
-        return Ok((TokenTotals::default(), 0.0, Vec::new()));
-    }
-    let mut where_clause = String::new();
-    if let Some(ids) = project_ids {
-        if ids.is_empty() {
-            return Ok((TokenTotals::default(), 0.0, Vec::new()));
-        }
-        let placeholders = vec!["?"; ids.len()].join(",");
-        where_clause = format!("WHERE project_id IN ({placeholders})");
-    }
-    let params: Vec<i64> = project_ids.unwrap_or(&[]).to_vec();
-    let bound: Vec<&dyn rusqlite::ToSql> =
-        params.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-
-    let sql = format!(
-        "SELECT \
-           COALESCE(SUM(input_tokens), 0)        AS it, \
-           COALESCE(SUM(output_tokens), 0)       AS ot, \
-           COALESCE(SUM(cache_read_tokens), 0)   AS crt, \
-           COALESCE(SUM(cache_create_tokens), 0) AS cct, \
-           COALESCE(SUM(cost_usd), 0.0)          AS cost \
-         FROM usage_events {where_clause}"
-    );
-    let (totals, actual_cost) = conn
-        .query_row(&sql, bound.as_slice(), |row| {
-            Ok((
-                TokenTotals {
-                    input: row.get::<_, Option<i64>>(0)?.unwrap_or(0),
-                    output: row.get::<_, Option<i64>>(1)?.unwrap_or(0),
-                    cache_read: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                    cache_create: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                },
-                row.get::<_, Option<f64>>(4)?.unwrap_or(0.0),
-            ))
+    let mut offers: Vec<(f64, Value)> = engine
+        .offered()
+        .map(|(vendor, model)| {
+            let id = &model.ids[0];
+            let cost = spent.used.cost(engine, id, "standard", &today);
+            let more = cost - spent.cost_usd;
+            // Nothing was spent: there is nothing to be more or less than.
+            let percent = (spent.cost_usd > 0.0).then(|| more / spent.cost_usd * 100.0);
+            let offer = json!({
+                "provider": vendor,
+                "model": id,
+                "label": model.name,
+                "cost_usd": cost,
+                "delta_usd": more,
+                "delta_pct": percent,
+            });
+            (cost, offer)
         })
-        .map_err(sql_500)?;
-
-    let mut model_sql = format!("SELECT DISTINCT model FROM usage_events {where_clause}");
-    if where_clause.is_empty() {
-        model_sql.push_str(" WHERE model <> ''");
-    } else {
-        model_sql.push_str(" AND model <> ''");
-    }
-    let mut stmt = conn.prepare(&model_sql).map_err(sql_500)?;
-    let models: Vec<String> = stmt
-        .query_map(bound.as_slice(), |row| row.get::<_, Option<String>>(0))
-        .map_err(sql_500)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_500)?
-        .into_iter()
-        // `if r[0]` — a NULL or empty model is dropped a second time in Python,
-        // after the SQL already excluded `''`.
-        .flatten()
-        .filter(|model| !model.is_empty())
         .collect();
-
-    Ok((totals, actual_cost, models))
+    offers.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+    let offers: Vec<Value> = offers.into_iter().map(|(_, offer)| offer).collect();
+    let used = spent.used.total();
+    json!({
+        "tokens": {
+            "input": used.input,
+            "output": used.output,
+            "cache_read": used.cache_read,
+            "cache_create": used.cache_creation,
+            "total": used.sent() + used.output,
+        },
+        "actual": {"cost_usd": spent.cost_usd, "models": spent.models},
+        "cheapest": offers.first(),
+        "candidates": offers,
+    })
 }
 
-/// `_project_ids_for` — `queries.get_projects_by_slug`, then the 404.
-///
-/// The column list is the query helper's, not `SELECT id`: the reference
-/// materialises a whole `ProjectRow` and only reads `.id`, and the wider row is
-/// what its plan touches.
-fn project_ids_for(conn: &Connection, path: &str) -> Result<Vec<i64>, HttpError> {
-    let slug = path_name(path);
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, provider, slug, path, display_name, first_seen, last_modified \
-             FROM projects WHERE slug = ?",
-        )
-        .map_err(sql_500)?;
-    let ids: Vec<i64> = stmt
-        .query_map([&slug], |row| row.get(0))
-        .map_err(sql_500)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(sql_500)?;
+/// What `projects` spent; without any given, all of them.
+fn spent(
+    conn: &Connection,
+    engine: &PricingEngine,
+    projects: Option<&[i64]>,
+) -> rusqlite::Result<Spent> {
+    if !table_exists(conn, "usage_events")? {
+        return Ok(Spent::default());
+    }
+    let projects_are = projects.map_or("TRUE".to_owned(), |ids| {
+        format!("project_id IN ({})", vec!["?"; ids.len()].join(","))
+    });
+    let ids = || params_from_iter(projects.unwrap_or_default());
+    let models = conn
+        .prepare(&format!(
+            "SELECT DISTINCT model FROM usage_events WHERE {projects_are} AND model <> '' \
+             ORDER BY model"
+        ))?
+        .query_map(ids(), |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let sum = format!("SELECT TOTAL(cost_usd) FROM usage_events WHERE {projects_are}");
+    Ok(Spent {
+        used: Usage::of(conn, engine, &format!("WHERE {projects_are}"), ids())?,
+        cost_usd: conn.query_row(&sum, ids(), |row| row.get(0))?,
+        models,
+    })
+}
+
+/// The projects of that name, one per agent that worked in it.
+fn projects(conn: &Connection, slug: &str) -> Result<Vec<i64>, HttpError> {
+    let ids = conn
+        .prepare("SELECT id FROM projects WHERE slug = ?")
+        .and_then(|mut found| found.query_map([slug], |row| row.get(0))?.collect())
+        .map_err(|err| failed(&err))?;
+    let ids: Vec<i64> = ids;
     if ids.is_empty() {
         return Err(HttpError::not_found(format!(
             "Project '{slug}' not found in store — try /api/refresh first"
@@ -309,44 +144,7 @@ fn project_ids_for(conn: &Connection, path: &str) -> Result<Vec<i64>, HttpError>
     Ok(ids)
 }
 
-/// `infra/model_catalog._load` — every `candidates` entry, in file order.
-///
-/// Read from the injected package directory when it is there, for the same
-/// reason `pricing::manifest_path` is: the harness points both servers at the
-/// *same* `stackunderflow/` tree, so a catalogue edit lands on both sides at
-/// once and cannot skew. When it is *not* there — a binary on a machine with no
-/// Python package — the copy compiled into `stax_reports::prescribe` answers
-/// instead (wave-10 item 2c, DIV-400).
-fn load_candidates(package_dir: &StdPath) -> anyhow::Result<Vec<Candidate>> {
-    let text = crate::services::prescribe::read_model_candidates(package_dir);
-    let parsed: Value = serde_json::from_str(&text)?;
-    let entries = parsed
-        .get("candidates")
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow::anyhow!("infra/model_candidates.json: no `candidates` array"))?;
-    Ok(entries
-        .iter()
-        .map(|entry| Candidate {
-            pricer: string_at(entry, "pricer"),
-            model: string_at(entry, "model"),
-            label: string_at(entry, "label"),
-        })
-        .collect())
-}
-
-fn string_at(value: &Value, key: &str) -> String {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
-}
-
-fn sql_500(err: rusqlite::Error) -> HttpError {
-    HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
-}
-
-fn any_500(err: &anyhow::Error) -> HttpError {
+fn failed(err: &impl std::fmt::Display) -> HttpError {
     HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
 }
 
@@ -354,119 +152,81 @@ fn any_500(err: &anyhow::Error) -> HttpError {
 mod tests {
     use super::*;
 
-    fn package_dir() -> std::path::PathBuf {
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets")
+    /// A project with a short and a long prompt, and another one.
+    fn store() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        stax_core::schema::apply(&conn).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO projects (id, provider, slug, display_name, first_seen, last_modified)
+                 VALUES (1, 'claude', '-srv-shop', 'shop', 0, 0),
+                        (2, 'claude', '-srv-blog', 'blog', 0, 0);
+             INSERT INTO usage_events (ts, day, project_id, session_id, provider, model,
+                     source_message_fk, input_tokens, output_tokens, cache_create_tokens,
+                     cache_read_tokens, cache_create_1h_tokens, cost_usd, cost_source, role)
+                 VALUES ('t', 'd', 1, 's', 'claude', 'claude-opus-5', 1,
+                         1000, 1000, 0, 0, 0, 0.5, 'rate_card', 'assistant'),
+                        ('t', 'd', 1, 's', 'claude', 'claude-haiku-5-5', 2,
+                         0, 1000, 100000, 300000, 100000, 1.5, 'rate_card', 'assistant'),
+                        ('t', 'd', 2, 't', 'codex', '', 3,
+                         7, 0, 0, 0, 0, 0.0, 'unknown', 'assistant');",
+        )
+        .unwrap();
+        conn
     }
 
-    fn engine() -> PricingEngine {
-        PricingEngine::embedded()
-    }
-
-    fn candidates() -> Vec<Candidate> {
-        load_candidates(&package_dir()).expect("the checked-in catalogue loads")
+    fn answer(projects: Option<&[i64]>) -> Value {
+        let engine = PricingEngine::embedded();
+        compared(&engine, &spent(&store(), &engine, projects).unwrap())
     }
 
     #[test]
-    fn totals_sum_all_four_buckets() {
-        let totals = TokenTotals {
-            input: 10,
-            output: 20,
-            cache_read: 30,
-            cache_create: 40,
+    fn the_same_tokens_are_priced_on_what_vendors_offer_today() {
+        let answer = answer(Some(&[1]));
+        assert_eq!(
+            answer["tokens"],
+            json!({"input": 1000, "output": 2000, "cache_read": 300_000,
+                   "cache_create": 100_000, "total": 403_000})
+        );
+        assert_eq!(
+            answer["actual"],
+            json!({"cost_usd": 2.0, "models": ["claude-haiku-5-5", "claude-opus-5"]})
+        );
+        let offers = answer["candidates"].as_array().unwrap();
+        let cost = |model: &str| {
+            let offer = offers.iter().find(|offer| offer["model"] == model).unwrap();
+            let cost = offer["cost_usd"].as_f64().unwrap();
+            assert!((offer["delta_usd"].as_f64().unwrap() - (cost - 2.0)).abs() < 1e-12);
+            assert!((offer["delta_pct"].as_f64().unwrap() - (cost - 2.0) * 50.0).abs() < 1e-9);
+            cost
         };
-        assert_eq!(totals.total(), 100);
+        // Its long prompt costs GPT-6.2 Sol twice the input and half more output.
+        let short = 1e-3 * 2.0 + 1e-3 * 10.0;
+        let long = 0.1 * 2.5 * 2.0 + 0.3 * 0.1 * 2.0 + 1e-3 * 10.0 * 1.5;
+        assert!((cost("gpt-6.2-sol") - short - long).abs() < 1e-9);
+        // The writes for an hour cost Opus 5.6 twice its input.
+        let opus = 1e-3 * 4.0 + 2e-3 * 20.0 + 0.1 * 8.0 + 0.3 * 0.2;
+        assert!((cost("claude-opus-5-6") - opus).abs() < 1e-9);
+
+        let costs: Vec<_> = offers.iter().map(|o| o["cost_usd"].as_f64()).collect();
+        assert!(costs.is_sorted(), "{costs:?}");
+        assert_eq!(answer["cheapest"], offers[0]);
     }
 
     #[test]
-    fn the_cost_token_shape_swaps_the_last_two_positions() {
-        // `TokenTotals` declares them the other way round. Getting it backwards
-        // prices cache writes at read rates and still returns a perfectly
-        // plausible number.
-        let totals = TokenTotals {
-            input: 1,
-            output: 2,
-            cache_read: 3,
-            cache_create: 4,
-        };
-        assert_eq!(totals.as_cost_tokens(), Tokens::new(1, 2, 4, 3));
+    fn without_a_project_it_is_everything_and_without_a_cost_no_percentage() {
+        assert_eq!(answer(None)["tokens"]["total"], 403_007);
+        let blog = answer(Some(&[2]));
+        assert_eq!(blog["actual"], json!({"cost_usd": 0.0, "models": []}));
+        assert_eq!(blog["cheapest"]["delta_pct"], Value::Null);
+        let none = compared(&PricingEngine::embedded(), &Spent::default());
+        assert_eq!(none["tokens"]["total"], 0);
+        assert_eq!(none["cheapest"]["cost_usd"], 0.0);
     }
 
     #[test]
-    fn the_catalogue_is_every_entry_not_the_routing_subset() {
-        // `whatif_candidates()` ignores `routing_candidate`; `gpt-5-codex` is
-        // flagged `false` and must still be in the comparison set.
-        let rows = candidates();
-        assert!(rows.iter().any(|c| c.model == "gpt-5-codex"));
-        assert!(rows.len() >= 10, "catalogue shrank to {}", rows.len());
-    }
-
-    #[test]
-    fn no_actual_spend_makes_every_delta_pct_null() {
-        let rows = reprice(
-            &engine(),
-            TokenTotals {
-                input: 1_000,
-                output: 1_000,
-                cache_read: 0,
-                cache_create: 0,
-            },
-            0.0,
-            &candidates(),
-        );
-        assert!(!rows.is_empty());
-        for row in &rows {
-            assert_eq!(row["delta_pct"], Value::Null, "{:?}", row["model"]);
-        }
-    }
-
-    #[test]
-    fn candidates_come_back_cheapest_first() {
-        let rows = reprice(
-            &engine(),
-            TokenTotals {
-                input: 1_000_000,
-                output: 100_000,
-                cache_read: 0,
-                cache_create: 0,
-            },
-            1.0,
-            &candidates(),
-        );
-        let costs: Vec<f64> = rows
-            .iter()
-            .map(|row| row["cost_usd"].as_f64().expect("float"))
-            .collect();
-        assert!(
-            costs.windows(2).all(|pair| pair[0] <= pair[1]),
-            "not ascending: {costs:?}"
-        );
-        // `delta_usd = cost - actual`, so the cheapest row carries the most
-        // negative delta.
-        assert!(
-            (rows[0]["delta_usd"].as_f64().expect("float") - (costs[0] - 1.0)).abs() < f64::EPSILON
-        );
-    }
-
-    #[test]
-    fn the_payload_key_order_is_the_literals() {
-        let payload = build_whatif(
-            &engine(),
-            TokenTotals::default(),
-            0.0,
-            &["b".to_owned(), "a".to_owned()],
-            &[],
-        );
-        let keys: Vec<&str> = payload.keys().map(String::as_str).collect();
-        assert_eq!(keys, ["tokens", "actual", "candidates", "cheapest"]);
-        // An empty candidate set → `cheapest` is `null`, not `{}`.
-        assert_eq!(payload["cheapest"], Value::Null);
-        // `sorted(actual_models or [])`.
-        assert_eq!(payload["actual"]["models"], serde_json::json!(["a", "b"]));
-        // `float(actual_cost_usd)` renders `0.0`, never `0`.
-        assert!(
-            JsonBody::ok(Value::Object(payload))
-                .render()
-                .contains(r#""cost_usd":0.0"#)
-        );
+    fn a_project_is_found_by_its_name() {
+        assert_eq!(projects(&store(), "-srv-blog").unwrap(), [2]);
+        assert!(projects(&store(), "-srv-none").is_err());
     }
 }

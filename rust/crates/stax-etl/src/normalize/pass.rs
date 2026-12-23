@@ -280,8 +280,9 @@ pub(crate) fn insert_event(
             session_id, ts, day, model, speed,
             input_tokens, output_tokens,
             cache_read_tokens, cache_create_tokens, reasoning_tokens,
-            cost_usd, cost_source, role, raw_extras, reply_id, calls, agent
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            cost_usd, cost_source, role, raw_extras, reply_id, calls, agent,
+            cache_create_1h_tokens
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )?;
     let changed = stmt.execute(rusqlite::params![
         source_fk,
@@ -308,6 +309,7 @@ pub(crate) fn insert_event(
         event.reply_id,
         event.calls,
         py_to_sqlite(row.get("agent").unwrap_or(&PyValue::Null)),
+        event.cache_create_1h_tokens,
     ])?;
     Ok(changed > 0)
 }
@@ -384,7 +386,8 @@ mod tests {
                 cost_source TEXT NOT NULL DEFAULT 'rate_card',
                 role TEXT NOT NULL, raw_extras TEXT,
                 reasoning_tokens INTEGER NOT NULL DEFAULT 0, reply_id TEXT, agent TEXT,
-                calls INTEGER NOT NULL DEFAULT 1);
+                calls INTEGER NOT NULL DEFAULT 1,
+                cache_create_1h_tokens INTEGER NOT NULL DEFAULT 0);
              CREATE UNIQUE INDEX uniq_events_msg ON usage_events(source_message_fk);
              INSERT INTO projects VALUES (1, 'claude'), (2, 'antigravity');
              INSERT INTO sessions (id, session_id, project_id)

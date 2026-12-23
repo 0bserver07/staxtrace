@@ -8,6 +8,9 @@
 -- `calls` is 1 for the first event of a request to the model and 0 for the rest,
 -- so its sum is the number of requests.
 --
+-- `cache_create_1h_tokens` is the part of `cache_create_tokens` that Claude keeps
+-- for an hour, which costs more than keeping it for five minutes.
+--
 -- `session_id` is the session a request was made for. `agent` is the sub-agent of
 -- it that made the request (its `sessions.session_id`), NULL if none did.
 
@@ -15,6 +18,7 @@ BEGIN;
 
 ALTER TABLE usage_events ADD COLUMN calls INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE usage_events ADD COLUMN reply_id TEXT;
+ALTER TABLE usage_events ADD COLUMN cache_create_1h_tokens INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE usage_events ADD COLUMN agent TEXT;
 
 -- The first characters of the command, '' if there was none. NULL for a tool

@@ -87,6 +87,7 @@ fn canonical_tokens(row: &MsgRow) -> Result<Tokens, PyRaise> {
             output: candidates + thoughts,
             cache_read: cached,
             cache_creation: 0,
+            ..Tokens::default()
         });
     }
     Ok(Tokens {
@@ -94,6 +95,7 @@ fn canonical_tokens(row: &MsgRow) -> Result<Tokens, PyRaise> {
         output: int_or_zero(row, "output_tokens")?,
         cache_read: int_or_zero(row, "cache_read_tokens")?,
         cache_creation: int_or_zero(row, "cache_create_tokens")?,
+        ..Tokens::default()
     })
 }
 

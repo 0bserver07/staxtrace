@@ -37,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Models without a price.** Claude Opus 5.5 and 5.6, Sonnet 5.5 and 5.6, Haiku 5.5, Fable 5.1 and 5.2 and Mythos, GPT-5.4 mini and nano, GPT-5.6 and GPT-6.x, GLM-4.7 and 5.2–5.4, Grok, and the newer Gemini, Kimi, DeepSeek and Composer models were reported at $0. Sonnet 5 stays at $2/$10; the increase the rate card expected was cancelled. A model nobody has priced yet counts like its closest relative and is marked as assumed.
 - **Wrong prices** for GPT-4.1, GPT-5 to 5.4, Haiku 3.5, GLM-5 and 5.1, Composer 2, Cursor Auto, Qwen, and what Gemini reads from its cache. Claude's fast mode is priced as such, and `stax cfg model-alias` has an effect.
+- **What Claude keeps in its cache for an hour** costs twice the input, not a quarter more like what it keeps for five minutes. Claude Code uses the hour for most of a session. Long prompts cost more where the vendor charges more for them: GPT-5.4 and later, Grok, Gemini Pro and Haiku 5.5.
+- **What-if and the advice on cheaper models** compare with the models vendors offer today. The advice never came for Claude Code or Codex, because it looked for a vendor by the agent's name.
 - **Stored costs follow the prices**, at the next `stax start` or `stax etl backfill`. It used to need `etl backfill --force`.
 - **Every screen gives the same cost.** Sessions, projects, teams, worktrees, exports and Compare read one stored total. Some worked it out again, with the price of another model or day.
 - **Prompts are what you typed.** Tool results, hook output, messages between agents and notes like "Request interrupted" no longer count as prompts, name a session or pass for your words in a memory search.

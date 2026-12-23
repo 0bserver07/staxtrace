@@ -39,10 +39,8 @@ struct Cli {
     #[arg(long)]
     data_dir: Option<PathBuf>,
 
-    /// A package directory to read data files from.
-    /// `data/models.toml` and `infra/model_candidates.json` are read from it
-    /// when it exists, and fall back to the copies compiled into the binary
-    /// when it does not.
+    /// A directory to read the price table `data/models.toml` from, instead of
+    /// the copy compiled into the binary.
     #[arg(long)]
     package_dir: Option<PathBuf>,
 
@@ -243,14 +241,9 @@ async fn main() -> Result<()> {
     std::process::exit(0);
 }
 
-/// `deps.BASE_DIR` when the binary runs out of this worktree.
-///
-/// Still the compile-time repo layout, which is what every campaign invocation
-/// wants and what keeps the parity harness reading one shared tree. It is no
-/// longer load-bearing: as of wave-10 item 2c the static bundle is compiled in,
-/// and `data/models.toml` / `infra/model_candidates.json` fall back to their
-/// compiled-in copies when this path does not exist — so a binary run from a
-/// machine with no `stackunderflow/` at all still serves.
+/// The repo this binary was built in, so an edit of its price table shows without
+/// a new build. Anywhere else the path does not exist and the compiled-in copy
+/// answers.
 fn default_package_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets")
 }

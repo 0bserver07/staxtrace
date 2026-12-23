@@ -72,7 +72,6 @@ use crate::qs::Query;
 use crate::services::optimize::{FsRoots, round_half_even};
 use crate::services::prescribe::{
     DEFAULT_SESSIONS_PER_MONTH, build_routing_recommendations, generate_claudemd_preview,
-    routing_candidates,
 };
 use crate::services::scope::{Instant, Scope, parse_period};
 use crate::services::{anomaly, mart_queries, optimize};
@@ -457,14 +456,8 @@ fn compute_prescriptions(
     // yields `[]`, which `build_routing_recommendations` treats as "matched
     // nothing" — advisory scope, never the whole store.
     let project_ids = slug.map(|slug| project_ids_for_slug(&conn, slug));
-    let candidates = routing_candidates(state.package_dir());
-    let routing = build_routing_recommendations(
-        &conn,
-        &engine,
-        &candidates,
-        Some(scope),
-        project_ids.as_deref(),
-    );
+    let routing =
+        build_routing_recommendations(&conn, &engine, Some(scope), project_ids.as_deref());
 
     let roots = FsRoots::from_env();
     let filter = slug.map(|slug| vec![slug.to_owned()]);

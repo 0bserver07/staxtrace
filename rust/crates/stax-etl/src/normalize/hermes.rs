@@ -72,6 +72,7 @@ fn canonical_tokens(row: &MsgRow) -> Result<Tokens, PyRaise> {
             output: hermes_safe_int(usage.get("output")),
             cache_read: hermes_safe_int(usage.get("cacheRead")),
             cache_creation: hermes_safe_int(usage.get("cacheWrite")),
+            ..Tokens::default()
         });
     }
     Ok(Tokens {
@@ -79,6 +80,7 @@ fn canonical_tokens(row: &MsgRow) -> Result<Tokens, PyRaise> {
         output: int_or_zero(row, "output_tokens")?,
         cache_read: int_or_zero(row, "cache_read_tokens")?,
         cache_creation: int_or_zero(row, "cache_create_tokens")?,
+        ..Tokens::default()
     })
 }
 

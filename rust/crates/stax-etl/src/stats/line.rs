@@ -46,7 +46,8 @@ pub fn line(
 fn billed(conn: &Connection, id: i64) -> rusqlite::Result<Option<(String, Map<String, Value>)>> {
     conn.prepare_cached(
         "SELECT model, speed, input_tokens, output_tokens, cache_create_tokens, \
-                cache_read_tokens FROM usage_events WHERE source_message_fk = ?",
+                cache_read_tokens, cache_create_1h_tokens \
+           FROM usage_events WHERE source_message_fk = ?",
     )?
     .query_row([id], |row| {
         let mut usage = Map::new();
@@ -59,6 +60,8 @@ fn billed(conn: &Connection, id: i64) -> rusqlite::Result<Option<(String, Map<St
         ] {
             usage.insert(name.to_owned(), row.get::<_, i64>(at)?.into());
         }
+        let for_an_hour = json!({"ephemeral_1h_input_tokens": row.get::<_, i64>(6)?});
+        usage.insert("cache_creation".to_owned(), for_an_hour);
         Ok((row.get(0)?, usage))
     })
     .optional()

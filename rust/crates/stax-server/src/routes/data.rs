@@ -47,8 +47,8 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use rusqlite::Connection;
 use serde_json::{Map, Value};
-use stax_etl::pricing::Tokens;
 use stax_etl::pricing::costs::PricingEngine;
+use stax_etl::pricing::{CostBreakdown, Tokens};
 use stax_etl::stats::aggregator::{PyNum, round_py};
 
 use crate::currency::active_currency_payload;
@@ -561,6 +561,20 @@ struct DailyRow {
     cost_usd: f64,
 }
 
+impl DailyRow {
+    /// What it cost, by kind of token.
+    fn cost_by_kind(&self, engine: &PricingEngine, model: &str, day: &str) -> CostBreakdown {
+        let tokens = Tokens::new(
+            self.input_tokens,
+            self.output_tokens,
+            self.cache_create,
+            self.cache_read,
+        );
+        let speed = self.speed.as_deref().unwrap_or_default();
+        engine.parts_of(self.cost_usd, &tokens, model, speed, day)
+    }
+}
+
 /// `mart_queries.daily_for_project`.
 ///
 /// The filters are folded into the SQL exactly as Python builds them —
@@ -902,14 +916,12 @@ fn cache_cost_saved_units_from_marts(
             if model.is_empty() || (read == 0 && created == 0) || model == "N/A" {
                 continue;
             }
-            let breakdown = engine.compute_cost(
-                &Tokens::new(read + created, 0, created, read),
-                &model,
-                row.speed.as_deref().unwrap_or_default(),
-                row.day.as_deref().unwrap_or_default(),
-            );
-            total_usd +=
-                breakdown.input_cost - breakdown.cache_read_cost - breakdown.cache_creation_cost;
+            let speed = row.speed.as_deref().unwrap_or_default();
+            let day = row.day.as_deref().unwrap_or_default();
+            let fresh = Tokens::new(read + created, 0, 0, 0);
+            let fresh = engine.compute_cost(&fresh, &model, speed, day);
+            let paid = row.cost_by_kind(engine, &model, day);
+            total_usd += fresh.input_cost - paid.cache_read_cost - paid.cache_creation_cost;
         }
     }
     Ok(round_py(total_usd * CACHE_COST_BASE_UNIT_SCALE, 2))
@@ -1091,17 +1103,7 @@ fn daily_mart_by_day(rows: &[DailyRow], engine: &PricingEngine) -> Value {
         let Some(model) = row.model.as_deref().filter(|m| !m.is_empty()) else {
             continue;
         };
-        let parts = engine.compute_cost(
-            &Tokens::new(
-                row.input_tokens,
-                row.output_tokens,
-                row.cache_create,
-                row.cache_read,
-            ),
-            model,
-            row.speed.as_deref().unwrap_or_default(),
-            day,
-        );
+        let parts = row.cost_by_kind(engine, model, day);
         let costs = match bucket.by_model.iter_mut().find(|(name, _)| name == model) {
             Some((_, costs)) => costs,
             None => {
@@ -1114,7 +1116,7 @@ fn daily_mart_by_day(rows: &[DailyRow], engine: &PricingEngine) -> Value {
             parts.output_cost,
             parts.cache_creation_cost,
             parts.cache_read_cost,
-            row.cost_usd,
+            parts.total_cost,
         ]) {
             *sum += part;
         }

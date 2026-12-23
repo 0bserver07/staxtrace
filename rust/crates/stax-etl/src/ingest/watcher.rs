@@ -467,12 +467,22 @@ fn put_right(conn: &Connection, ctx: &NormalizeContext, now: &str, stop: &Atomic
         Err(err) => eprintln!("  store: could not assign sub-agents to sessions: {err:#}"),
     }
     match crate::replies::recount(conn, ctx, now, &keep_going) {
-        Ok(done) if done.events > 0 => eprintln!(
-            "  costs: replies logged on several lines had been counted once per line; \
-             now once (-${:.2} over {} lines)",
-            done.less_usd, done.events
-        ),
-        Ok(_) => {}
+        Ok(done) => {
+            if done.events > 0 {
+                eprintln!(
+                    "  costs: replies logged on several lines had been counted once per line; \
+                     now once (-${:.2} over {} lines)",
+                    done.less_usd, done.events
+                );
+            }
+            if done.more_usd > 0.0 {
+                eprintln!(
+                    "  costs: what Claude keeps in its cache for an hour has its own price now \
+                     (+${:.2})",
+                    done.more_usd
+                );
+            }
+        }
         Err(err) => eprintln!("  costs: could not recount replies: {err:#}"),
     }
     match crate::marts::watermark::recount_if_off(conn) {

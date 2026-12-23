@@ -8,6 +8,7 @@ use stax_core::queries::pyjson::Value as PyValue;
 
 use super::row::{MsgRow, PyRaise, py_str, str_or, str_or_empty};
 use crate::pricing::{PricingEngine, Tokens};
+use crate::replies::Reply;
 
 /// `cost_source` — where an event's dollars came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -74,6 +75,8 @@ pub struct UsageEvent {
     pub cache_read_tokens: i64,
     /// Cache-write tokens.
     pub cache_create_tokens: i64,
+    /// The part of `cache_create_tokens` that stays for an hour.
+    pub cache_create_1h_tokens: i64,
     /// Attribution-only subset of `output_tokens`; never priced, clamped `>= 0`.
     pub reasoning_tokens: i64,
     /// Dollars, computed once here.
@@ -136,6 +139,8 @@ pub struct EventSpec {
     pub cache_read_tokens: i64,
     /// Canonical cache writes.
     pub cache_create_tokens: i64,
+    /// [`UsageEvent::cache_create_1h_tokens`].
+    pub cache_create_1h_tokens: i64,
     /// The stamp.
     pub cost_source: CostSource,
     /// Attribution-only reasoning subset (default 0).
@@ -170,6 +175,7 @@ impl EventSpec {
             output_tokens,
             cache_read_tokens,
             cache_create_tokens,
+            cache_create_1h_tokens: 0,
             cost_source,
             reasoning_tokens: 0,
             model: None,
@@ -195,10 +201,11 @@ impl EventSpec {
         self
     }
 
-    /// [`UsageEvent::reply_id`].
+    /// What the line of a reply says besides its tokens.
     #[must_use]
-    pub fn reply(mut self, reply_id: Option<String>) -> Self {
-        self.reply_id = reply_id;
+    pub fn reply(mut self, reply: Reply) -> Self {
+        self.reply_id = reply.id;
+        self.cache_create_1h_tokens = reply.cache_create_1h;
         self
     }
 
@@ -244,10 +251,11 @@ pub trait Normalizer {
             spec.output_tokens,
             spec.cache_create_tokens,
             spec.cache_read_tokens,
-        );
+        )
+        .with_1h(spec.cache_create_1h_tokens);
         let cost_usd = ctx
             .engine()
-            .compute_cost(&tokens, &model_value, &speed_value, &ts_value)
+            .request_cost(&tokens, &model_value, &speed_value, &ts_value)
             .total_cost;
 
         UsageEvent {
@@ -264,6 +272,7 @@ pub trait Normalizer {
             output_tokens: spec.output_tokens,
             cache_read_tokens: spec.cache_read_tokens,
             cache_create_tokens: spec.cache_create_tokens,
+            cache_create_1h_tokens: tokens.cache_creation_1h,
             reasoning_tokens: spec.reasoning_tokens.max(0),
             cost_usd,
             cost_source: spec.cost_source,

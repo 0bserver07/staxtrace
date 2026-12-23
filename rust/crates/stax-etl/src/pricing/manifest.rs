@@ -19,13 +19,30 @@ pub struct Price {
     pub rates: Rates,
 }
 
+/// What a request costs more when its prompt is long.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Long {
+    /// It is when it has more tokens than this, cached ones included.
+    pub above: i64,
+    /// What that multiplies every price of what is sent by.
+    pub input: f64,
+    /// What it multiplies the price of the output by.
+    pub output: f64,
+}
+
 /// One `[[model]]` entry: the names of a model and what it costs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
+    /// What people call it.
+    pub name: String,
     /// The names agents log for it, in lower case.
     pub ids: Vec<String>,
+    /// Who offers it, if that is a model they have people use today.
+    pub vendor: Option<String>,
     /// What fast mode multiplies every price by; 1 without one.
     pub fast: f64,
+    /// Its prices for long prompts, when they are others.
+    pub long: Option<Long>,
     /// Its prices, oldest first. Never empty.
     pub prices: Vec<Price>,
 }
@@ -148,6 +165,7 @@ fn read_model(entry: &Table) -> Result<Model, String> {
                 input: rate("input")?,
                 output: rate("output")?,
                 cache_write: rate("cache_write")?,
+                cache_write_1h: rate("cache_write_1h").or_else(|_| rate("cache_write"))?,
                 cache_read: rate("cache_read")?,
             },
         });
@@ -155,8 +173,31 @@ fn read_model(entry: &Table) -> Result<Model, String> {
     if prices.is_empty() {
         return Err(format!("{name} has no price"));
     }
+    let text = |key: &str| Some(entry.get(key)?.as_str()?.to_owned());
+    let number = |key: &str| entry.get(key).and_then(Value::as_number);
+    let long = match (
+        number("long_prompt"),
+        number("long_input"),
+        number("long_output"),
+    ) {
+        (None, None, None) => None,
+        #[allow(clippy::cast_possible_truncation)]
+        (Some(above), Some(input), Some(output)) => Some(Long {
+            above: above as i64,
+            input,
+            output,
+        }),
+        _ => {
+            return Err(format!(
+                "{name}: long_prompt, long_input and long_output go together"
+            ));
+        }
+    };
     Ok(Model {
-        fast: entry.get("fast").and_then(Value::as_number).unwrap_or(1.0),
+        name: text("name").unwrap_or_else(|| name.clone()),
+        vendor: text("vendor"),
+        fast: number("fast").unwrap_or(1.0),
+        long,
         ids,
         prices,
     })
@@ -181,7 +222,7 @@ mod tests {
         ))
         .expect("parses");
         let model = &table.models()[0];
-        assert_eq!(model.fast, 1.0);
+        assert_eq!((model.fast, model.long), (1.0, None));
         for (at, input) in [
             ("2026-12-31T23:59:59.999Z", 1.0),
             ("2027-01-01", 2.0),
@@ -213,6 +254,12 @@ mod tests {
         );
         let twice = format!("[[model]]\nids = [\"m\"]\n{PRICE}\n");
         assert_eq!(error(&twice.repeat(2)), "models.toml: m is listed twice");
+        assert_eq!(
+            error(&format!(
+                "[[model]]\nids = [\"m\"]\nlong_prompt = 200000\n{PRICE}"
+            )),
+            "models.toml: m: long_prompt, long_input and long_output go together"
+        );
         let undated = "models.toml: m: prices go oldest first, each with a date";
         assert_eq!(error(&format!("{twice}{PRICE}")), undated);
         let dated = PRICE.replace("input", "from = \"2027-01-01\"\ninput");

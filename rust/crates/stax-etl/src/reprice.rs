@@ -111,7 +111,8 @@ fn outdated_after(
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT id, source_message_fk, provider, project_id, session_id, day, model, speed, \
                 cost_usd, cost_source, ts, \
-                input_tokens, output_tokens, cache_create_tokens, cache_read_tokens, reply_id \
+                input_tokens, output_tokens, cache_create_tokens, cache_read_tokens, reply_id, \
+                cache_create_1h_tokens \
            FROM usage_events WHERE id > ? ORDER BY id LIMIT {CHUNK}"
     ))?;
     let mut rows = stmt.query([after])?;
@@ -128,10 +129,11 @@ fn if_outdated(ctx: &NormalizeContext, row: &Row<'_>) -> Result<Option<Outdated>
     let text = |column| anyhow::Ok(row.get_ref(column)?.as_str()?);
     let (model, speed) = (text(6)?, text(7)?);
     let (stored_usd, stored_source): (f64, _) = (row.get(8)?, text(9)?);
-    let tokens = Tokens::new(row.get(11)?, row.get(12)?, row.get(13)?, row.get(14)?);
+    let tokens =
+        Tokens::new(row.get(11)?, row.get(12)?, row.get(13)?, row.get(14)?).with_1h(row.get(16)?);
     let cost_usd = ctx
         .engine()
-        .compute_cost(&tokens, model, speed, text(10)?)
+        .request_cost(&tokens, model, speed, text(10)?)
         .total_cost;
     // That the tokens are a guess says more than where the price came from.
     let cost_source = if stored_source == CostSource::Estimated.as_str() {

@@ -194,7 +194,7 @@ All projects, newest first.
         "avg_steps_per_command": 4.75,
         "first_message_date": "2026-10-09T18:34:04.868Z",
         "last_message_date": "2026-12-19T19:56:20.264Z",
-        "total_cost": 7.8401
+        "total_cost": 8.1851
       },
       "provider": "qwen",
       "providers": ["claude"]
@@ -246,8 +246,8 @@ Totals of all projects, by day and by model.
   "first_use_date": "2026-10-01",
   "last_use_date": "2026-12-23",
   "daily_token_usage": [{"date": "2026-10-01", "input": 1680, "output": 73989}],
-  "daily_costs": [{"date": "2026-10-01", "cost": 0.1341, "by_model": {"claude-haiku-5-5": 0.1341}}],
-  "models": {"claude-haiku-5-5": {"count": 502, "cost": 0.8857}},
+  "daily_costs": [{"date": "2026-10-01", "cost": 0.4651, "by_model": {"claude-haiku-5-5": 0.4651}}],
+  "models": {"claude-haiku-5-5": {"count": 502, "cost": 2.7845}},
   "total_cache_read_tokens": 180070162,
   "total_cache_write_tokens": 6661745,
   "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null},
@@ -325,7 +325,7 @@ Read from stored totals, so it answers at once whatever the size of the project.
         "cache_read": 70818399,
         "cache_creation": 2495673
       },
-      "total_cost": 36.749,
+      "total_cost": 37.2911,
       "date_range": {"start": "2026-10-01T18:33:33.266Z", "end": "2026-12-23T15:17:12.458Z"},
       "total_messages": 825,
       "total_sessions": 20,
@@ -339,14 +339,14 @@ Read from stored totals, so it answers at once whatever the size of the project.
         "sessions": 1,
         "tokens": {"input": 1680, "output": 73989, "cache_creation": 202875, "cache_read": 7154267},
         "cost": {
-          "total": 0.1341,
+          "total": 0.4651,
           "by_model": {
             "claude-haiku-5-5": {
-              "input_cost": 0.000168,
-              "output_cost": 0.03699,
-              "cache_creation_cost": 0.02536,
-              "cache_read_cost": 0.07154,
-              "total_cost": 0.1341
+              "input_cost": 0.0005234,
+              "output_cost": 0.1153,
+              "cache_creation_cost": 0.1264,
+              "cache_read_cost": 0.2229,
+              "total_cost": 0.4651
             }
           }
         }
@@ -356,7 +356,7 @@ Read from stored totals, so it answers at once whatever the size of the project.
     "models": {
       "claude-haiku-5-5": {
         "count": 126,
-        "cost": 0.2263,
+        "cost": 0.7684,
         "input_tokens": 2762,
         "output_tokens": 119831,
         "cache_creation_tokens": 373222,
@@ -376,7 +376,7 @@ Read from stored totals, so it answers at once whatever the size of the project.
       "total_created": 2495673,
       "total_read": 70818399,
       "tokens_saved": 68322726,
-      "cost_saved_base_units": 216349327.85,
+      "cost_saved_base_units": 215929327.91,
       "break_even_achieved": true,
       "hit_rate": 96.4
     }
@@ -420,7 +420,7 @@ The same in more detail, worked out from the messages.
       "cache_creation": 2495673,
       "cache_read": 70818399
     },
-    "total_cost": 36.749
+    "total_cost": 37.2911
   },
   "sessions": {
     "count": 20,
@@ -434,7 +434,7 @@ The same in more detail, worked out from the messages.
     "hit_rate": 96.4,
     "efficiency": 100,
     "tokens_saved": 68322726,
-    "cost_saved_base_units": 216349327.85,
+    "cost_saved_base_units": 219307653.55,
     "break_even_achieved": true,
     "cache_roi": 2737.6
   },
@@ -513,7 +513,7 @@ Needed only when nothing follows the logs, as with `stax start --no-watcher`. Th
   "message": "No changes detected - using cached data",
   "files_changed": false,
   "message_count": 0,
-  "refresh_time_ms": 469
+  "refresh_time_ms": 488
 }
 ```
 
@@ -580,7 +580,7 @@ Everything the Cost tab shows for one project.
       "output_tokens": 263591,
       "cache_read_tokens": 22903100,
       "cache_creation_tokens": 628059,
-      "cost": 11.122
+      "cost": 11.3365
     }
   },
   "token_composition": {
@@ -638,7 +638,7 @@ Everything the Cost tab shows for one project.
   "error_cost": {
     "total_errors": 55,
     "estimated_retry_tokens": 56462,
-    "estimated_retry_cost": 0.8444,
+    "estimated_retry_cost": 0.8641,
     "errors_by_tool": {"Bash": 55},
     "top_error_commands": [
       {
@@ -648,18 +648,18 @@ Everything the Cost tab shows for one project.
         "prompt_preview": "The product page takes three seconds, make it faster",
         "tool_count": 11,
         "step_count": 12,
-        "cost": 0.02282
+        "cost": 0.09187
       }
     ]
   },
   "trends": {
     "current_week": {
-      "cost_per_command": 0.2642,
+      "cost_per_command": 0.269,
       "errors_per_command": 0.4091,
       "tools_per_command": 4.8409,
       "tokens_per_command": 538404.8864,
       "commands": 44,
-      "cost": 11.6243
+      "cost": 11.8354
     },
     "prior_week": {
       "cost_per_command": 0.3105,
@@ -670,12 +670,12 @@ Everything the Cost tab shows for one project.
       "cost": 3.4151
     },
     "delta_pct": {
-      "cost_per_command": -14.9051,
+      "cost_per_command": -13.3601,
       "errors_per_command": -50.0,
       "tools_per_command": -12.7049,
       "tokens_per_command": -0.481,
       "commands": 33,
-      "cost": 240.3796
+      "cost": 246.5597
     }
   },
   "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null},
@@ -699,7 +699,7 @@ Without a project it covers the whole store.
 ```json
 {
   "period": "month",
-  "rows": [{"provider": "claude", "cost_usd": 15.3772, "message_count": 346, "session_count": 8}],
+  "rows": [{"provider": "claude", "cost_usd": 15.5883, "message_count": 346, "session_count": 8}],
   "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
 }
 ```
@@ -900,7 +900,7 @@ The sessions of a project.
       "model": "claude-haiku-5-5",
       "title": "The cart total ignores the discount",
       "tool_calls": 61,
-      "estimated_cost": 0.1341,
+      "estimated_cost": 0.4651,
       "provider": "claude"
     }
   ],
@@ -1244,7 +1244,7 @@ Search the messages of all projects.
 {
   "results": [
     {
-      "id": 5713,
+      "id": 6584,
       "session_id": "00000000-0000-4000-8000-000000000009",
       "project": "-Users-anna-code-shop",
       "role": "user",
@@ -1288,7 +1288,7 @@ The index grows with every new message. This builds it from the start, for when 
 damaged. It has no body.
 
 ```json
-{"projects_indexed": 6, "total_messages_indexed": 871, "elapsed_ms": 57.93}
+{"projects_indexed": 6, "total_messages_indexed": 871, "elapsed_ms": 52.03}
 ```
 
 ## Questions and answers
@@ -1354,7 +1354,7 @@ How many pairs there are.
   "by_project": [{"project": "-Users-anna-code-shop", "count": 47}],
   "by_date": [{"date": "2026-12-23", "count": 4}],
   "indexed_projects": [
-    {"project": "-Users-anna-code-blog", "indexed_at": "2026-12-23T19:42:29+00:00", "qa_count": 8}
+    {"project": "-Users-anna-code-blog", "indexed_at": "2026-12-23T20:14:33+00:00", "qa_count": 8}
   ],
   "with_code_snippets": 0
 }
@@ -1365,7 +1365,7 @@ How many pairs there are.
 Collect the pairs again.
 
 ```json
-{"projects_indexed": 6, "total_qa_indexed": 123, "elapsed_ms": 35.35}
+{"projects_indexed": 6, "total_qa_indexed": 123, "elapsed_ms": 31.02}
 ```
 
 ## Tags
@@ -1435,7 +1435,7 @@ Find the tags again.
 Tags of your own stay.
 
 ```json
-{"total_sessions_tagged": 61, "total_tags_assigned": 415, "elapsed_ms": 22.9}
+{"total_sessions_tagged": 61, "total_tags_assigned": 415, "elapsed_ms": 20.04}
 ```
 
 ## Bookmarks
@@ -1456,8 +1456,8 @@ All bookmarks.
       "title": "Vouchers",
       "notes": "",
       "tags": ["shop"],
-      "created_at": "2026-12-23T19:42:29+00:00",
-      "updated_at": "2026-12-23T19:42:29+00:00",
+      "created_at": "2026-12-23T20:14:33+00:00",
+      "updated_at": "2026-12-23T20:14:33+00:00",
       "session_first_ts": "2026-12-23T14:57:15.668Z",
       "session_last_ts": "2026-12-23T15:17:12.458Z",
       "session_message_count": 36
@@ -1512,8 +1512,8 @@ The body is that of `POST /api/bookmarks`. A bookmark is the same if session and
     "title": "The last one",
     "notes": "",
     "tags": [],
-    "created_at": "2026-12-23T19:42:29+00:00",
-    "updated_at": "2026-12-23T19:42:29+00:00"
+    "created_at": "2026-12-23T20:14:33+00:00",
+    "updated_at": "2026-12-23T20:14:33+00:00"
   }
 }
 ```
@@ -1556,7 +1556,7 @@ Models side by side.
       "total_tokens": 32098059
     }
   ],
-  "generated": 1798054950.44
+  "generated": 1798056874.49
 }
 ```
 
@@ -1581,8 +1581,8 @@ What became of the sessions: kept, reverted or abandoned.
     "productive_cost": 0.0,
     "reverted_cost": 0.0,
     "abandoned_cost": 0.0,
-    "no_repo_cost": 32.8419,
-    "total_cost": 32.8419
+    "no_repo_cost": 33.6236,
+    "total_cost": 33.6236
   },
   "entries": [
     {
@@ -1656,9 +1656,9 @@ Where tokens were wasted.
         "baseline_usd": 0.7958,
         "deviation_usd": 4.6821,
         "ratio": 6.88,
-        "score": 4.81,
+        "score": 5.07,
         "method": "mad",
-        "reason": "This day cost $5.48 — 6.9× the median of $0.80 (4.8σ over baseline).",
+        "reason": "This day cost $5.48 — 6.9× the median of $0.80 (5.1σ over baseline).",
         "details": {}
       }
     ],
@@ -1705,7 +1705,7 @@ Cheaper models for the same work, and a shorter CLAUDE.md.
     ],
     "observed_days": 11,
     "monthly_factor": 2.7273,
-    "caveats": ["Candidate costs are a rate-card swap of the observed token shape, not…"]
+    "caveats": ["These are the same tokens at another model's prices, not a second run:…"]
   },
   "claudemd_previews": [],
   "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
@@ -1758,10 +1758,10 @@ Sub-agents and abandoned branches.
     "sidechain_message_count": 48,
     "sidechain_cost_usd": 1.1687,
     "sidechain_token_total": 641309,
-    "total_cost_usd": 36.749,
+    "total_cost_usd": 37.2911,
     "total_token_total": 74348634,
     "total_message_count": 1650,
-    "sidechain_cost_share": 0.0318,
+    "sidechain_cost_share": 0.0313,
     "sidechain_token_share": 0.0086,
     "fork_point_count": 0,
     "abandoned_branch_count": 0,
@@ -1791,33 +1791,34 @@ Takes `log_path`; without a project it covers the whole store.
     "cache_create": 2495673,
     "total": 74348634
   },
-  "actual": {"cost_usd": 36.749, "models": ["claude-haiku-5-5"]},
+  "actual": {"cost_usd": 37.2911, "models": ["claude-haiku-5-5"]},
+  "cheapest": {
+    "provider": "OpenAI",
+    "model": "gpt-6-luna",
+    "label": "GPT-6 Luna",
+    "cost_usd": 1.4656,
+    "delta_usd": -35.8256,
+    "delta_pct": -96.0699
+  },
   "candidates": [
     {
-      "provider": "openai",
-      "model": "gpt-5-mini",
-      "label": "GPT-5 mini",
-      "cost_usd": 4.1491,
-      "delta_usd": -32.5999,
-      "delta_pct": -88.7096
+      "provider": "OpenAI",
+      "model": "gpt-6-luna",
+      "label": "GPT-6 Luna",
+      "cost_usd": 1.4656,
+      "delta_usd": -35.8256,
+      "delta_pct": -96.0699
     }
   ],
-  "cheapest": {
-    "provider": "openai",
-    "model": "gpt-5-mini",
-    "label": "GPT-5 mini",
-    "cost_usd": 4.1491,
-    "delta_usd": -32.5999,
-    "delta_pct": -88.7096
-  },
   "scope": "project",
   "project_slug": "-Users-anna-code-shop",
   "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
 }
 ```
 
-`candidates` are sorted by price. `delta_usd` is negative if the candidate is cheaper. It is
-the same tokens at another price: another model would have used more or fewer.
+`candidates` are the models vendors offer today, the cheapest first. `delta_usd` is negative
+if one is cheaper. It is the same tokens at another price: another model would have used more
+or fewer.
 
 ### GET /api/benchmark
 
@@ -1925,7 +1926,7 @@ Errors, commands and files that keep coming back.
   "project": "-Users-anna-code-shop",
   "since": "90d",
   "report": {
-    "window": {"since": "2026-09-24T19:42:30+00:00", "days": 90},
+    "window": {"since": "2026-09-24T20:14:34+00:00", "days": 90},
     "sources": {"message_tool_mart": true},
     "totals": {
       "tool_call_count": 679,
@@ -2098,13 +2099,13 @@ A limit counts for the whole store. `timezone_offset` moves the start of the day
   "status": {
     "monthly": {
       "budget": 60.0,
-      "used": 32.8419,
-      "remaining": 27.1581,
-      "pct": 54.7366,
+      "used": 33.6236,
+      "remaining": 26.3764,
+      "pct": 56.0394,
       "status": "under"
     },
     "daily": {"budget": 5.0, "used": 5.4779, "remaining": -0.4779, "pct": 109.5576, "status": "over"},
-    "projected_month_end": 44.2652,
+    "projected_month_end": 45.3188,
     "projection_overruns": false,
     "models": ["claude-haiku-5-5"]
   },
@@ -2141,10 +2142,10 @@ Download the usage as CSV or JSON.
 ```json
 {
   "label": "last 7 days",
-  "since": "2026-12-16T19:42:30+00:00",
-  "until": "2026-12-23T19:42:30+00:00",
+  "since": "2026-12-16T20:14:34+00:00",
+  "until": "2026-12-23T20:14:34+00:00",
   "totals": {
-    "cost_usd": 16.3122,
+    "cost_usd": 16.9103,
     "calls": 467,
     "sessions": 13,
     "input_tokens": 258711,
@@ -2171,7 +2172,7 @@ Download the usage as CSV or JSON.
     {
       "name": "-Users-anna-code-shop",
       "provider": "claude",
-      "cost_usd": 11.6243,
+      "cost_usd": 11.8354,
       "calls": 264,
       "sessions": 6,
       "input_tokens": 50994,
@@ -2183,7 +2184,7 @@ Download the usage as CSV or JSON.
   "models": {
     "claude-haiku-5-5": {
       "calls": 145,
-      "cost_usd": 0.2643,
+      "cost_usd": 0.8624,
       "input_tokens": 2955,
       "output_tokens": 144547,
       "cache_read_tokens": 13288227,
@@ -2275,9 +2276,9 @@ Takes `timezone_offset`.
     "per_minute": 0.0,
     "per_hour": 0.0,
     "today_cost": 5.4779,
-    "month_to_date": 32.8419,
-    "projected_month_end": 44.2652,
-    "ts": "2026-12-23T19:42:30+00:00"
+    "month_to_date": 33.6236,
+    "projected_month_end": 45.3188,
+    "ts": "2026-12-23T20:14:34+00:00"
   },
   "tool_latency": [{"tool_name": "Bash", "samples": 33, "p50": 43.401, "p95": 63.83, "p99": 68.163}],
   "watermarks": {"event_id": 2196, "tool_call_id": 1756},
@@ -2380,7 +2381,7 @@ body is `{}`, or `{"force": true}` to start from nothing.
 `202` with the job:
 
 ```json
-{"job_id": "89480ec09d3c4d7fb7c3cd2428cd4dac", "started_at": "2026-12-23T19:42:30+00:00"}
+{"job_id": "ec5f0435443049018140ec9ee6f4b0e4", "started_at": "2026-12-23T20:14:34+00:00"}
 ```
 
 `409` with `{"error": "backfill_in_progress", "job_id": "…"}` if one is running.
@@ -2476,6 +2477,7 @@ The price of every model, per token.
       "input_cost_per_token": 8e-06,
       "output_cost_per_token": 4e-05,
       "cache_creation_cost_per_token": 1e-05,
+      "cache_creation_1h_cost_per_token": 1.6e-05,
       "cache_read_cost_per_token": 2e-07
     }
   }
@@ -2496,7 +2498,7 @@ Which of your models have no price.
   "ok": true,
   "summary": {
     "total_events": 2196,
-    "total_cost_usd": 72.6619,
+    "total_cost_usd": 74.5607,
     "unpriced_model_count": 0,
     "billable_unpriced_model_count": 0,
     "unknown_cost_source_model_count": 0,
@@ -2533,7 +2535,7 @@ Whether this machine shares its totals, and with whom.
   "peer_count": 0,
   "remote_rows": 0,
   "all_devices_available": false,
-  "scanned_at": "2026-12-23T19:42:30+00:00"
+  "scanned_at": "2026-12-23T20:14:34+00:00"
 }
 ```
 

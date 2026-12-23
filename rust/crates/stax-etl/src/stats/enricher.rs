@@ -44,6 +44,7 @@ use super::classifier::{INTERRUPT_API, INTERRUPT_PREFIX, RawEntry, TaggedEntry, 
 use super::pytext::{py_char_prefix, py_lstrip, py_str, py_strip, py_truthy};
 use super::sha256;
 use crate::pricing::{CostBreakdown, PricingEngine, Tokens};
+use crate::replies::kept_for_an_hour;
 
 /// How much of each entry to keep. Each level keeps what the one before it does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +85,9 @@ pub struct TokenBag {
     pub cache_creation: i64,
     /// `usage.cache_read_input_tokens`.
     pub cache_read: i64,
+    /// The part of `cache_creation` that stays for an hour. Not in
+    /// [`TokenBag::to_json`]: it only has a price of its own.
+    pub cache_creation_1h: i64,
     /// The attribution-only reasoning subset of `output`, present only when a
     /// contributing record carried a separable count.
     pub reasoning: Option<i64>,
@@ -99,6 +103,7 @@ impl TokenBag {
             output,
             cache_creation,
             cache_read,
+            cache_creation_1h: 0,
             reasoning: None,
         }
     }
@@ -113,6 +118,7 @@ impl TokenBag {
         self.output += other.output;
         self.cache_creation += other.cache_creation;
         self.cache_read += other.cache_read;
+        self.cache_creation_1h += other.cache_creation_1h;
         // A key once present in a Counter stays present, so `reasoning` is
         // `Some` if EITHER side had it.
         if self.reasoning.is_some() || other.reasoning.is_some() {
@@ -138,7 +144,7 @@ impl TokenBag {
         Value::Object(map)
     }
 
-    /// The four counts that are billed; `reasoning` is a part of `output`.
+    /// The counts that are billed; `reasoning` is a part of `output`.
     #[must_use]
     pub fn billed(self) -> Tokens {
         Tokens::new(
@@ -147,6 +153,7 @@ impl TokenBag {
             self.cache_creation,
             self.cache_read,
         )
+        .with_1h(self.cache_creation_1h)
     }
 }
 
@@ -367,7 +374,7 @@ impl Record {
         self.kind == "assistant" && self.model_named
     }
 
-    /// What the record cost, at its model's price on its day.
+    /// What the record cost, at its model's price on its day. It is one request.
     #[must_use]
     pub fn cost(&self, engine: &PricingEngine) -> CostBreakdown {
         self.cost_of(engine, &self.tokens.billed())
@@ -378,7 +385,7 @@ impl Record {
     pub fn cost_of(&self, engine: &PricingEngine, tokens: &Tokens) -> CostBreakdown {
         match self.model.as_str() {
             Some(model) if self.is_reply() => {
-                engine.compute_cost(tokens, model, self.speed, &self.timestamp)
+                engine.request_cost(tokens, model, self.speed, &self.timestamp)
             }
             _ => CostBreakdown::default(),
         }
@@ -855,7 +862,7 @@ fn parse_entry(
 /// [`non_integer_token_count`], which the parity binary reports so the
 /// assumption is a measurement rather than a hope.
 fn usage_from(msg: Option<&serde_json::Map<String, Value>>) -> TokenBag {
-    let Some(usage) = msg.and_then(|m| m.get("usage")).and_then(Value::as_object) else {
+    let Some(usage) = msg.and_then(|m| m.get("usage")).filter(|u| u.is_object()) else {
         return TokenBag::quad(0, 0, 0, 0);
     };
     let field = |key: &str| -> i64 {
@@ -865,12 +872,15 @@ fn usage_from(msg: Option<&serde_json::Map<String, Value>>) -> TokenBag {
             _ => 0,
         }
     };
-    TokenBag::quad(
-        field("input_tokens"),
-        field("output_tokens"),
-        field("cache_creation_input_tokens"),
-        field("cache_read_input_tokens"),
-    )
+    TokenBag {
+        cache_creation_1h: kept_for_an_hour(usage),
+        ..TokenBag::quad(
+            field("input_tokens"),
+            field("output_tokens"),
+            field("cache_creation_input_tokens"),
+            field("cache_read_input_tokens"),
+        )
+    }
 }
 
 /// How many non-integer token values have been seen this process. See
