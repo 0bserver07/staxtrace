@@ -280,7 +280,7 @@ fn pulling_from_a_remote_is_not_pushing_to_one() {
     let f = scan(&[inv(
         1,
         "Bash",
-        "scp -q yadkonrad@10.0.0.5:~/data/repos.json /tmp/repos.json",
+        "scp -q dev@10.0.0.5:~/data/repos.json /tmp/repos.json",
     )]);
     assert!(f.is_empty(), "a pull is not exfiltration: {f:?}");
 
