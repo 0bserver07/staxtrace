@@ -1309,7 +1309,31 @@ pub mod pytime {
 
 /// `pathlib` and the discovery path helpers, ported as string arithmetic.
 pub mod paths {
+    use std::collections::HashMap;
     use std::path::{Component, Path, PathBuf};
+
+    /// The name Claude Code files a folder's sessions under: the path with `-`
+    /// for everything but ASCII letters and digits. Other agents keep some of
+    /// the rest, so flatten their names too before comparing.
+    #[must_use]
+    pub fn flatten(path: &str) -> String {
+        path.chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+            .collect()
+    }
+
+    /// `path` and the folders it is in, by [`flatten`]ed name. Not the root.
+    #[must_use]
+    pub fn folders_down_to(path: &str) -> HashMap<String, String> {
+        Path::new(path)
+            .ancestors()
+            .filter(|dir| dir.parent().is_some())
+            .map(|dir| {
+                let dir = path_to_string(dir);
+                (flatten(&dir), dir)
+            })
+            .collect()
+    }
 
     /// `discovery.decode_slug_to_path` — the lossy slug → path reconstruction.
     #[must_use]
@@ -2632,6 +2656,66 @@ pub(crate) fn row_to_match(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionM
     })
 }
 
+/// Give each session the folder it ran in, where a line of the project says.
+///
+/// [`row_to_match`] can only turn the project's name back into a path, and the
+/// name has `-` for the `-` in `my-app` as well as for the `/` before it. That
+/// guess stays where no line can be read.
+pub fn name_folders(conn: &Connection, sessions: &mut [SessionMatch]) {
+    let mut known: HashMap<String, Option<String>> = HashMap::new();
+    for session in sessions {
+        let slug = &session.project_slug;
+        if !slug.starts_with('-') {
+            continue;
+        }
+        let folder = known
+            .entry(slug.clone())
+            .or_insert_with(|| recorded_folder(conn, slug).ok().flatten());
+        if let Some(folder) = folder {
+            session.project_path.clone_from(folder);
+        }
+    }
+}
+
+/// The folder called `slug`. Claude Code and Qwen Code write the current one on
+/// every line, which is another one after a `cd`.
+fn recorded_folder(conn: &Connection, slug: &str) -> Result<Option<String>> {
+    let name = paths::flatten(slug);
+    let mut sessions = conn.prepare_cached(
+        "SELECT s.id FROM sessions s JOIN projects p ON p.id = s.project_id \
+         WHERE p.slug IN (?, ?) AND p.provider IN ('claude', 'qwen') \
+         ORDER BY s.id DESC LIMIT 3",
+    )?;
+    let mut lines = conn.prepare_cached(
+        "SELECT json_extract(raw_json, '$.cwd') FROM messages \
+         WHERE session_fk = ? AND raw_json LIKE '%\"cwd\"%' LIMIT 5",
+    )?;
+    let mut rows = sessions.query([slug, name.as_str()])?;
+    while let Some(row) = rows.next()? {
+        let mut folders = lines.query([row.get::<_, i64>(0)?])?;
+        while let Some(line) = folders.next()? {
+            if let Ok(folder) = line.get::<_, String>(0)
+                && paths::flatten(&folder) == name
+            {
+                return Ok(Some(folder));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// [`rank::budgeted`], with [`name_folders`].
+fn budgeted(
+    conn: &Connection,
+    matches: Vec<SessionMatch>,
+    budget: &rank::Budget,
+    relevance: &rank::Relevance,
+) -> BudgetedResult {
+    let mut result = rank::budgeted(matches, budget, relevance);
+    name_folders(conn, &mut result.sessions);
+    result
+}
+
 /// `if project:` — Python's truthiness, where `""` is *no* filter at all.
 ///
 /// `--project ''` reaches these queries as an empty string (`cli.py` only tests
@@ -2699,6 +2783,7 @@ pub fn find_sessions_in_path(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
+    let folders = paths::folders_down_to(&resolved);
     let mut matched_ids: Vec<i64> = Vec::new();
     for (id, row_provider, slug, stored_path) in &project_rows {
         if let Some(wanted) = provider
@@ -2706,11 +2791,11 @@ pub fn find_sessions_in_path(
         {
             continue;
         }
-        let fs_path = paths::project_fs_path(stored_path.as_deref(), slug);
-        if fs_path.is_empty() {
-            continue;
-        }
-        if paths::is_ancestor(&fs_path, &resolved) {
+        let above = match stored_path.as_deref().filter(|path| !path.is_empty()) {
+            Some(path) => paths::is_ancestor(path, &resolved),
+            None => folders.contains_key(&paths::flatten(slug)),
+        };
+        if above {
             matched_ids.push(*id);
         }
     }
@@ -2740,9 +2825,16 @@ pub fn find_sessions_in_path(
     }
 
     let mut stmt = conn.prepare(&sql)?;
-    let matches = stmt
+    let mut matches = stmt
         .query_map(rusqlite::params_from_iter(params.iter()), row_to_match)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    // The rank looks at the folder, so it has to be right by then.
+    for session in &mut matches {
+        if let Some(folder) = folders.get(&paths::flatten(&session.project_path)) {
+            session.project_path.clone_from(folder);
+        }
+    }
+    name_folders(conn, &mut matches);
 
     Ok(rank::budgeted(matches, budget, &relevance))
 }
@@ -2803,49 +2895,37 @@ fn touching_file(
     let resolved = paths::resolve_input_path(file_path);
     let pattern = format!("%{resolved}%");
 
-    // Stage 1 — one combined scan, refined in Python (here: in Rust). Both
-    // halves of the OR are leading-wildcard, which is the full-scan §6b warns
-    // about; it is the reference's shape and stays. `read`/`write` drop the
-    // `content_text` half from the SQL entirely, exactly as the reference does.
+    // The calls are on record in a mart, by file. Without it the names have to
+    // be looked for in the messages, and what was only said about the file
+    // always does.
     let any_mode = mode == outcome::Mode::Any;
-    let sql = if any_mode {
-        "SELECT s.id AS sfk, s.session_id AS sid, m.tools_json, m.content_text \
-         FROM messages m \
-         JOIN sessions s ON s.id = m.session_fk \
-         WHERE (m.tools_json LIKE ? OR m.content_text LIKE ?)"
-    } else {
-        "SELECT s.id AS sfk, s.session_id AS sid, m.tools_json, m.content_text \
-         FROM messages m \
-         JOIN sessions s ON s.id = m.session_fk \
-         WHERE m.tools_json LIKE ?"
-    };
-    let params: Vec<rusqlite::types::Value> = if any_mode {
-        vec![
-            rusqlite::types::Value::Text(pattern.clone()),
-            rusqlite::types::Value::Text(pattern),
-        ]
-    } else {
-        vec![rusqlite::types::Value::Text(pattern)]
-    };
-    // `read` / `write` ask about calls only, and those are on record.
-    let calls = if any_mode {
-        None
-    } else {
-        file_calls(conn, &resolved, None, mode)?
-    };
-    let rows = if calls.is_some() {
+    let calls = file_calls(conn, &resolved, None, mode)?;
+    let mut looked_in = Vec::new();
+    if calls.is_none() {
+        looked_in.push("m.tools_json LIKE ?1");
+    }
+    if any_mode {
+        looked_in.push("m.content_text LIKE ?1");
+    }
+    let rows = if looked_in.is_empty() {
         Vec::new()
     } else {
-        conn.prepare(sql)?
-            .query_map(rusqlite::params_from_iter(params.iter()), |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
+        conn.prepare(&format!(
+            "SELECT s.id AS sfk, s.session_id AS sid, m.tools_json, m.content_text \
+             FROM messages m \
+             JOIN sessions s ON s.id = m.session_fk \
+             WHERE ({})",
+            looked_in.join(" OR ")
+        ))?
+        .query_map([&pattern], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
     };
 
     let mut matched_session_fks: Vec<i64> = Vec::new();
@@ -2916,7 +2996,7 @@ fn touching_file(
 
     Ok(match budget {
         Some(budget) => {
-            let budgeted = rank::budgeted(matches, budget, &relevance);
+            let budgeted = budgeted(conn, matches, budget, &relevance);
             (budgeted.sessions.clone(), Some(budgeted))
         }
         None => (matches, None),
@@ -3095,7 +3175,7 @@ fn search_past_decisions_scored(
         }
     }
 
-    Ok(rank::budgeted(out, budget, &relevance))
+    Ok(budgeted(conn, out, budget, &relevance))
 }
 
 /// Everything `discovery.find_sessions_where_action_worked` takes past `action`.
@@ -3590,8 +3670,8 @@ pub fn file_risk_summary(
 /// nothing and say so (they used to search every project — M5 of the
 /// 2026-11-13 review).
 ///
-/// A slug-only project (no stored path) matches when its slug IS the slug of
-/// `cwd` or of one of its ancestor directories — whole path components. The
+/// A slug-only project (no stored path) matches when its slug is that of `cwd`
+/// or of one of its ancestor directories — whole path components. The
 /// reference tested a string prefix (`slug + "-"`), so `/x/app-v2` (slug
 /// `-x-app-v2`) matched the project at `/x/app` (slug `-x-app`). The
 /// filesystem root never counts as an ancestor.
@@ -3599,16 +3679,7 @@ pub fn file_risk_summary(
 /// # Errors
 /// Never — a failing query yields `None`, as the Python `except` does.
 pub fn detect_cwd_project_slug(conn: &Connection, cwd: &str) -> Option<String> {
-    let mangle = |path: &str| -> String {
-        path.chars()
-            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
-            .collect()
-    };
-    let ancestor_slugs: Vec<String> = std::path::Path::new(cwd)
-        .ancestors()
-        .filter(|dir| dir.parent().is_some())
-        .map(|dir| mangle(&dir.to_string_lossy()))
-        .collect();
+    let folders = paths::folders_down_to(cwd);
     let mut stmt = conn
         .prepare("SELECT DISTINCT slug, path FROM projects")
         .ok()?;
@@ -3638,7 +3709,7 @@ pub fn detect_cwd_project_slug(conn: &Connection, cwd: &str) -> Option<String> {
                 )
             }
             None => (
-                ancestor_slugs.contains(&slug),
+                folders.contains_key(&paths::flatten(&slug)),
                 i64::try_from(slug.chars().count()).unwrap_or(i64::MAX),
             ),
         };
@@ -3796,7 +3867,7 @@ pub fn search_past_decisions_indexed(
     let since_iso = pytime::parse_since(since)?;
 
     match fts_decisions(conn, index, needle, project, since_iso.as_deref(), limit)? {
-        Some((matches, relevance)) => Ok(rank::budgeted(matches, budget, &relevance)),
+        Some((matches, relevance)) => Ok(budgeted(conn, matches, budget, &relevance)),
         None => search_past_decisions(conn, query, project, since, limit, budget),
     }
 }
@@ -4063,7 +4134,7 @@ fn touching_file_fts(
 
     Ok(Some(match budget {
         Some(budget) => {
-            let budgeted = rank::budgeted(out, budget, &relevance);
+            let budgeted = budgeted(conn, out, budget, &relevance);
             (budgeted.sessions.clone(), Some(budgeted))
         }
         None => (out, None),
@@ -5895,6 +5966,46 @@ mod tests {
         )
         .expect("relabel");
         assert_eq!(detect_cwd_project_slug(&conn, "/opt/elsewhere"), None);
+    }
+
+    /// `-code-my-app` is not `/home/dev/my/app`.
+    #[test]
+    fn a_folder_with_a_dash_in_its_name_has_its_sessions() {
+        let (_scratch, conn) = seeded();
+        conn.execute_batch(
+            r#"UPDATE projects SET slug = '-code-my-app-io' WHERE id = 1;
+               UPDATE projects SET slug = '-code-my-app.io' WHERE id = 2;
+               UPDATE messages_202601 SET raw_json = '{"cwd":"/code/my_app.io/src"}' WHERE id = 1;
+               UPDATE messages_202601 SET raw_json = '{"cwd":"/code/my_app.io"}' WHERE id = 2;"#,
+        )
+        .expect("rename");
+        let found = |path: &str| {
+            find_sessions_in_path(&conn, path, None, 20, None, &budget(9000))
+                .expect("query runs")
+                .sessions
+                .into_iter()
+                .map(|session| (session.provider, session.project_path))
+                .collect::<HashSet<_>>()
+        };
+        let folder = |provider: &str| (provider.to_owned(), "/code/my_app.io".to_owned());
+        for path in ["/code/my_app.io", "/code/my_app.io/src/deep"] {
+            assert_eq!(
+                found(path),
+                HashSet::from([folder("claude"), folder("codex")])
+            );
+            assert_eq!(
+                detect_cwd_project_slug(&conn, path).as_deref(),
+                Some("-code-my-app-io")
+            );
+        }
+        for path in ["/code/my_app", "/code", "/code/my_app.io2"] {
+            assert_eq!(found(path), HashSet::new(), "{path}");
+            assert_eq!(detect_cwd_project_slug(&conn, path), None, "{path}");
+        }
+        // The other verbs take the folder from the session's own lines as well.
+        let decisions = search_past_decisions(&conn, "watermark", None, None, 5, &budget(9000))
+            .expect("query runs");
+        assert_eq!(decisions.sessions[0].project_path, "/code/my_app.io");
     }
 
     #[test]

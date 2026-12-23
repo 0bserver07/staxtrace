@@ -241,30 +241,13 @@ pub fn resolve_capabilities_path(raw: Option<&OsStr>, cwd: &Path, exe: Option<&P
 
 // ── the store query (`discovery.resume_candidates`) ──────────────────────────
 
-/// Fold a resolved filesystem path into the store's slug space.
-///
-/// `discovery.py:749` — every separator *and* every underscore becomes `-`,
-/// with a leading `-` and no trailing one. Lossless in this direction, which is
-/// the entire reason matching happens here instead of in path space.
-///
-/// Note the degenerate case, ported as-is: `/` yields the empty string, and
-/// every slug then matches the `slug.startswith(query_slug + "-")` arm — so
-/// `resume /` lists every project in the store.
+/// The name an agent files `resolved`'s sessions under: see [`paths::flatten`].
+/// Without the trailing `-`, so `/` is the empty name every other one starts
+/// with, and `resume /` lists every project in the store.
 #[must_use]
 pub fn query_slug(resolved: &str) -> String {
-    let trimmed = resolved.trim_matches(|c| c == '/' || c == '\\');
-    let mut slug = String::with_capacity(trimmed.len() + 1);
-    slug.push('-');
-    for ch in trimmed.chars() {
-        slug.push(match ch {
-            '/' | '\\' | '_' => '-',
-            other => other,
-        });
-    }
-    while slug.ends_with('-') {
-        slug.pop();
-    }
-    slug
+    let name = paths::flatten(resolved.trim_matches(['/', '\\']));
+    format!("-{name}").trim_end_matches('-').to_owned()
 }
 
 /// `haystack.startswith(prefix + "-")`, without building the concatenation.
@@ -321,9 +304,10 @@ pub fn resume_candidates(
             slug: slug.to_owned(),
             stored_path: nonempty_text(row.get_ref(3)?),
         };
-        if slug == query || starts_with_segment(slug, &query) {
+        let name = paths::flatten(slug);
+        if name == query || starts_with_segment(&name, &query) {
             matched.push((id, project));
-        } else if starts_with_segment(&query, slug) {
+        } else if starts_with_segment(&query, &name) {
             ancestors.push((id, project));
         }
     }
@@ -903,7 +887,8 @@ mod tests {
         );
         // Trailing separators go before folding, so no trailing `-` survives.
         assert_eq!(query_slug("/Users/t/my_ws/"), "-Users-t-my-ws");
-        assert_eq!(query_slug("C:\\Users\\t\\ws"), "-C:-Users-t-ws");
+        assert_eq!(query_slug("/Users/t/my.site"), "-Users-t-my-site");
+        assert_eq!(query_slug("C:\\Users\\t\\ws"), "-C--Users-t-ws");
         // The degenerate root: empty, and therefore a prefix of every slug.
         assert_eq!(query_slug("/"), "");
         assert!(starts_with_segment("-Users-t", ""));

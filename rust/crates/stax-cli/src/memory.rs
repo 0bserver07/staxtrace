@@ -91,23 +91,13 @@ pub struct MemoryOptions {
     /// Project slug to scope to. Default: the current directory's project; from
     /// a directory no recorded project contains, nothing is searched. Pass ''
     /// to search every project.
-    ///
-    /// `allow_hyphen_values` because every slug starts with `-`
-    /// (`-Users-you-dev-proj`): without it clap reads the value as a flag and
-    /// exits 2 where Click happily scopes the query. Click's parser simply pops
-    /// the next token whatever it looks like, so this is the faithful rule —
-    /// `--project --json` really does scope to a project named `--json`.
+    // Every slug starts with `-`, hence `allow_hyphen_values`.
     #[arg(long, allow_hyphen_values = true, overrides_with = "project")]
     pub project: Option<String>,
     /// Time lower bound: '7d', '1w', '1m', '24h', or an ISO date/datetime.
     #[arg(long, allow_hyphen_values = true, overrides_with = "since")]
     pub since: Option<String>,
-    /// Hard cap on the number of results.
-    ///
-    /// `allow_hyphen_values` for the same reason `--project` needs it: Click
-    /// accepts `--limit -1` (a negative cap means "no cap"), and without it
-    /// clap reads the `-1` as an unknown flag and exits 2. The `--limit=-1`
-    /// form already agreed; the space-separated one did not.
+    /// Hard cap on the number of results. A negative number means no cap.
     #[arg(
         long,
         default_value_t = PyInt::from(20),
@@ -118,9 +108,6 @@ pub struct MemoryOptions {
     pub limit: PyInt,
     /// Token budget for the output. Default:
     /// STAXTRACE_DISCOVERY_BUDGET_TOKENS or 2000. Pass 0 to disable.
-    ///
-    /// `allow_hyphen_values` as on `--limit` — `--context-budget -5` is a
-    /// disabled budget on the Python side, not a parse error.
     #[arg(
         long = "context-budget",
         value_name = "TOKENS",
@@ -169,8 +156,7 @@ pub enum MemoryVerb {
     /// Search past decisions — "did I decide something about this before?"
     ///
     /// Substring-searches QUERY across past message content and returns the
-    /// matching sessions, newest first, each with a short snippet. Wraps
-    /// ``services/discovery.py``'s ``search_past_decisions``.
+    /// matching sessions, newest first, each with a short snippet.
     Decisions {
         /// Text to substring-search across past message content.
         #[arg(allow_hyphen_values = true)]
@@ -184,7 +170,7 @@ pub enum MemoryVerb {
     /// Merges three file-scoped discovery calls into one report: known
     /// failure modes, every session that touched the file, and a risk
     /// summary (revert / fail / work counts). PATH is resolved against the
-    /// current directory, so ``memory file src/foo.py`` works inside a repo.
+    /// current directory, so `memory file src/foo.py` works inside a repo.
     File {
         /// File (or directory) to report on.
         #[arg(allow_hyphen_values = true)]
@@ -197,8 +183,7 @@ pub enum MemoryVerb {
     ///
     /// ACTION is matched as a substring against tool calls and message text.
     /// Returns sessions where ACTION was performed and the next user turn
-    /// confirmed success. Wraps ``services/discovery.py``'s
-    /// ``find_sessions_where_action_worked``.
+    /// confirmed success.
     Worked {
         /// Action to match against tool calls and message text.
         #[arg(allow_hyphen_values = true)]
@@ -211,11 +196,8 @@ pub enum MemoryVerb {
     ///
     /// With no PATH, lists sessions for the current directory's project. Give
     /// a directory to scope to that project tree, or a file to list only the
-    /// sessions that touched that file. An explicit ``--project SLUG``
-    /// overrides PATH. Wraps ``services/discovery.py``'s
-    /// ``find_sessions_in_path`` / ``find_sessions_touching_file``; note the
-    /// file form has no time bound, so ``--since`` applies to the path form
-    /// only.
+    /// sessions that touched that file. An explicit `--project SLUG`
+    /// overrides PATH. `--since` has no effect when PATH is a file.
     Sessions {
         /// Directory or file. Default: the current directory.
         #[arg(allow_hyphen_values = true)]
@@ -226,10 +208,10 @@ pub enum MemoryVerb {
     },
     /// Backfill vector embeddings for your existing indexed messages.
     ///
-    /// ``memory ask`` embeds NEW messages as they're ingested; this one-time
+    /// `memory ask` embeds NEW messages as they're ingested; this one-time
     /// backfill embeds everything already in the search index so semantic recall
     /// works over your whole history. Needs a reachable Ollama — cloud
-    /// (``STAXTRACE_OLLAMA_URL`` + ``STAXTRACE_OLLAMA_API_KEY``) or
+    /// (`STAXTRACE_OLLAMA_URL` + `STAXTRACE_OLLAMA_API_KEY`) or
     /// local; with neither it explains how to enable one and exits.
     // Appended at the tail of this enum rather than filed next to its siblings:
     // three agents edit `stax-cli` concurrently and the add-only rule applies
@@ -242,14 +224,14 @@ pub enum MemoryVerb {
     Embed(crate::memory_embed::EmbedArgs),
     /// Ask a natural-language question of the local store.
     ///
-    /// ``ask`` runs a **hybrid** retrieval: a keyword search over past
+    /// `ask` runs a **hybrid** retrieval: a keyword search over past
     /// decisions fused (reciprocal-rank fusion) with a local semantic vector
     /// search. The vector half uses a small local embedding model served by
-    /// Ollama; when Ollama is not running it is silently skipped and ``ask``
+    /// Ollama; when Ollama is not running it is silently skipped and `ask`
     /// degrades to the keyword search alone — so the command always works,
     /// and gets sharper (finds sessions you didn't have the exact words for)
     /// when a local Ollama is available. Every result carries its provenance:
-    /// session id, date (``last_ts``) and cost (``cost_usd``).
+    /// session id, date (`last_ts`) and cost (`cost_usd`).
     Ask {
         /// The question. Hybrid retrieval: keyword search fused with a local
         /// semantic vector search, which is skipped when Ollama is not running.
@@ -625,19 +607,21 @@ fn file_report(
     options: &MemoryOptions,
     env: &MemoryEnv,
 ) -> Result<(Vec<SessionMatch>, Vec<SessionMatch>, RiskSummary)> {
-    let failure_modes = queries::find_failure_modes_for_file(
+    let mut failure_modes = queries::find_failure_modes_for_file(
         conn,
         path,
         options.since.as_deref(),
         options.limit_i64(),
         stax_core::queries::outcome::DEFAULT_MIN_OUTCOME_CONFIDENCE,
     )?;
-    let touching = queries::find_sessions_touching_file_indexed(
+    let mut touching = queries::find_sessions_touching_file_indexed(
         conn,
         env.index.as_ref(),
         path,
         &options.limit,
     )?;
+    queries::name_folders(conn, &mut failure_modes);
+    queries::name_folders(conn, &mut touching);
     let risk = queries::file_risk_summary(conn, path, options.since.as_deref(), 5)?;
     Ok((failure_modes, touching, risk))
 }
@@ -739,8 +723,9 @@ fn run_worked(
 
     // No native budget path on this query — pack the recency-ordered matches
     // here so `--context-budget` still applies (`rank_fn=None`).
-    let (kept, dropped, _used) =
+    let (mut kept, dropped, _used) =
         stax_core::queries::rank::pack_within_budget(matches, budget.tokens, None);
+    queries::name_folders(conn, &mut kept);
 
     if json_mode {
         return Ok(Output::ok(envelope_line(

@@ -324,7 +324,8 @@ pub fn run_ask_query(
     }
 
     // `rank_fn=None`: the fused order IS the ranking; the budget only trims it.
-    let (kept, dropped, used) = rank::pack_within_budget(ordered, budget.tokens, None);
+    let (mut kept, dropped, used) = rank::pack_within_budget(ordered, budget.tokens, None);
+    queries::name_folders(conn, &mut kept);
     Ok(AskOutcome {
         result: BudgetedResult {
             sessions: kept,
