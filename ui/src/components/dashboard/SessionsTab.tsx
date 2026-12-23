@@ -286,11 +286,6 @@ const SessionCard = memo(function SessionCard({
             ) : (
               <div className="text-sm text-gray-600 dark:text-gray-400 font-mono">{file.name.split('.')[0]}</div>
             )}
-            {file.is_subagent && (
-              <span className="shrink-0 text-[10px] font-medium text-purple-400 bg-purple-500/15 border border-purple-500/30 px-1.5 py-0.5 rounded">
-                Sub-agent
-              </span>
-            )}
             {/* Multi-provider polish: spec.md §6 Step 5 — provider chip on each session row. */}
             <ProviderChip provider={file.provider} />
           </div>
@@ -759,27 +754,26 @@ export default function SessionsTab({ projectName, sessionEfficiency }: Sessions
     }, 2000)
   }, [])
 
-  // Respond to `?session=ID` on mount and whenever the URL changes.
+  // Respond to `?session=ID` and `?transcript=ID` on mount and whenever the URL
+  // changes. The transcript can be a sub-agent's, which the list doesn't have.
   useEffect(() => {
-    const sid = getParam('session')
-    if (sid) {
-      highlightSession(sid)
-      // Clear the param so a refresh or further navigation doesn't keep
-      // re-highlighting. Deep-link goal already satisfied.
-      clearParam('session')
-    }
-  }, [highlightSession])
-
-  useEffect(() => {
-    const onPopState = () => {
+    const follow = () => {
       const sid = getParam('session')
       if (sid) {
         highlightSession(sid)
+        // Clear the param so a refresh or further navigation doesn't keep
+        // re-highlighting. Deep-link goal already satisfied.
         clearParam('session')
       }
+      const transcript = getParam('transcript')
+      if (transcript) {
+        setSelectedFile(`${transcript}.jsonl`)
+        clearParam('transcript')
+      }
     }
-    window.addEventListener('popstate', onPopState)
-    return () => window.removeEventListener('popstate', onPopState)
+    follow()
+    window.addEventListener('popstate', follow)
+    return () => window.removeEventListener('popstate', follow)
   }, [highlightSession])
 
   // React to external `openSession(...)` calls from navigation.ts.
@@ -789,6 +783,10 @@ export default function SessionsTab({ projectName, sessionEfficiency }: Sessions
       if (!detail) return
       if (detail.tab === 'sessions' && typeof detail.session === 'string') {
         highlightSession(detail.session)
+      }
+      if (detail.tab === 'sessions' && typeof detail.transcript === 'string') {
+        setSelectedFile(`${detail.transcript}.jsonl`)
+        clearParam('transcript')
       }
     }
     window.addEventListener(NAV_EVENT, onNav)

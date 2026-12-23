@@ -1619,7 +1619,8 @@ mod tests {
                  id INTEGER PRIMARY KEY, slug TEXT NOT NULL, provider TEXT);
              CREATE TABLE sessions (
                  id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL,
-                 session_id TEXT NOT NULL, last_ts TEXT);
+                 session_id TEXT NOT NULL, last_ts TEXT, agent_role TEXT,
+                 spawned_by_session_id TEXT);
              CREATE TABLE messages (
                  id INTEGER PRIMARY KEY, session_fk INTEGER NOT NULL,
                  seq INTEGER NOT NULL DEFAULT 0,

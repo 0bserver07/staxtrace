@@ -1,23 +1,19 @@
 /**
- * Agents tab — surfaces Claude Code parallel-agent topology.
+ * Agents tab — the agents a session worked with: its teammates in an agent team
+ * and the sub-agents it started.
  *
- * Two-pane layout:
- *   - Left rail: list of recent agent-team activity. Click a team to load
- *     the dependency graph; the lead session is highlighted, with each
- *     spawned sub-agent indented underneath.
- *   - Right pane: when an agent is selected, show its first/last user
- *     prompts, message count, cost, and model.
+ * Two panes: on the left the sessions and the agents of the chosen one, on the
+ * right one agent with what it was asked, its model and its cost.
  *
- * URL state: `?session=<lead>&agent=<sub>` so the view is shareable
- * and back/forward-button navigable. Keyboard nav (j/k or ↑/↓) cycles
- * through siblings in the active team's agents list.
- *
- * Spec: docs/specs/agent-teams.md
+ * `?session=<lead>&agent=<sub>` keeps the choice, so a view can be shared.
+ * j/k or ↑/↓ go through the agents.
  */
 
 import { useEffect, useMemo, useState, useCallback, useRef } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
+  IconArrowRight,
+  IconCoin,
   IconHierarchy3,
   IconRobot,
   IconUser,
@@ -34,9 +30,10 @@ import {
   writeAgentTeamSelection,
 } from '../../services/api'
 import { formatCost, formatModelName, formatNumber } from '../../services/format'
+import { openTranscript } from '../../services/navigation'
 import LoadingSpinner from '../common/LoadingSpinner'
 import EmptyState from '../common/EmptyState'
-import type { AgentTeamMember } from '../../types/api'
+import type { AgentTeamGraph, AgentTeamMember } from '../../types/api'
 
 // ── helpers ────────────────────────────────────────────────────────────────
 
@@ -59,6 +56,14 @@ function shortId(id: string | null | undefined, n = 8): string {
   return id.length > n ? `${id.slice(0, n)}…` : id
 }
 
+function totalCost(graph: AgentTeamGraph): number {
+  return graph.agents.reduce((sum, agent) => sum + agent.cost_usd, graph.lead.cost_usd)
+}
+
+function leadLabel(graph: AgentTeamGraph): string {
+  return graph.team_name ? 'Team lead' : 'Main session'
+}
+
 // ── component ──────────────────────────────────────────────────────────────
 
 interface AgentsTabProps {
@@ -78,31 +83,17 @@ export default function AgentsTab({ projectName }: AgentsTabProps = {}) {
     initialSelection.agent,
   )
 
-  // Reflect state changes back to the URL via replaceState so the back
-  // button doesn't fill up with intermediate selections — the whole
-  // tab navigation is treated as one history entry.
+  // Keep the choice in the URL, without a history entry for each.
   useEffect(() => {
     if (typeof window === 'undefined') return
-    const next = writeAgentTeamSelection(window.location.search, {
+    const { pathname, search, hash } = window.location
+    const next = writeAgentTeamSelection(search, {
       session: selectedSession,
       agent: selectedAgent,
     })
-    const url = new URL(window.location.href)
-    // Preserve every non-(session|agent) query param the parent may
-    // have set (e.g. tab=agents). Only swap our two keys.
-    const merged = new URLSearchParams(url.search)
-    if (selectedSession) merged.set('session', selectedSession)
-    else merged.delete('session')
-    if (selectedAgent) merged.set('agent', selectedAgent)
-    else merged.delete('agent')
-    const mergedSearch = merged.toString()
-    const target = `${url.pathname}${mergedSearch ? `?${mergedSearch}` : ''}${url.hash}`
-    const current = `${window.location.pathname}${window.location.search}${window.location.hash}`
-    if (target !== current) {
-      window.history.replaceState({}, '', target)
+    if (next !== search) {
+      window.history.replaceState({}, '', `${pathname}${next}${hash}`)
     }
-    // mark `next` as used so the lint pass keeps the helper imported.
-    void next
   }, [selectedSession, selectedAgent])
 
   const teamsQuery = useQuery({
@@ -162,13 +153,13 @@ export default function AgentsTab({ projectName }: AgentsTabProps = {}) {
   // ── render ───────────────────────────────────────────────────────────
 
   if (teamsQuery.isLoading) {
-    return <LoadingSpinner message="Loading agent teams..." />
+    return <LoadingSpinner message="Loading agents..." />
   }
 
   if (teamsQuery.error) {
     return (
       <div className="p-4 text-sm text-red-600 dark:text-red-400">
-        Failed to load agent teams:{' '}
+        Failed to load agents:{' '}
         {teamsQuery.error instanceof Error ? teamsQuery.error.message : 'Unknown error'}
       </div>
     )
@@ -178,8 +169,8 @@ export default function AgentsTab({ projectName }: AgentsTabProps = {}) {
     return (
       <EmptyState
         icon={<IconHierarchy3 size={40} />}
-        title="No agent teams yet"
-        description="When Claude Code spawns parallel sub-agents (via the TeamCreate tool), the dependency graph will show up here."
+        title="No agents yet"
+        description="A session that starts sub-agents or leads an agent team shows up here."
       />
     )
   }
@@ -195,7 +186,7 @@ export default function AgentsTab({ projectName }: AgentsTabProps = {}) {
       {/* Left rail — team picker + dependency tree */}
       <aside className="lg:col-span-5 xl:col-span-4 space-y-3">
         <div className="text-xs uppercase tracking-wider text-gray-500 dark:text-gray-400 px-1">
-          Recent agent teams
+          Sessions with agents
         </div>
         <div className="space-y-1">
           {teams.map(t => {
@@ -215,19 +206,18 @@ export default function AgentsTab({ projectName }: AgentsTabProps = {}) {
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-medium text-sm text-gray-800 dark:text-gray-200 truncate">
-                    {t.team_name ?? t.project_display_name}
+                    {t.team_name ?? t.title ?? shortId(t.session_id)}
                   </span>
-                  <span className="text-xs text-gray-500 flex items-center gap-1 flex-shrink-0">
+                  <span
+                    className="text-xs text-gray-500 flex items-center gap-1 flex-shrink-0"
+                    title={`${formatNumber(t.agent_count)} agents`}
+                  >
                     <IconRobot size={12} />
-                    {t.agent_count}
+                    {formatNumber(t.agent_count)}
                   </span>
                 </div>
                 <div className="text-xs text-gray-500 mt-0.5 truncate">
-                  Lead {shortId(t.session_id)} · {fmtTs(t.last_ts)}
-                </div>
-                <div className="text-xs text-gray-500 mt-0.5">
-                  {formatNumber(t.lead_message_count)} lead msgs ·{' '}
-                  {formatNumber(t.sub_agent_message_count)} sub msgs
+                  {projectName ? shortId(t.session_id) : t.project_display_name} · {fmtTs(t.last_ts)}
                 </div>
               </button>
             )
@@ -238,10 +228,11 @@ export default function AgentsTab({ projectName }: AgentsTabProps = {}) {
         {selectedSession && graph && (
           <div className="pt-2">
             <div className="text-xs uppercase tracking-wider text-gray-500 dark:text-gray-400 px-1">
-              Agents ({graph.agents.length + 1})
+              {formatNumber(graph.agents.length)} agents · {formatCost(totalCost(graph))} in all
             </div>
             <div className="mt-2 space-y-1" role="tree">
               <AgentRow
+                name={leadLabel(graph)}
                 member={graph.lead}
                 isSelected={!selectedAgent}
                 indent={0}
@@ -250,9 +241,10 @@ export default function AgentsTab({ projectName }: AgentsTabProps = {}) {
               {graph.agents.map(agent => (
                 <AgentRow
                   key={agent.session_id}
+                  name={agent.agent_name}
                   member={agent}
                   isSelected={selectedAgent === agent.session_id}
-                  indent={1}
+                  indent={agent.parent_session_id === graph.lead.session_id ? 1 : 2}
                   onClick={() => setSelectedAgent(agent.session_id)}
                 />
               ))}
@@ -260,7 +252,7 @@ export default function AgentsTab({ projectName }: AgentsTabProps = {}) {
           </div>
         )}
         {selectedSession && graphQuery.isLoading && (
-          <div className="text-xs text-gray-500 px-1">Loading graph…</div>
+          <div className="text-xs text-gray-500 px-1">Loading its agents…</div>
         )}
       </aside>
 
@@ -268,40 +260,20 @@ export default function AgentsTab({ projectName }: AgentsTabProps = {}) {
       <section className="lg:col-span-7 xl:col-span-8">
         {!selectedSession ? (
           <EmptyState
-            title="Pick a team on the left"
-            description="Each team is a top-level Claude Code session that spawned parallel sub-agents."
+            title="Pick a session on the left"
+            description="Each one started sub-agents or led an agent team."
           />
         ) : graphQuery.error ? (
           <div className="p-4 text-sm text-red-600 dark:text-red-400">
-            Failed to load team graph:{' '}
+            Failed to load its agents:{' '}
             {graphQuery.error instanceof Error
               ? graphQuery.error.message
               : 'Unknown error'}
           </div>
         ) : !graph ? (
-          <LoadingSpinner message="Loading dependency graph..." />
+          <LoadingSpinner message="Loading its agents..." />
         ) : (
-          <AgentDetailPane
-            graph={graph}
-            member={activeMember!}
-            onOpenTranscript={() => {
-              // Reuse the Sessions tab's deep-link contract: switch to the
-              // sessions tab with ?session= pre-filled. The Sessions tab
-              // already knows how to resolve a session_id to its file.
-              if (typeof window === 'undefined') return
-              const url = new URL(window.location.href)
-              url.searchParams.set('tab', 'sessions')
-              url.searchParams.set('session', activeMember!.session_id)
-              window.history.pushState({}, '', `${url.pathname}${url.search}`)
-              // Inform listeners (ProjectDashboard) so the tab swap takes
-              // effect without a reload.
-              window.dispatchEvent(
-                new CustomEvent('stackunderflow:nav', {
-                  detail: { tab: 'sessions', session: activeMember!.session_id },
-                }),
-              )
-            }}
-          />
+          <AgentDetailPane graph={graph} member={activeMember!} />
         )}
       </section>
     </div>
@@ -311,13 +283,14 @@ export default function AgentsTab({ projectName }: AgentsTabProps = {}) {
 // ── sub-components ─────────────────────────────────────────────────────────
 
 interface AgentRowProps {
+  name: string
   member: AgentTeamMember
   isSelected: boolean
   indent: number
   onClick: () => void
 }
 
-function AgentRow({ member, isSelected, indent, onClick }: AgentRowProps) {
+function AgentRow({ name, member, isSelected, indent, onClick }: AgentRowProps) {
   return (
     <button
       onClick={onClick}
@@ -340,11 +313,20 @@ function AgentRow({ member, isSelected, indent, onClick }: AgentRowProps) {
         <IconRobot size={14} className="text-gray-500 flex-shrink-0" />
       )}
       <div className="min-w-0 flex-1">
-        <div className="text-sm font-medium text-gray-800 dark:text-gray-200 truncate">
-          {member.is_lead ? 'team-lead' : member.agent_name ?? shortId(member.agent_id)}
+        <div className="flex items-center gap-2">
+          <span className="text-sm font-medium text-gray-800 dark:text-gray-200 truncate">
+            {name}
+          </span>
+          {member.agent_type && (
+            <span className="text-[10px] text-gray-500 bg-gray-100 dark:bg-gray-800 px-1.5 py-0.5 rounded flex-shrink-0">
+              {member.agent_type}
+            </span>
+          )}
         </div>
         <div className="text-xs text-gray-500 truncate">
-          {formatNumber(member.message_count)} msgs · {formatCost(member.cost_usd)}
+          {member.message_count > 0
+            ? `${formatNumber(member.message_count)} messages · ${formatCost(member.cost_usd)}`
+            : 'no log stored'}
         </div>
       </div>
     </button>
@@ -352,44 +334,59 @@ function AgentRow({ member, isSelected, indent, onClick }: AgentRowProps) {
 }
 
 interface AgentDetailPaneProps {
-  graph: { team_name: string | null; project_display_name: string }
+  graph: AgentTeamGraph
   member: AgentTeamMember
-  onOpenTranscript: () => void
 }
 
-function AgentDetailPane({ graph, member, onOpenTranscript }: AgentDetailPaneProps) {
+const ROLES = { lead: '', teammate: 'Teammate', subagent: 'Sub-agent' }
+
+function AgentDetailPane({ graph, member }: AgentDetailPaneProps) {
+  const asked = member.spawn_prompt ?? member.first_user_prompt
   return (
     <div className="space-y-4">
       <header className="flex items-start justify-between gap-3 border-b border-gray-200 dark:border-gray-800 pb-3">
         <div className="min-w-0">
           <div className="text-xs uppercase tracking-wider text-gray-500">
-            {graph.team_name ?? 'Untitled team'} · {graph.project_display_name}
+            {[graph.team_name, graph.project_display_name].filter(Boolean).join(' · ')}
           </div>
           <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100 mt-0.5">
-            {member.is_lead
-              ? 'Team lead'
-              : member.agent_name ?? shortId(member.agent_id)}
+            {member.is_lead ? leadLabel(graph) : member.agent_name}
           </h2>
           <div className="text-xs text-gray-500 mt-0.5">
-            session {shortId(member.session_id, 12)}
-            {member.parent_session_id && (
-              <> · spawned by {shortId(member.parent_session_id, 12)}</>
-            )}
+            {[
+              ROLES[member.agent_role],
+              member.agent_type,
+              shortId(member.session_id, 16),
+              member.parent_session_id && `started by ${shortId(member.parent_session_id, 16)}`,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
           </div>
         </div>
-        <button
-          onClick={onOpenTranscript}
-          className="flex-shrink-0 text-xs px-3 py-1.5 rounded border border-gray-300 dark:border-gray-700 hover:border-gray-400 dark:hover:border-gray-600"
-        >
-          Open full transcript →
-        </button>
+        {member.message_count > 0 && (
+          <button
+            onClick={() => openTranscript(member.session_id)}
+            className="flex-shrink-0 flex items-center gap-1 text-xs px-3 py-1.5 rounded border border-gray-300 dark:border-gray-700 hover:border-gray-400 dark:hover:border-gray-600"
+          >
+            Open what it wrote <IconArrowRight size={12} />
+          </button>
+        )}
       </header>
 
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+      {graph.description && member.is_lead && (
+        <p className="text-sm text-gray-700 dark:text-gray-300">{graph.description}</p>
+      )}
+
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
         <Stat
           icon={<IconMessage size={14} />}
           label="Messages"
           value={formatNumber(member.message_count)}
+        />
+        <Stat
+          icon={<IconCoin size={14} />}
+          label={member.is_lead ? 'Cost without agents' : 'Cost'}
+          value={formatCost(member.cost_usd)}
         />
         <Stat
           icon={<IconHash size={14} />}
@@ -398,42 +395,22 @@ function AgentDetailPane({ graph, member, onOpenTranscript }: AgentDetailPanePro
         />
         <Stat
           icon={<IconClock size={14} />}
-          label="First seen"
+          label="Started"
           value={fmtTs(member.first_ts)}
         />
         <Stat
           icon={<IconClock size={14} />}
-          label="Last seen"
+          label="Ended"
           value={fmtTs(member.last_ts)}
         />
       </div>
 
-      {member.spawn_prompt && (
-        <div className="rounded-md border border-gray-200 dark:border-gray-800 p-3">
-          <div className="text-xs uppercase tracking-wider text-gray-500 mb-1">
-            Spawn prompt
-          </div>
-          <div className="text-sm text-gray-800 dark:text-gray-200 whitespace-pre-wrap break-words max-h-64 overflow-y-auto">
-            {member.spawn_prompt}
-          </div>
-        </div>
-      )}
-
       <div className="rounded-md border border-gray-200 dark:border-gray-800 p-3">
         <div className="text-xs uppercase tracking-wider text-gray-500 mb-1">
-          First user prompt
+          {member.is_lead ? 'First prompt' : 'What it was asked'}
         </div>
-        <div className="text-sm text-gray-800 dark:text-gray-200 whitespace-pre-wrap break-words">
-          {member.first_user_prompt ?? <span className="italic text-gray-500">(no user message recorded)</span>}
-        </div>
-      </div>
-
-      <div className="rounded-md border border-gray-200 dark:border-gray-800 p-3">
-        <div className="text-xs uppercase tracking-wider text-gray-500 mb-1">
-          Cost
-        </div>
-        <div className="text-sm text-gray-800 dark:text-gray-200">
-          {formatCost(member.cost_usd)} (computed from per-message tokens)
+        <div className="text-sm text-gray-800 dark:text-gray-200 whitespace-pre-wrap break-words max-h-[28rem] overflow-y-auto">
+          {asked ?? <span className="italic text-gray-500">not recorded</span>}
         </div>
       </div>
     </div>

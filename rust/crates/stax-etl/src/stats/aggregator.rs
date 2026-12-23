@@ -64,7 +64,6 @@
 
 use serde_json::{Map, Value};
 
-use super::classifier::{INTERRUPT_API, INTERRUPT_PREFIX};
 use super::enricher::{EnrichedDataset, Interaction, Record, TokenBag, ToolRef};
 use super::pydatetime::{local_day, local_hour, parse_ts};
 use super::pytext::{py_char_prefix, py_strip, py_truthy};
@@ -743,15 +742,18 @@ impl ErrorsCollector {
 
     fn result(&self, all_records: &[Record]) -> Value {
         let mut asst_details: Vec<Value> = Vec::new();
-        for (i, r) in all_records.iter().enumerate() {
+        // Whether what the same agent of the same session did next failed.
+        let mut next = std::collections::HashMap::new();
+        for r in all_records.iter().rev() {
+            let failed = next.insert((&r.session_id, &r.agent), r.is_error);
             if r.kind == "assistant" && !r.timestamp.is_empty() {
-                let nxt_err = all_records.get(i + 1).is_some_and(|n| n.is_error);
                 let mut d = Map::new();
                 d.insert("timestamp".into(), Value::String(r.timestamp.clone()));
-                d.insert("is_error".into(), Value::Bool(nxt_err));
+                d.insert("is_error".into(), Value::Bool(failed.unwrap_or(false)));
                 asst_details.push(Value::Object(d));
             }
         }
+        asst_details.reverse();
         let rate = if all_records.is_empty() {
             PyNum::Int(0)
         } else {
@@ -1156,7 +1158,7 @@ impl RetryCollector {
     fn ingest(&mut self, ix: &Interaction, ds: &EnrichedDataset, engine: &PricingEngine) {
         // `sorted(list(responses) + list(tool_results), key=lambda r: r.timestamp or "")`
         let mut events: Vec<&Record> = chain_records(ix, ds).collect();
-        events.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+        events.sort_by(|a, b| a.by_agent(b));
         if events.is_empty() {
             return;
         }
@@ -1399,7 +1401,7 @@ impl ErrorCostCollector {
 
         for (ix_idx, ix) in ds.interactions.iter().enumerate() {
             let mut timeline: Vec<&Record> = chain_records(ix, ds).collect();
-            timeline.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+            timeline.sort_by(|a, b| a.by_agent(b));
             let mut err_count = 0_i64;
             for idx in 0..timeline.len() {
                 let rec = timeline[idx];
@@ -1574,11 +1576,8 @@ fn daily(records: &[Record], tz_offset: i64, engine: &PricingEngine) -> Value {
     let mut order: Vec<usize> = (0..records.len()).collect();
     order.sort_by(|&a, &b| records[a].timestamp.cmp(&records[b].timestamp));
     let ordered: Vec<&Record> = order.into_iter().map(|i| &records[i]).collect();
-    for (i, r) in ordered.iter().enumerate() {
-        if r.kind != "user" || r.has_tool_result || r.timestamp.is_empty() {
-            continue;
-        }
-        if r.content_is_interrupt {
+    for (r, cut_short) in ordered.iter().zip(cut_short(&ordered)) {
+        if !r.is_prompt() || r.timestamp.is_empty() || r.content_is_interrupt {
             continue;
         }
         let Some(day) = local_day(&r.timestamp, tz_offset) else {
@@ -1586,7 +1585,7 @@ fn daily(records: &[Record], tz_offset: i64, engine: &PricingEngine) -> Value {
         };
         let b = buckets.entry(&day, DayBucket::default);
         b.user_cmds += 1;
-        if next_is_interrupt(&ordered, i) {
+        if cut_short {
             b.int_cmds += 1;
         }
     }
@@ -1763,23 +1762,21 @@ fn count_search_tools(tools: &[ToolRef]) -> i64 {
     tools.iter().filter(|t| is_search_invocation(t)).count() as i64
 }
 
-/// `aggregator._is_interrupt_text`.
-#[must_use]
-pub fn is_interrupt_text(text: &str) -> bool {
-    text.starts_with(INTERRUPT_PREFIX) || text.starts_with(INTERRUPT_API)
-}
-
-/// `aggregator._next_is_interrupt`.
-fn next_is_interrupt(ordered: &[&Record], idx: usize) -> bool {
-    for nxt in &ordered[idx + 1..] {
-        if nxt.kind == "assistant" && nxt.content_is_api_abort {
-            return true;
-        }
-        if nxt.kind == "user" && !nxt.has_tool_result {
-            return nxt.content_is_interrupt;
+/// For each of `ordered`, which are in time order: whether it is a prompt whose
+/// reply the user cut short. What comes next in its session says so: an agent's
+/// note in the user's name, or a request that was aborted.
+fn cut_short(ordered: &[&Record]) -> Vec<bool> {
+    let mut next: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+    let mut flags = vec![false; ordered.len()];
+    for (flag, r) in flags.iter_mut().zip(ordered).rev() {
+        if r.is_prompt() {
+            let after = next.insert(&r.session_id, r.content_is_interrupt);
+            *flag = after.unwrap_or(false);
+        } else if r.is_aborted() {
+            next.insert(&r.session_id, true);
         }
     }
-    false
+    flags
 }
 
 /// A prompt and the tools its replies called.
@@ -1847,27 +1844,18 @@ fn command_analysis(ds: &EnrichedDataset) -> Value {
     let mut total_steps = 0_i64;
     let mut dist: OrderMap<i64> = OrderMap::new();
 
-    for (i, r) in ordered.iter().enumerate() {
-        if r.kind != "user" || r.has_tool_result {
+    for (r, followed) in ordered.iter().zip(cut_short(&ordered)) {
+        if !r.is_prompt() {
             continue;
         }
         let is_int = r.content_is_interrupt;
         let key = super::enricher::interaction_key(r);
-        let (tc, model, steps, tnames, search_n) = match ix_lut.get(key.as_str()) {
-            Some(ix) => {
-                let tc = ix.tool_count;
-                let slice = &ix.tools_used[..tc.min(ix.tools_used.len())];
-                (
-                    tc as i64,
-                    ix.model.clone(),
-                    ix.assistant_steps as i64,
-                    slice.iter().map(|t| t.name_key()).collect::<Vec<_>>(),
-                    count_search_tools(slice),
-                )
-            }
-            None => scan_forward(&ordered, i),
+        let Some(ix) = ix_lut.get(key.as_str()) else {
+            continue;
         };
-        let followed = next_is_interrupt(&ordered, i);
+        let tc = ix.tool_count as i64;
+        let steps = ix.assistant_steps as i64;
+        let search_n = count_search_tools(&ix.tools_used);
         #[allow(clippy::cast_precision_loss)]
         let est_tok = (r.content.chars().count() as f64 / 4.0).max(1.0);
 
@@ -1887,11 +1875,13 @@ fn command_analysis(ds: &EnrichedDataset) -> Value {
         d.insert("tools_used".into(), ji(tc));
         d.insert(
             "tool_names".into(),
-            Value::Array(tnames.into_iter().map(Value::String).collect()),
+            (ix.tools_used.iter())
+                .map(|tool| Value::String(tool.name_key()))
+                .collect(),
         );
         d.insert("has_tools".into(), Value::Bool(tc > 0));
         d.insert("assistant_steps".into(), ji(steps));
-        d.insert("model".into(), model.clone());
+        d.insert("model".into(), ix.model.clone());
         d.insert("is_interruption".into(), Value::Bool(is_int));
         d.insert("followed_by_interruption".into(), Value::Bool(followed));
         d.insert("estimated_tokens".into(), jf(est_tok));
@@ -1902,7 +1892,7 @@ fn command_analysis(ds: &EnrichedDataset) -> Value {
             followed,
             tools_used: tc,
             has_tools: tc > 0,
-            model,
+            model: ix.model.clone(),
             estimated_tokens: est_tok,
         });
 
@@ -2047,34 +2037,6 @@ fn command_analysis(ds: &EnrichedDataset) -> Value {
     map.insert("tool_interruption_rates".into(), Value::Object(by_tc));
     map.insert("model_distribution".into(), mdist.to_json());
     Value::Object(map)
-}
-
-/// `aggregator._scan_forward`.
-fn scan_forward(ordered: &[&Record], idx: usize) -> (i64, Value, i64, Vec<String>, i64) {
-    let mut tc = 0_i64;
-    let mut model = Value::String("N/A".to_string());
-    let mut steps = 0_i64;
-    let mut names: Vec<String> = Vec::new();
-    let mut search = 0_i64;
-    for nxt in &ordered[idx + 1..] {
-        if nxt.kind == "user" && !nxt.has_tool_result {
-            break;
-        }
-        if nxt.kind == "assistant" {
-            steps += 1;
-            if nxt.model_named {
-                model = nxt.model.clone();
-            }
-            for t in &nxt.tools {
-                tc += 1;
-                names.push(t.name_key());
-                if is_search_invocation(t) {
-                    search += 1;
-                }
-            }
-        }
-    }
-    (tc, model, steps, names, search)
 }
 
 // ── trends (§1.9) ───────────────────────────────────────────────────────────

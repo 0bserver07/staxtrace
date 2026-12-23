@@ -31,7 +31,8 @@
 
 use serde_json::Value;
 
-use super::pytext::{contains_ci, find_ci, is_py_space, py_str, starts_with_ci};
+use super::enricher::has_result_block_of;
+use super::pytext::{contains_ci, find_ci, is_py_space, py_str, py_truthy, starts_with_ci};
 
 /// `_CANCEL_MARKER` / `INTERRUPT_PREFIX` — exported by Python for the aggregator.
 pub const INTERRUPT_PREFIX: &str = "[Request interrupted by user for tool use]";
@@ -111,6 +112,9 @@ fn classify(entry: RawEntry) -> TaggedEntry {
 /// assistant message in `project_mart`.
 #[must_use]
 pub fn determine_kind(data: &Value) -> String {
+    if is_errand(data) {
+        return "task".to_string();
+    }
     let raw = data.get("type").and_then(Value::as_str).unwrap_or("");
     match raw {
         "human" => return "user".to_string(),
@@ -127,6 +131,14 @@ pub fn determine_kind(data: &Value) -> String {
     }
     // DIV-002. Do not "fix" this without moving the ledger row first.
     "assistant".to_string()
+}
+
+/// What a sub-agent is told. It has the role of the user, whose words it isn't:
+/// the agent that sent it off wrote it.
+fn is_errand(line: &Value) -> bool {
+    line.get("isSidechain").is_some_and(py_truthy)
+        && line.pointer("/message/role").and_then(Value::as_str) == Some("user")
+        && !has_result_block_of(line)
 }
 
 /// `classifier._surface_text` — a quick text representation for the
@@ -185,7 +197,7 @@ pub fn detect_error(data: &Value, kind: &str, text: &str) -> (bool, Option<Strin
             if b.get("type").and_then(Value::as_str) != Some("tool_result") {
                 continue;
             }
-            if !b.get("is_error").is_some_and(super::pytext::py_truthy) {
+            if !b.get("is_error").is_some_and(py_truthy) {
                 continue;
             }
             // `block.get("content", "")`

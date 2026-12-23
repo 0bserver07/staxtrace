@@ -424,7 +424,6 @@ Accepts an optional `project` query parameter to override the current project.
   {
     "name": "020a13e5-ad60-41e5-9313-7cdf03cecf26.jsonl",
     "path": "020a13e5-ad60-41e5-9313-7cdf03cecf26.jsonl",
-    "is_subagent": false,
     "created": 1738274291.193,
     "modified": 1738274291.193,
     "size": 0,

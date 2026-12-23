@@ -33,3 +33,4 @@ pub mod queries;
 pub mod schema;
 pub mod settings;
 pub mod store;
+pub mod subagent;

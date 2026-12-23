@@ -46,6 +46,7 @@
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 use stax_adapters::base::{Record, SessionRef, SourceAdapter, SourceKind};
+use stax_core::subagent::{self, AGENT, WORK_OF};
 
 use super::pyraw;
 use super::{Clock, guard};
@@ -103,32 +104,16 @@ const COLUMN_DEFAULTS: [(&str, &str); 8] = [
 const NORMALIZE_CHUNK: usize = 500;
 
 /// The `messages → sessions → projects` join the normalizer's row dict comes
-/// from. Same shape the watcher and the backfill pass use.
-const MSG_JOIN_SQL: &str = "
-    SELECT m.id            AS id,
-           m.session_fk    AS session_fk,
-           m.seq           AS seq,
-           m.timestamp     AS timestamp,
-           m.role          AS role,
-           m.model         AS model,
-           m.input_tokens  AS input_tokens,
-           m.output_tokens AS output_tokens,
-           m.cache_read_tokens AS cache_read_tokens,
-           m.cache_create_tokens AS cache_create_tokens,
-           m.content_text  AS content_text,
-           m.tools_json    AS tools_json,
-           m.raw_json      AS raw_json,
-           m.is_sidechain  AS is_sidechain,
-           m.uuid          AS uuid,
-           m.parent_uuid   AS parent_uuid,
-           m.speed         AS speed,
-           s.session_id    AS session_id,
-           s.project_id    AS project_id,
-           p.provider      AS provider
-      FROM messages m
-      JOIN sessions s ON s.id = m.session_fk
-      JOIN projects p ON p.id = s.project_id
-";
+/// from: [`MESSAGE_COLUMNS`], then what the pass over the whole store adds.
+fn msg_join_sql() -> String {
+    format!(
+        "SELECT {}, {WORK_OF}, s.project_id, p.provider, {AGENT} \
+           FROM messages m \
+           JOIN sessions s ON s.id = m.session_fk \
+           JOIN projects p ON p.id = s.project_id",
+        MESSAGE_COLUMNS.map(|name| format!("m.{name}")).join(", ")
+    )
+}
 
 /// What one [`ingest_file`] call did.
 ///
@@ -314,6 +299,15 @@ fn ingest_body(
              WHERE id = ?4",
             rusqlite::params![count_added as i64, newest, oldest, session_fk],
         )?;
+        // A session whose own log is gone lasted as long as its sub-agents.
+        conn.execute(
+            "UPDATE sessions SET last_ts = MAX(COALESCE(last_ts, ''), ?2), \
+             first_ts = COALESCE(MIN(first_ts, ?3), NULLIF(?3, '')) \
+             WHERE message_count = 0 AND (project_id, session_id) = ( \
+               SELECT project_id, spawned_by_session_id FROM sessions \
+                WHERE id = ?1 AND agent_role = ?4)",
+            rusqlite::params![session_fk, newest, oldest, subagent::ROLE],
+        )?;
     }
 
     write_ingest_log(conn, session, max_seq, count_added, clock)?;
@@ -364,7 +358,7 @@ fn handle_record(
         // Both upserts are idempotent, so a resumed read of an already-known
         // file just re-finds the existing rows.
         let project_id = upsert_project(conn, session)?;
-        *session_fk = Some(upsert_session(conn, project_id, session)?);
+        *session_fk = Some(upsert_session(conn, project_id, session, record)?);
     }
     let fk = session_fk.expect("set immediately above");
     let (changes, msg_id) = insert_message(conn, fk, record)?;
@@ -508,12 +502,37 @@ fn upsert_project(conn: &Connection, session: &SessionRef) -> Result<i64> {
     Ok(conn.last_insert_rowid())
 }
 
+/// The row of the session `session` reads, made if there is none.
+///
+/// A sub-agent's file has the id of the session that started it on every line,
+/// beginning with `first`. That session gets a row too: its own log may have been
+/// deleted, and the sub-agent's work is counted as its own.
+fn upsert_session(
+    conn: &Connection,
+    project_id: i64,
+    session: &SessionRef,
+    first: &Record,
+) -> Result<i64> {
+    let sub_agent = first.is_sidechain && first.session_id != session.session_id;
+    if !sub_agent {
+        return find_or_add_session(conn, project_id, &session.session_id, None);
+    }
+    find_or_add_session(conn, project_id, &first.session_id, None)?;
+    let parent = Some(first.session_id.as_str());
+    find_or_add_session(conn, project_id, &session.session_id, parent)
+}
+
 /// `_upsert_session` — find-or-insert on `(project_id, session_id)`.
-fn upsert_session(conn: &Connection, project_id: i64, session: &SessionRef) -> Result<i64> {
+pub(super) fn find_or_add_session(
+    conn: &Connection,
+    project_id: i64,
+    session_id: &str,
+    sub_agent_of: Option<&str>,
+) -> Result<i64> {
     let existing: Option<i64> = conn
         .query_row(
             "SELECT id FROM sessions WHERE project_id = ? AND session_id = ?",
-            rusqlite::params![project_id, session.session_id],
+            rusqlite::params![project_id, session_id],
             |row| row.get(0),
         )
         .optional()?;
@@ -521,8 +540,14 @@ fn upsert_session(conn: &Connection, project_id: i64, session: &SessionRef) -> R
         return Ok(id);
     }
     conn.execute(
-        "INSERT INTO sessions (project_id, session_id) VALUES (?, ?)",
-        rusqlite::params![project_id, session.session_id],
+        "INSERT INTO sessions (project_id, session_id, agent_role, spawned_by_session_id) \
+         VALUES (?, ?, ?, ?)",
+        rusqlite::params![
+            project_id,
+            session_id,
+            sub_agent_of.map(|_| subagent::ROLE),
+            sub_agent_of,
+        ],
     )?;
     Ok(conn.last_insert_rowid())
 }
@@ -855,15 +880,20 @@ fn normalize_new_messages(
 
     for chunk in message_ids.chunks(NORMALIZE_CHUNK) {
         let placeholders = vec!["?"; chunk.len()].join(",");
-        let sql = format!("{MSG_JOIN_SQL} WHERE m.id IN ({placeholders}) ORDER BY m.id");
+        let sql = format!(
+            "{} WHERE m.id IN ({placeholders}) ORDER BY m.id",
+            msg_join_sql()
+        );
         let mut stmt = conn.prepare(&sql)?;
         let rows: Vec<MsgRow> = stmt
             .query_map(params_from_iter(chunk.iter().copied()), |row| {
                 let mut out = MsgRow::new();
-                let columns =
-                    MESSAGE_COLUMNS
-                        .iter()
-                        .chain(&["session_id", "project_id", "provider"]);
+                let columns = MESSAGE_COLUMNS.iter().chain(&[
+                    "session_id",
+                    "project_id",
+                    "provider",
+                    "agent",
+                ]);
                 for (index, name) in columns.enumerate() {
                     out.insert(
                         *name,

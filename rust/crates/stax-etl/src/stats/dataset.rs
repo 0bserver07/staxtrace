@@ -19,6 +19,7 @@
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
+use stax_core::subagent::WORK_OF;
 
 use super::classifier::RawEntry;
 use super::enricher::{Builder, Detail, EnrichedDataset, Interaction, group};
@@ -190,7 +191,7 @@ pub(crate) fn walk(
     }
     sql.push_str(" ORDER BY seq");
     let mut messages = conn.prepare_cached(&sql)?;
-    let mut sql = "SELECT id, session_id FROM sessions WHERE project_id = ?1".to_owned();
+    let mut sql = format!("SELECT id, {WORK_OF} FROM sessions WHERE project_id = ?1");
     if window.since.is_some() {
         // One that ended before the window has nothing in it.
         sql.push_str(" AND last_ts >= ?2");
@@ -480,11 +481,12 @@ mod tests {
         let conn = Connection::open_in_memory().expect("in-memory db");
         conn.execute_batch(
             "CREATE TABLE projects (id INTEGER PRIMARY KEY, path TEXT, slug TEXT, provider TEXT);
-             CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER, session_id TEXT);
+             CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER, session_id TEXT,
+                                    agent_role TEXT, spawned_by_session_id TEXT);
              CREATE TABLE messages (id INTEGER PRIMARY KEY, session_fk INTEGER,
                                     seq INTEGER, timestamp TEXT, raw_json TEXT);
              INSERT INTO projects VALUES (1, '/logs/proj', 'proj', 'claude');
-             INSERT INTO sessions VALUES (1, 1, 'sess-a');
+             INSERT INTO sessions (id, project_id, session_id) VALUES (1, 1, 'sess-a');
              -- raw_json carries epoch millis; the column carries the real thing.
              INSERT INTO messages VALUES (1, 1, 0, '2026-03-04T05:06:07+00:00',
                  '{\"type\": \"human\", \"timestamp\": 1763189610900,
@@ -517,7 +519,8 @@ mod tests {
         c.execute_batch(
             "CREATE TABLE projects (id INTEGER PRIMARY KEY, path TEXT, slug TEXT, provider TEXT);
              CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER, session_id TEXT,
-                                    message_count INTEGER, last_ts TEXT);
+                                    message_count INTEGER, last_ts TEXT,
+                                    agent_role TEXT, spawned_by_session_id TEXT);
              CREATE TABLE usage_events (source_message_fk INTEGER UNIQUE, model TEXT, speed TEXT,
                  input_tokens INTEGER, output_tokens INTEGER,
                  cache_create_tokens INTEGER, cache_read_tokens INTEGER);

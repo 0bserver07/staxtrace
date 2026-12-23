@@ -94,7 +94,6 @@ export interface JsonlFile {
   model?: string | null
   title?: string | null
   tool_calls?: number
-  is_subagent?: boolean
   estimated_cost?: number
   // Multi-provider polish (spec.md §6 Step 5). Source provider — `claude`,
   // `codex`, `cursor`, `cline`, etc. Optional during rollout: when missing,
@@ -1045,20 +1044,17 @@ export interface EtlBackfillResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Agent-teams — Claude Code parallel-agent topology surface.
-// Mirrors the response bodies of /api/agent-teams/*. Since the v013
-// migration the team graph is materialised at ingest time, so the member
-// objects also carry `spawn_prompt` / `agent_role` and the graph carries
-// the team `description` (all null on stores whose ~/.claude/teams/
-// artefacts haven't been ingested — the backend falls back to a
-// heuristic there). See .notes/specs/09-multi-agent-fs-recognition.md.
+// The agents a session worked with: /api/agent-teams/*.
 // ---------------------------------------------------------------------------
 
 export interface AgentTeamSummary {
   session_id: string
   project_slug: string
   project_display_name: string
+  /** The team the session led; null when it only started sub-agents. */
   team_name: string | null
+  /** How the session began. */
+  title: string | null
   first_ts: string | null
   last_ts: string | null
   agent_count: number
@@ -1068,9 +1064,12 @@ export interface AgentTeamSummary {
 }
 
 export interface AgentTeamMember {
+  /** The id of the call that started it when no log of it is stored. */
   session_id: string
   agent_id: string | null
-  agent_name: string | null
+  agent_name: string
+  /** The kind of sub-agent that was asked for, such as `Explore`. */
+  agent_type: string | null
   is_lead: boolean
   parent_session_id: string | null
   message_count: number
@@ -1078,10 +1077,11 @@ export interface AgentTeamMember {
   last_ts: string | null
   first_user_prompt: string | null
   model: string | null
+  /** What its own replies cost, without those of the agents it started. */
   cost_usd: number
-  // v013 materialised extras (null/absent on un-materialised stores).
-  spawn_prompt?: string | null
-  agent_role?: 'lead' | 'subagent' | null
+  /** What it was told to do. */
+  spawn_prompt: string | null
+  agent_role: 'lead' | 'teammate' | 'subagent'
 }
 
 export interface AgentTeamGraph {

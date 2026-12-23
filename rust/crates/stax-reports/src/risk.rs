@@ -156,7 +156,8 @@ mod tests {
         let conn = Connection::open_in_memory().expect("open");
         conn.execute_batch(
             "CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER,
-                 session_id TEXT, first_ts TEXT, last_ts TEXT, message_count INTEGER);
+                 session_id TEXT, first_ts TEXT, last_ts TEXT, message_count INTEGER,
+                 agent_role TEXT, spawned_by_session_id TEXT);
              CREATE TABLE messages (id INTEGER PRIMARY KEY, session_fk INTEGER,
                  seq INTEGER, timestamp TEXT, role TEXT,
                  content_text TEXT DEFAULT '', tools_json TEXT DEFAULT '[]');",

@@ -45,8 +45,10 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
+use stax_core::queries::outcome::is_injected_user_text;
 use stax_core::queries::pyjson::{self, Value};
 use stax_core::queries::pytime;
+use stax_core::subagent::LISTED;
 
 // ── constants (`skill_synth.py:65`–`:126`) ───────────────────────────────────
 
@@ -947,7 +949,7 @@ pub fn resolve_project_ids(conn: &Connection, slug: &str) -> Result<Vec<i64>> {
     Ok(rows)
 }
 
-/// One `messages` row, as `discovery.load_messages_for_project` returns it.
+/// One message of a project.
 struct MessageRow {
     session_id: String,
     seq: i64,
@@ -957,63 +959,48 @@ struct MessageRow {
     raw_json: Option<String>,
 }
 
-/// `discovery.load_messages_for_project` — the same SQL, shape for shape.
-fn load_messages_for_project(
+/// Hand over the messages of a project's sessions, a session at a time. Those of
+/// its sub-agents stay out: they are told what to do by a model, not by the user.
+///
+/// By the session's own id: `messages` is a view over monthly tables, and asked
+/// for a project's sessions in a join, SQLite read the whole store.
+fn each_message_of_project(
     conn: &Connection,
     project_id: i64,
     since: Option<&str>,
-) -> Result<Vec<MessageRow>> {
-    let base = "SELECT m.id            AS message_id, \
-                       m.session_fk    AS session_fk, \
-                       s.session_id    AS session_id, \
-                       p.slug          AS project_slug, \
-                       p.provider      AS provider, \
-                       m.seq           AS seq, \
-                       m.timestamp     AS timestamp, \
-                       m.role          AS role, \
-                       m.model         AS model, \
-                       m.content_text  AS content_text, \
-                       m.tools_json    AS tools_json, \
-                       m.raw_json      AS raw_json, \
-                       m.is_sidechain  AS is_sidechain \
-                FROM messages m \
-                JOIN sessions s ON s.id = m.session_fk \
-                JOIN projects p ON p.id = s.project_id \
-                WHERE s.project_id = ?";
-    let tail = " ORDER BY m.session_fk, m.seq";
-    let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<MessageRow> {
-        Ok(MessageRow {
-            session_id: row
-                .get::<_, Option<String>>("session_id")?
-                .unwrap_or_default(),
-            seq: row.get::<_, Option<i64>>("seq")?.unwrap_or(0),
-            timestamp: row
-                .get::<_, Option<String>>("timestamp")?
-                .unwrap_or_default(),
-            role: row.get::<_, Option<String>>("role")?.unwrap_or_default(),
-            content_text: row
-                .get::<_, Option<String>>("content_text")?
-                .unwrap_or_default(),
-            raw_json: row.get::<_, Option<String>>("raw_json")?,
-        })
-    };
-    let rows = match since {
-        Some(cutoff) => {
-            let sql = format!("{base} AND m.timestamp >= ?{tail}");
-            let mut statement = conn.prepare(&sql)?;
-            statement
-                .query_map(rusqlite::params![project_id, cutoff], read)?
-                .collect::<std::result::Result<Vec<_>, _>>()?
+    mut visit: impl FnMut(MessageRow),
+) -> Result<()> {
+    let since = since.unwrap_or_default();
+    let sessions: Vec<(i64, String)> = conn
+        .prepare(&format!(
+            "SELECT id, session_id FROM sessions s \
+             WHERE project_id = ? AND {LISTED} AND COALESCE(last_ts, '') >= ? ORDER BY id"
+        ))?
+        .query_map(rusqlite::params![project_id, since], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut messages = conn.prepare(
+        "SELECT seq, timestamp, role, content_text, raw_json FROM messages \
+         WHERE session_fk = ? AND COALESCE(timestamp, '') >= ? ORDER BY seq",
+    )?;
+    for (id, session_id) in sessions {
+        let mut rows = messages.query(rusqlite::params![id, since])?;
+        while let Some(row) = rows.next()? {
+            let text = |index| -> rusqlite::Result<String> {
+                Ok(row.get::<_, Option<String>>(index)?.unwrap_or_default())
+            };
+            visit(MessageRow {
+                session_id: session_id.clone(),
+                seq: row.get::<_, Option<i64>>(0)?.unwrap_or(0),
+                timestamp: text(1)?,
+                role: text(2)?,
+                content_text: text(3)?,
+                raw_json: row.get(4)?,
+            });
         }
-        None => {
-            let sql = format!("{base}{tail}");
-            let mut statement = conn.prepare(&sql)?;
-            statement
-                .query_map(rusqlite::params![project_id], read)?
-                .collect::<std::result::Result<Vec<_>, _>>()?
-        }
-    };
-    Ok(rows)
+    }
+    Ok(())
 }
 
 /// `_load_sessions`.
@@ -1058,7 +1045,7 @@ pub fn load_sessions(
     let mut by_session: HashMap<(String, String), Session> = HashMap::new();
     for pid in pid_order {
         let slug = pid_to_slug[&pid].clone();
-        for row in load_messages_for_project(conn, pid, since)? {
+        each_message_of_project(conn, pid, since, |row| {
             let key = (slug.clone(), row.session_id.clone());
             let session = match by_session.get_mut(&key) {
                 Some(session) => session,
@@ -1076,6 +1063,7 @@ pub fn load_sessions(
             let tool_calls = tool_calls_from_raw(raw.as_ref());
             let is_user_text = row.role == "user"
                 && !py_strip(&row.content_text).is_empty()
+                && !is_injected_user_text(&row.content_text)
                 && !is_tool_result_payload(raw.as_ref());
             session.events.push(Event {
                 seq: row.seq,
@@ -1088,7 +1076,7 @@ pub fn load_sessions(
             if row.timestamp > session.last_ts {
                 session.last_ts = row.timestamp.clone();
             }
-        }
+        })?;
     }
 
     let mut sessions: Vec<Session> = order

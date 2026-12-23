@@ -31,7 +31,6 @@
 
 pub mod aggregator;
 pub mod classifier;
-pub mod command_analysis;
 pub mod dataset;
 pub mod enricher;
 pub mod formatter;

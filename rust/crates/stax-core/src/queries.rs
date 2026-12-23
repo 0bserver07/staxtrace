@@ -36,6 +36,8 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 
+use crate::subagent::{LISTED, WORK_OF};
+
 // ── Python-compatible JSON ───────────────────────────────────────────────────
 
 /// A JSON model that round-trips the way `json.dumps` / `json.loads` do.
@@ -2359,7 +2361,7 @@ pub mod outcome {
     /// compactor's summary, skill texts, notes about attached pictures, and the
     /// framing Codex injects. `<bash-input>` is absent on purpose: the human
     /// typed that one.
-    const INJECTED_USER_PREFIXES: [&str; 31] = [
+    const INJECTED_USER_PREFIXES: [&str; 32] = [
         "Another Claude session sent a message",
         "<teammate-message",
         "<task-notification",
@@ -2391,6 +2393,7 @@ pub mod outcome {
         "<environment_context",
         "<user_instructions",
         "<turn_context",
+        "<user_info",
     ];
 
     /// `true` for a user-role row whose text a harness, a hook or another agent
@@ -2831,7 +2834,7 @@ pub fn find_sessions_in_path(
     let since_iso = pytime::parse_since(since)?;
 
     let mut sql = format!(
-        "SELECT {SESSION_SELECT} {SESSION_FROM} WHERE s.project_id IN ({})",
+        "SELECT {SESSION_SELECT} {SESSION_FROM} WHERE s.project_id IN ({}) AND {LISTED}",
         placeholders(matched_ids.len())
     );
     let mut params: Vec<rusqlite::types::Value> = matched_ids
@@ -2955,12 +2958,21 @@ fn touching_file(
     let mut matched_session_fks: Vec<i64> = Vec::new();
     let mut seen_fks: HashSet<i64> = HashSet::new();
     let mut match_kind_by_sid: HashMap<String, &'static str> = HashMap::new();
+    let sub_agents = SubAgents::of(conn)?;
     for call in calls.into_iter().flatten() {
-        if seen_fks.insert(call.session_fk) {
-            matched_session_fks.push(call.session_fk);
-            match_kind_by_sid.insert(call.session_id, "tool");
+        let (sfk, sid) = sub_agents.work_of(call.session_fk, call.session_id);
+        if seen_fks.insert(sfk) {
+            matched_session_fks.push(sfk);
+            match_kind_by_sid.insert(sid, "tool");
         }
     }
+    let rows: Vec<_> = rows
+        .into_iter()
+        .map(|(sfk, sid, tools_json, content_text)| {
+            let (sfk, sid) = sub_agents.work_of(sfk, sid);
+            (sfk, sid, tools_json, content_text)
+        })
+        .collect();
     for (sfk, sid, tools_json, content_text) in &rows {
         if seen_fks.contains(sfk) {
             continue;
@@ -3126,6 +3138,7 @@ fn search_past_decisions_scored(
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let sub_agents = SubAgents::of(conn)?;
 
     let needle_lower = needle.to_lowercase();
     // Insertion-ordered so the `IN (…)` list matches Python's dict order.
@@ -3136,17 +3149,18 @@ fn search_past_decisions_scored(
     // `first_mid_by_sfk` in the reference: one `(session_fk, message_id)` pair
     // per session, in first-hit order, which is the embed batch's order.
     let mut first_mid_by_sfk: Vec<(i64, i64)> = Vec::new();
-    for (mid, sfk, sid, content_text) in &hit_rows {
+    for (mid, sfk, sid, content_text) in hit_rows {
+        let (sfk, sid) = sub_agents.work_of(sfk, sid);
         let content = content_text.as_deref().unwrap_or("");
-        *occ_by_sid.entry(sid.clone()).or_insert(0) +=
+        *occ_by_sid.entry(sid).or_insert(0) +=
             count_occurrences(&content.to_lowercase(), &needle_lower);
-        *msg_count_by_sfk.entry(*sfk).or_insert(0) += 1;
-        if snippet_by_sfk.contains_key(sfk) {
+        *msg_count_by_sfk.entry(sfk).or_insert(0) += 1;
+        if snippet_by_sfk.contains_key(&sfk) {
             continue;
         }
-        snippet_order.push(*sfk);
-        snippet_by_sfk.insert(*sfk, build_snippet(content, needle));
-        first_mid_by_sfk.push((*sfk, *mid));
+        snippet_order.push(sfk);
+        snippet_by_sfk.insert(sfk, build_snippet(content, needle));
+        first_mid_by_sfk.push((sfk, mid));
     }
 
     // `if use_embeddings and first_mid_by_sfk:` — the scores are computed before
@@ -3279,11 +3293,12 @@ pub fn find_sessions_where_action_worked(
         where_clauses.join(" AND ")
     );
     let mut stmt = conn.prepare(&sql)?;
-    let mut anchor_seq_by_fk = stmt
+    let anchors = stmt
         .query_map(rusqlite::params_from_iter(params.iter()), |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut anchor_seq_by_fk = SubAgents::of(conn)?.anchors(conn, anchors)?;
 
     narrow_to_file(conn, &mut anchor_seq_by_fk, filters.file_path, &mut None)?;
 
@@ -3321,8 +3336,10 @@ fn narrow_to_file(
          JOIN sessions s ON s.id = m.session_fk \
          WHERE m.tools_json LIKE ? OR m.content_text LIKE ?",
     )?;
+    let sub_agents = SubAgents::of(conn)?;
     let touched: HashSet<i64> = stmt
         .query_map([&pattern, &pattern], |row| row.get::<_, i64>(0))?
+        .map(|session_fk| Ok(sub_agents.session(session_fk?)))
         .collect::<rusqlite::Result<HashSet<_>>>()?;
     anchors.retain(|(fk, _)| touched.contains(fk));
     if let Some(more) = more_by_fk.as_mut() {
@@ -3354,6 +3371,84 @@ pub fn find_failure_modes_for_file(
         limit,
         min_confidence,
     )
+}
+
+/// The sub-agents in the store and the sessions that started them.
+///
+/// Whatever is found in a sub-agent's log is work of its session, and only that
+/// is a session to show.
+pub(crate) struct SubAgents(HashMap<i64, (i64, String)>);
+
+impl SubAgents {
+    pub(crate) fn of(conn: &Connection) -> rusqlite::Result<Self> {
+        conn.prepare(
+            "SELECT a.id, s.id, s.session_id FROM sessions a \
+             JOIN sessions s ON s.project_id = a.project_id \
+                            AND s.session_id = a.spawned_by_session_id \
+             WHERE a.agent_role = 'sidechain'",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
+        .collect::<rusqlite::Result<_>>()
+        .map(Self)
+    }
+
+    /// The `sessions.id` whose work `session_fk` is: its own, if no sub-agent.
+    pub(crate) fn session(&self, session_fk: i64) -> i64 {
+        self.0.get(&session_fk).map_or(session_fk, |found| found.0)
+    }
+
+    /// [`session`](Self::session), with the session's id.
+    fn work_of(&self, session_fk: i64, session_id: String) -> (i64, String) {
+        self.0
+            .get(&session_fk)
+            .cloned()
+            .unwrap_or((session_fk, session_id))
+    }
+
+    /// The last of `places` in each session. A place in the log of a sub-agent is
+    /// the last message its session had by then: what became of the work, and
+    /// what the user said about it, follows there.
+    fn anchors(&self, conn: &Connection, places: Vec<(i64, i64)>) -> Result<Vec<(i64, i64)>> {
+        use rusqlite::OptionalExtension as _;
+
+        let mut time =
+            conn.prepare("SELECT timestamp FROM messages WHERE session_fk = ? AND seq = ?")?;
+        let mut by_then = conn.prepare(
+            "SELECT seq FROM messages WHERE session_fk = ? AND timestamp <= ? \
+             ORDER BY seq DESC LIMIT 1",
+        )?;
+        // By session, the newest place of any of its sub-agents.
+        let mut elsewhere: HashMap<i64, String> = HashMap::new();
+        let mut out: Vec<(i64, i64)> = Vec::new();
+        let mut index: HashMap<i64, usize> = HashMap::new();
+        let mut add = |session: i64, seq: i64| {
+            let at = *index.entry(session).or_insert_with(|| {
+                out.push((session, seq));
+                out.len() - 1
+            });
+            out[at].1 = out[at].1.max(seq);
+        };
+        for (session_fk, seq) in places {
+            let session = self.session(session_fk);
+            if session == session_fk {
+                add(session, seq);
+                continue;
+            }
+            add(session, 0);
+            let at: Option<String> = time
+                .query_row([session_fk, seq], |row| row.get(0))
+                .optional()?;
+            let newest = elsewhere.entry(session).or_default();
+            *newest = std::mem::take(newest).max(at.unwrap_or_default());
+        }
+        for (session, at) in elsewhere {
+            let seq = by_then
+                .query_row(rusqlite::params![session, at], |row| row.get(0))
+                .optional()?;
+            add(session, seq.unwrap_or(0));
+        }
+        Ok(out)
+    }
 }
 
 /// Where a message sits: `sessions.id` and its place in the session.
@@ -3500,7 +3595,7 @@ fn write_mode_anchors(
             let seq = last.entry(call.session_fk).or_insert(call.seq);
             *seq = (*seq).max(call.seq);
         }
-        return Ok(last.into_iter().collect());
+        return SubAgents::of(conn)?.anchors(conn, last.into_iter().collect());
     }
     let mut sql = String::from(
         "SELECT s.id AS sfk, m.seq AS seq, m.tools_json AS tools_json \
@@ -3543,10 +3638,8 @@ fn write_mode_anchors(
             }
         }
     }
-    Ok(order
-        .into_iter()
-        .map(|fk| (fk, anchor_by_fk[&fk]))
-        .collect())
+    let places = order.into_iter().map(|fk| (fk, anchor_by_fk[&fk]));
+    SubAgents::of(conn)?.anchors(conn, places.collect())
 }
 
 /// `risk.file_risk_summary`'s return shape.
@@ -3616,9 +3709,12 @@ pub fn file_risk_summary(
     let pattern = format!("%{resolved}%");
 
     let calls = file_calls(conn, &resolved, since_iso.as_deref(), outcome::Mode::Any)?;
-    let total_sessions = if let Some(calls) = calls {
-        let sessions: HashSet<i64> = calls.iter().map(|call| call.session_fk).collect();
-        sessions.len()
+    let sub_agents = SubAgents::of(conn)?;
+    let sessions: HashSet<i64> = if let Some(calls) = calls {
+        calls
+            .iter()
+            .map(|call| sub_agents.session(call.session_fk))
+            .collect()
     } else {
         let mut sql = String::from(
             "SELECT DISTINCT s.id AS sfk \
@@ -3637,8 +3733,8 @@ pub fn file_risk_summary(
             .query_map(rusqlite::params_from_iter(params.iter()), |row| {
                 row.get::<_, i64>(0)
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .len()
+            .map(|session_fk| Ok(sub_agents.session(session_fk?)))
+            .collect::<rusqlite::Result<_>>()?
     };
 
     let anchors = write_mode_anchors(conn, &resolved, since_iso.as_deref())?;
@@ -3674,7 +3770,7 @@ pub fn file_risk_summary(
     Ok(RiskSummary {
         path: resolved,
         since: since.map(str::to_string),
-        total_sessions: i64::try_from(total_sessions).unwrap_or(i64::MAX),
+        total_sessions: i64::try_from(sessions.len()).unwrap_or(i64::MAX),
         reverted: i64::try_from(reverted).unwrap_or(i64::MAX),
         failed: i64::try_from(failed).unwrap_or(i64::MAX),
         worked: i64::try_from(worked).unwrap_or(i64::MAX),
@@ -4053,11 +4149,11 @@ fn touching_file_fts(
     let tool_rows = if calls.is_some() {
         Vec::new()
     } else {
-        conn.prepare(
-            "SELECT s.session_id AS sid, m.tools_json AS tools_json \
+        conn.prepare(&format!(
+            "SELECT {WORK_OF} AS sid, m.tools_json AS tools_json \
              FROM messages m JOIN sessions s ON s.id = m.session_fk \
-             WHERE m.tools_json LIKE ?",
-        )?
+             WHERE m.tools_json LIKE ?"
+        ))?
         .query_map([&pattern], |row| {
             Ok((
                 row.get::<_, Option<String>>(0)?.unwrap_or_default(),
@@ -4229,8 +4325,8 @@ fn action_worked_fts(
          WHERE {} GROUP BY s.id",
         where_clauses.join(" AND ")
     );
-    let tool_anchors = match last_tool_calls(conn, needle, project, since_iso)? {
-        Some(anchors) => anchors,
+    let mut places = match last_tool_calls(conn, needle, project, since_iso)? {
+        Some(places) => places,
         None => conn
             .prepare(&tool_sql)?
             .query_map(rusqlite::params_from_iter(params.iter()), |row| {
@@ -4238,17 +4334,6 @@ fn action_worked_fts(
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?,
     };
-
-    // A dict in Python: insertion-ordered, and `d[k] = max(...)` on an existing
-    // key does not move it. A Vec plus a position index reproduces both.
-    let mut anchors: Vec<(i64, i64)> = Vec::new();
-    let mut position: HashMap<i64, usize> = HashMap::new();
-    for (fk, seq) in tool_anchors {
-        position.entry(fk).or_insert_with(|| {
-            anchors.push((fk, seq));
-            anchors.len() - 1
-        });
-    }
 
     // ── content half: FTS-selected sessions → bounded anchor lookup ──
     let content_sids: Vec<String> = hits
@@ -4262,12 +4347,13 @@ fn action_worked_fts(
         .map(|hit| (hit.session_id.clone(), hit.more_matches_in_session))
         .collect();
     let mut more_by_fk: HashMap<i64, i64> = HashMap::new();
+    let sub_agents = SubAgents::of(conn)?;
 
     for chunk in content_sids.chunks(500) {
         let mut clauses = vec![
             // On `messages`' own column, for the reason [`IN_PROJECT`] gives.
             format!(
-                "m.session_fk IN (SELECT id FROM sessions WHERE session_id IN ({}))",
+                "m.session_fk IN (SELECT id FROM sessions WHERE {WORK_OF} IN ({}))",
                 placeholders(chunk.len())
             ),
             "m.content_text LIKE ?".to_string(),
@@ -4282,7 +4368,7 @@ fn action_worked_fts(
             chunk_params.push(rusqlite::types::Value::Text(iso.to_owned()));
         }
         let sql = format!(
-            "SELECT s.id AS sfk, s.session_id AS sid, MAX(m.seq) AS anchor_seq \
+            "SELECT s.id AS sfk, {WORK_OF} AS sid, MAX(m.seq) AS anchor_seq \
              FROM messages m JOIN sessions s ON s.id = m.session_fk \
              WHERE {} GROUP BY s.id",
             clauses.join(" AND ")
@@ -4298,16 +4384,12 @@ fn action_worked_fts(
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (fk, sid, content_anchor) in rows {
-            match position.get(&fk) {
-                Some(index) => anchors[*index].1 = anchors[*index].1.max(content_anchor),
-                None => {
-                    position.insert(fk, anchors.len());
-                    anchors.push((fk, content_anchor.max(-1)));
-                }
-            }
-            more_by_fk.insert(fk, more_by_sid.get(&sid).copied().unwrap_or(0));
+            places.push((fk, content_anchor));
+            let more = more_by_sid.get(&sid).copied().unwrap_or(0);
+            more_by_fk.insert(sub_agents.session(fk), more);
         }
     }
+    let mut anchors = sub_agents.anchors(conn, places)?;
 
     // `--file` narrowing, after both halves are unioned — the reference does it
     // here too, so a file filter never changes which half found a session.
@@ -4489,6 +4571,7 @@ mod tests {
           project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
           session_id TEXT NOT NULL, first_ts TEXT, last_ts TEXT,
           message_count INTEGER NOT NULL DEFAULT 0,
+          agent_role TEXT, spawned_by_session_id TEXT,
           UNIQUE (project_id, session_id));
         CREATE TABLE session_mart (
           session_id TEXT PRIMARY KEY, project_id INTEGER NOT NULL,
@@ -5941,6 +6024,71 @@ mod tests {
         };
         assert_eq!((named("edi", None), named("bash", None)), (1, 0));
         assert_eq!(named("edit", Some("-no-such-project")), 0);
+    }
+
+    /// The work of a sub-agent is found in the session that started it, and what
+    /// the user said there afterwards decides what became of it.
+    #[test]
+    fn the_work_of_a_sub_agent_is_found_in_its_session() {
+        const SESSION: &str = "bbbbbbbb-2222-4222-8222-222222222222";
+        let (_scratch, conn) = seeded();
+        let ids = |found: &[SessionMatch]| -> Vec<String> {
+            found.iter().map(|s| s.session_id.clone()).collect()
+        };
+        let listed = || {
+            let found =
+                find_sessions_in_path(&conn, "/home/dev/alpha", None, 20_i64, None, &budget(0));
+            ids(&found.expect("runs").sessions)
+        };
+        let before = listed();
+        conn.execute_batch(
+            r#"INSERT INTO sessions (id, project_id, session_id, first_ts, last_ts, message_count,
+                                     agent_role, spawned_by_session_id)
+               VALUES (9, 1, 'agent-1', '2026-01-03T09:15:00+00:00', '2026-01-03T09:16:00+00:00', 2,
+                       'sidechain', 'bbbbbbbb-2222-4222-8222-222222222222');
+               INSERT INTO messages_202601
+                 (id, session_fk, seq, timestamp, role, content_text, tools_json, is_sidechain)
+               VALUES
+                 (20, 9, 500, '2026-01-03T09:15:00+00:00', 'user', 'write the flange parser',
+                  '[]', 1),
+                 (21, 9, 900, '2026-01-03T09:16:00+00:00', 'assistant', 'the flange parser is written',
+                  '[{"name": "Write", "input": {"file_path": "/srv/alpha/flange.rs"}}]', 1);"#,
+        )
+        .expect("a sub-agent of the second session");
+        assert_eq!(listed(), before);
+
+        let said = search_past_decisions(&conn, "flange", None, None, 20, &budget(0));
+        let said = said.expect("runs").sessions;
+        assert_eq!(ids(&said), [SESSION]);
+        assert_eq!(said[0].more_matches_in_session, Some(1));
+
+        let worked = ActionWorked::new(None, None, 20, 0.5);
+        let worked = find_sessions_where_action_worked(&conn, "flange", &worked).expect("runs");
+        assert_eq!(ids(&worked), [SESSION]);
+
+        // By the calls a store keeps no record of, then by those it does.
+        let check = || {
+            let file = "/srv/alpha/flange.rs";
+            let risk = file_risk_summary(&conn, file, None, 5).expect("runs");
+            assert_eq!((risk.total_sessions, risk.worked), (1, 1));
+            let mode = outcome::Mode::Write;
+            let found =
+                find_sessions_touching_file_budgeted_mode(&conn, file, 20_i64, mode, &budget(0));
+            assert_eq!(ids(&found.expect("runs").sessions), [SESSION]);
+        };
+        check();
+        conn.execute_batch(
+            "CREATE TABLE message_tool_mart (
+                 id INTEGER PRIMARY KEY, message_id INTEGER, project_id INTEGER,
+                 session_id TEXT, ts TEXT, day TEXT, tool_name TEXT, file_path TEXT,
+                 byte_count INTEGER, call_index INTEGER);
+             INSERT INTO message_tool_mart VALUES
+               (1, 21, 1, 'bbbbbbbb-2222-4222-8222-222222222222', '2026-01-03T09:16:00+00:00',
+                '2026-01-03', 'Write', '/srv/alpha/flange.rs', NULL, 0);
+             UPDATE messages_202601 SET tools_json = '[]' WHERE id = 21;",
+        )
+        .expect("the recorded call");
+        check();
     }
 
     /// The scope has to reach the monthly tables. Tested on the joined project

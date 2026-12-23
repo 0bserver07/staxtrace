@@ -15,6 +15,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use serde_json::{Map, Value, json};
 use stax_core::lexical::LexicalIndex;
 use stax_core::queries::{self, SessionMatch, outcome, pyjson, pytime, rank};
+use stax_core::subagent::LISTED;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -823,10 +824,12 @@ fn recent_sessions(conn: &Connection, args: &Args<'_>) -> Result<Value, String> 
     rows(
         conn,
         "sessions",
-        "SELECT s.session_id, p.slug, p.provider, s.first_ts, s.last_ts, s.message_count \
-         FROM sessions s JOIN projects p ON p.id = s.project_id \
-         WHERE ?1 IS NULL OR s.project_id = ?1 \
-         ORDER BY s.last_ts DESC LIMIT ?2",
+        &format!(
+            "SELECT s.session_id, p.slug, p.provider, s.first_ts, s.last_ts, s.message_count \
+             FROM sessions s JOIN projects p ON p.id = s.project_id \
+             WHERE (?1 IS NULL OR s.project_id = ?1) AND {LISTED} \
+             ORDER BY s.last_ts DESC LIMIT ?2"
+        ),
         params![project, args.number("limit", 10, 25)],
     )
 }

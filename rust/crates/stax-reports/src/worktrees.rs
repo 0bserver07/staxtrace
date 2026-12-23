@@ -69,6 +69,7 @@ use std::time::Duration;
 use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value};
+use stax_core::subagent::LISTED;
 use stax_etl::stats::aggregator::{jf, round_py};
 
 // ── tunables (the module's `# ── tunables` block) ────────────────────────────
@@ -502,7 +503,7 @@ fn rollup_inner(conn: &Connection, slug: &str) -> rusqlite::Result<(i64, f64)> {
 
     let sessions: i64 = conn
         .query_row(
-            &format!("SELECT COUNT(*) FROM sessions WHERE project_id IN ({holes})"),
+            &format!("SELECT COUNT(*) FROM sessions s WHERE project_id IN ({holes}) AND {LISTED}"),
             rusqlite::params_from_iter(ids.iter()),
             |row| row.get::<_, Option<i64>>(0),
         )?
@@ -796,9 +797,10 @@ fn candidate_roots_from_store(conn: &Connection) -> Vec<String> {
 }
 
 fn recent_session_fks(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
-    let mut stmt = conn.prepare(
-        "SELECT id FROM sessions ORDER BY COALESCE(last_ts, first_ts) DESC, id DESC LIMIT ?",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id FROM sessions s WHERE {LISTED} \
+         ORDER BY COALESCE(last_ts, first_ts) DESC, id DESC LIMIT ?"
+    ))?;
     let rows = stmt.query_map([MAX_SESSIONS_SCANNED], |row| row.get::<_, i64>(0))?;
     rows.collect()
 }
@@ -1731,18 +1733,22 @@ mod tests {
         conn.execute_batch(
             r#"CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT, worktree_of TEXT);
               CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER,
-                                     first_ts TEXT, last_ts TEXT);
+                                     first_ts TEXT, last_ts TEXT, agent_role TEXT,
+                                     message_count INTEGER);
               CREATE TABLE messages (id INTEGER PRIMARY KEY, session_fk INTEGER,
                                      seq INTEGER, raw_json TEXT);
               INSERT INTO projects (id, slug, worktree_of) VALUES
                   (1, '-repo', NULL),
                   (2, '-repo--worktrees-w', NULL),
                   (3, '-repo--claude-worktrees-x', '-repo');
-              INSERT INTO sessions (id, project_id, first_ts, last_ts) VALUES
-                  (10, 1, '2026-01-01T00:00:00Z', '2026-01-05T00:00:00Z'),
-                  (11, 2, '2026-01-02T00:00:00Z', NULL),
-                  (12, 2, '2026-01-03T00:00:00Z', '2026-01-09T00:00:00Z');
+              INSERT INTO sessions (id, project_id, first_ts, last_ts, message_count) VALUES
+                  (10, 1, '2026-01-01T00:00:00Z', '2026-01-05T00:00:00Z', 2),
+                  (11, 2, '2026-01-02T00:00:00Z', NULL, 1),
+                  (12, 2, '2026-01-03T00:00:00Z', '2026-01-09T00:00:00Z', 1);
+              INSERT INTO sessions VALUES (13, 2, '2026-01-03T00:00:00Z',
+                                           '2026-01-10T00:00:00Z', 'sidechain', 1);
               INSERT INTO messages (session_fk, seq, raw_json) VALUES
+                  (13, 1, '{"cwd": "/of-a-sub-agent"}'),
                   (10, 1, '{"cwd": ""}'),
                   (10, 2, '{"cwd": "/repo"}'),
                   (11, 1, '{"nope": 1}'),
@@ -2031,7 +2037,8 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT, worktree_of TEXT);
              CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER,
-                                    first_ts TEXT, last_ts TEXT);
+                                    first_ts TEXT, last_ts TEXT, agent_role TEXT,
+                                     message_count INTEGER);
              CREATE TABLE messages (id INTEGER PRIMARY KEY, session_fk INTEGER,
                                     seq INTEGER, raw_json TEXT);",
         )

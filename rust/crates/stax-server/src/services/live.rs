@@ -79,6 +79,7 @@
 use rusqlite::Connection;
 use serde_json::{Map, Value};
 use stax_core::queries::pytime;
+use stax_core::subagent::WORK_OF;
 use stax_etl::stats::pydatetime::{self, PyDateTime};
 
 use crate::services::mart_queries::table_exists;
@@ -680,14 +681,16 @@ pub fn latency_samples(
         for id in &session_ids {
             params.push(rusqlite::types::Value::Text(id.clone()));
         }
-        format!("SELECT id FROM sessions WHERE session_id IN ({placeholders})")
+        // What a sub-agent called is on record for the session that started it.
+        format!("SELECT id FROM sessions WHERE {WORK_OF} IN ({placeholders})")
     } else {
         // Pathological window: keep the session filter in SQL as an
         // uncorrelated subquery over the mart — still evaluated once.
         params.push(rusqlite::types::Value::Text(cutoff.clone()));
-        "SELECT id FROM sessions WHERE session_id IN \
-         (SELECT session_id FROM message_tool_mart WHERE ts >= ?)"
-            .to_owned()
+        format!(
+            "SELECT id FROM sessions WHERE {WORK_OF} IN \
+             (SELECT session_id FROM message_tool_mart WHERE ts >= ?)"
+        )
     };
     params.push(rusqlite::types::Value::Integer(min_id));
 
@@ -858,7 +861,8 @@ mod tests {
           display_name TEXT NOT NULL);
         CREATE TABLE sessions (
           id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL,
-          session_id TEXT NOT NULL, UNIQUE (project_id, session_id));
+          session_id TEXT NOT NULL, agent_role TEXT, spawned_by_session_id TEXT,
+          UNIQUE (project_id, session_id));
         CREATE TABLE usage_events (
           id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL,
           session_id TEXT NOT NULL, ts TEXT NOT NULL, day TEXT NOT NULL,
@@ -907,7 +911,8 @@ mod tests {
         conn.execute_batch(
             "
             INSERT INTO projects VALUES (1, 'claude', 'demo', 'Demo');
-            INSERT INTO sessions VALUES (1, 1, 's-one'), (2, 1, 's-two');
+            INSERT INTO sessions (id, project_id, session_id)
+              VALUES (1, 1, 's-one'), (2, 1, 's-two');
 
             -- s-one lives in 202607, s-two in 202606: two partitions in play.
             INSERT INTO messages_202607 VALUES
@@ -1427,7 +1432,7 @@ mod tests {
         seed(&conn);
         // Clock skew: seq 1 lands BEFORE seq 0 in wall-clock terms.
         conn.execute_batch(
-            "INSERT INTO sessions VALUES (3, 1, 's-skew');
+            "INSERT INTO sessions (id, project_id, session_id) VALUES (3, 1, 's-skew');
              INSERT INTO messages_202607 VALUES
                (30, 3, 0, '2026-07-30T10:00:05+00:00', 'assistant'),
                (31, 3, 1, '2026-07-30T10:00:00+00:00', 'user');

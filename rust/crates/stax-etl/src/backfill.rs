@@ -121,7 +121,8 @@ pub mod testdb {
             id INTEGER PRIMARY KEY, provider TEXT NOT NULL, slug TEXT NOT NULL,
             display_name TEXT NOT NULL, UNIQUE (provider, slug));
         CREATE TABLE sessions (
-            id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, session_id TEXT NOT NULL);
+            id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, session_id TEXT NOT NULL,
+            agent_role TEXT, spawned_by_session_id TEXT);
         CREATE TABLE messages (
             id INTEGER PRIMARY KEY, session_fk INTEGER NOT NULL, seq INTEGER NOT NULL,
             timestamp TEXT, role TEXT, model TEXT,
@@ -142,7 +143,7 @@ pub mod testdb {
             reasoning_tokens INTEGER NOT NULL DEFAULT 0,
             cost_usd REAL NOT NULL DEFAULT 0.0,
             cost_source TEXT NOT NULL DEFAULT 'rate_card',
-            raw_extras TEXT, reply_id TEXT,
+            raw_extras TEXT, reply_id TEXT, agent TEXT,
             calls INTEGER NOT NULL DEFAULT 1);
         CREATE UNIQUE INDEX uniq_events_msg ON usage_events(source_message_fk);
         CREATE TABLE daily_mart (
@@ -202,12 +203,6 @@ pub mod testdb {
             calls_total INTEGER NOT NULL DEFAULT 0, cache_read INTEGER NOT NULL DEFAULT 0,
             cache_create INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (day, project_id, provider, tool_name));
-        CREATE TABLE command_mart (
-            day TEXT NOT NULL, project_id INTEGER NOT NULL, command_name TEXT NOT NULL,
-            event_count INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0.0,
-            tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
-            session_count INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (day, project_id, command_name));
         CREATE TABLE command_day_mart (
             day TEXT NOT NULL, project_id INTEGER NOT NULL,
             command_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, project_id));

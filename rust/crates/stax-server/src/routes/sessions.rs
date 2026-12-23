@@ -8,11 +8,10 @@
 //!
 //! # `/api/jsonl-files`
 //!
-//! The Sessions tab's index. Its shape is three grouped queries, not an N+1: one
-//! `GROUP BY session_fk` aggregate, one `ROW_NUMBER()` window for titles, and the
-//! tokens and cost of each session's `usage_events`. The first two drive off
-//! `session_fk IN (SELECT id FROM sessions WHERE project_id IN (…))` — §6b's
-//! list-subquery shape, transliterated rather than "simplified", because
+//! The Sessions tab's index: one query counts the messages of every session, one
+//! adds up the tokens and cost of its `usage_events`, and a title is looked up
+//! for each. The first drives off
+//! `session_fk IN (SELECT id FROM sessions WHERE project_id IN (…))`, because
 //! `messages` is a UNION-ALL view over monthly partitions and only that shape
 //! lets each arm seek its `(session_fk, seq)` index.
 //!
@@ -54,6 +53,7 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use rusqlite::Connection;
 use serde_json::{Map, Value};
+use stax_core::subagent::LISTED;
 use stax_etl::stats::aggregator::round_py;
 use stax_etl::stats::line::line;
 use stax_etl::stats::pydatetime::{PyDateTime, parse_ts};
@@ -65,6 +65,7 @@ use crate::json::{
 use crate::pyops::{char_prefix, path_name};
 use crate::qs::Query;
 use crate::services::session_compare::{self, CompareError};
+use crate::services::titles::session_title;
 use crate::state::AppState;
 
 /// `title_text[:150]` — a CPython `str` slice, so 150 **code points**.
@@ -132,7 +133,7 @@ fn list_sessions(conn: &Connection, project_ids: &[i64]) -> rusqlite::Result<Vec
     }
     let sql = format!(
         "SELECT id, project_id, session_id, first_ts, last_ts, message_count \
-         FROM sessions WHERE project_id IN ({}) ORDER BY last_ts DESC",
+         FROM sessions s WHERE project_id IN ({}) AND {LISTED} ORDER BY last_ts DESC",
         placeholders(project_ids.len())
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -173,7 +174,7 @@ fn placeholders(count: usize) -> String {
 /// `(session_fk, seq)` index. Port the shape.
 fn session_fk_subquery(project_count: usize) -> String {
     format!(
-        "session_fk IN (SELECT id FROM sessions WHERE project_id IN ({}))",
+        "session_fk IN (SELECT id FROM sessions s WHERE project_id IN ({}) AND {LISTED})",
         placeholders(project_count)
     )
 }
@@ -231,51 +232,6 @@ fn bulk_session_aggregates(
     for row in rows {
         let (fk, aggregate) = row?;
         out.insert(fk, aggregate);
-    }
-    Ok(out)
-}
-
-/// `_bulk_session_titles` — the first non-empty user message per session.
-///
-/// The Codex-framing exclusions mirror the adapter's
-/// `INTERNAL_USER_PREFIXES`: newer ingests never store those rows, but a store
-/// carrying pre-fix history still has them, and a title reading
-/// `<codex_internal_context source="goal">Continue working toward…` on every
-/// fleet session is the bug this closes. Display-layer only — the rows stay.
-fn bulk_session_titles(
-    conn: &Connection,
-    project_ids: &[i64],
-) -> rusqlite::Result<HashMap<i64, String>> {
-    if project_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let sql = format!(
-        "SELECT session_fk, content_text FROM (\
-         SELECT session_fk, content_text, \
-         ROW_NUMBER() OVER (PARTITION BY session_fk ORDER BY seq) AS rn \
-         FROM messages \
-         WHERE {} \
-         AND role = 'user' AND content_text IS NOT NULL AND content_text != '' \
-         AND content_text NOT LIKE '<codex_internal_context%' \
-         AND content_text NOT LIKE '<environment_context>%' \
-         AND content_text NOT LIKE '<user_instructions>%' \
-         AND content_text NOT LIKE '<turn_context>%' \
-         AND content_text NOT LIKE '# AGENTS.md instructions%' \
-         ) WHERE rn = 1",
-        session_fk_subquery(project_ids.len())
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let params: Vec<&dyn rusqlite::ToSql> = project_ids
-        .iter()
-        .map(|id| id as &dyn rusqlite::ToSql)
-        .collect();
-    let rows = stmt.query_map(params.as_slice(), |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-    })?;
-    let mut out = HashMap::new();
-    for row in rows {
-        let (fk, title) = row?;
-        out.insert(fk, title);
     }
     Ok(out)
 }
@@ -410,7 +366,6 @@ fn jsonl_files_payload(
 
     let sessions = list_sessions(&conn, &project_ids)?;
     let aggregates = bulk_session_aggregates(&conn, &project_ids)?;
-    let titles = bulk_session_titles(&conn, &project_ids)?;
     let usage = bulk_session_usage(&conn, &project_ids)?;
 
     let mut files: Vec<(f64, Value)> = Vec::with_capacity(sessions.len());
@@ -418,12 +373,7 @@ fn jsonl_files_payload(
         // A session row with zero message rows takes the all-zero shape the
         // old per-session `get_session_stats` returned.
         let aggregate = aggregates.get(&session.id).cloned().unwrap_or_default();
-        let title = titles
-            .get(&session.id)
-            // `title_text[:150] if title_text else None` — an empty title is
-            // falsy, so it becomes `null`, not `""`.
-            .filter(|text| !text.is_empty())
-            .map(|text| char_prefix(text, TITLE_CHARS));
+        let title = session_title(&conn, session.id)?.map(|text| char_prefix(&text, TITLE_CHARS));
 
         let usage = usage
             .get(&(session.project_id, session.session_id.clone()))
@@ -439,10 +389,6 @@ fn jsonl_files_payload(
         obj.insert(
             "path".to_owned(),
             Value::from(format!("{}.jsonl", session.session_id)),
-        );
-        obj.insert(
-            "is_subagent".to_owned(),
-            Value::Bool(session.session_id.starts_with("agent-")),
         );
         obj.insert("created".to_owned(), Value::from(created));
         obj.insert(
@@ -927,7 +873,10 @@ fn elide_inner(node: &mut Value, parent_key: Option<&str>) {
             // short ASCII string, so re-walking it could not match anyway.
             let stub = match map.get("data") {
                 Some(Value::String(data))
-                    if !data.is_empty() && is_base64_media(map, parent_key) =>
+                    // Of a sub-agent's pictures only such a stub is stored.
+                    if !data.is_empty()
+                        && !data.starts_with("<elided: ")
+                        && is_base64_media(map, parent_key) =>
                 {
                     Some(media_stub(map, data.chars().count()))
                 }
@@ -1025,7 +974,9 @@ mod tests {
         // Not a join predicate. §6b measured 912ms vs 9ms on the difference.
         assert_eq!(
             session_fk_subquery(2),
-            "session_fk IN (SELECT id FROM sessions WHERE project_id IN (?,?))"
+            format!(
+                "session_fk IN (SELECT id FROM sessions s WHERE project_id IN (?,?) AND {LISTED})"
+            )
         );
     }
 
@@ -1219,7 +1170,8 @@ mod compare_tests {
                  path TEXT, display_name TEXT, first_seen TEXT, last_modified TEXT);
              CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, \
                  session_id TEXT NOT NULL, first_ts TEXT, last_ts TEXT, \
-                 message_count INTEGER NOT NULL DEFAULT 0);
+                 message_count INTEGER NOT NULL DEFAULT 0, \
+                 agent_role TEXT, spawned_by_session_id TEXT);
              CREATE TABLE messages (id INTEGER PRIMARY KEY, session_fk INTEGER NOT NULL, \
                  seq INTEGER NOT NULL, timestamp TEXT, raw_json TEXT);
              CREATE TABLE usage_events (source_message_fk INTEGER UNIQUE, model TEXT, \

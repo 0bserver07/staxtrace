@@ -471,22 +471,26 @@ fn refresh_search_index(conn: &Connection, path: Option<&std::path::Path>) {
     }
 }
 
-/// What a store can need after an upgrade: messages an earlier build stored
-/// twice, summaries one counted twice, events priced from an earlier price table,
-/// and prompts one took for replies. A store that needs none of it pays for one
-/// look, so once per start is enough.
-fn put_right(
-    conn: &Connection,
-    ctx: &NormalizeContext,
-    now: &str,
-    search_index: Option<&std::path::Path>,
-    stop: &AtomicBool,
-) {
+/// Remove the messages that an earlier build stored twice.
+fn remove_copies(conn: &Connection, search_index: Option<&std::path::Path>, stop: &AtomicBool) {
     let keep_going = || !stop.load(Ordering::SeqCst);
     match super::request_copies::remove(conn, search_index, &keep_going) {
         Ok(0) => {}
         Ok(n) => eprintln!("  store: {n} messages were second copies, removed"),
         Err(err) => eprintln!("  store: could not remove second copies: {err:#}"),
+    }
+}
+
+/// What a store can need after an upgrade: replies and summaries an earlier
+/// build counted twice, events priced from an earlier price table, and prompts
+/// one took for replies. A store that needs none of it pays for one look, so
+/// once per start is enough.
+fn put_right(conn: &Connection, ctx: &NormalizeContext, now: &str, stop: &AtomicBool) {
+    let keep_going = || !stop.load(Ordering::SeqCst);
+    match super::sub_agents::adopt(conn) {
+        Ok(0) => {}
+        Ok(n) => eprintln!("  store: {n} sub-agents now belong to the session that started them"),
+        Err(err) => eprintln!("  store: could not assign sub-agents to sessions: {err:#}"),
     }
     match crate::replies::recount(conn, ctx, now, &keep_going) {
         Ok(done) if done.events > 0 => eprintln!(
@@ -651,15 +655,17 @@ where
             if config.catch_up
                 && let Ok(conn) = conn_factory()
             {
+                let search_index = config.search_index.as_deref();
+                // Before anything is read, which can then have the room.
+                remove_copies(&conn, search_index, &stop_clone);
                 match catch_up(&conn, &adapters, &ctx, clock.as_ref()) {
                     Ok(report) if report.messages_added() > 0 => on_cycle(&report),
                     Ok(_) => {}
                     // "never crash the daemon": watching goes on without it.
                     Err(err) => eprintln!("  watcher: catch-up failed: {err}"),
                 }
-                let search_index = config.search_index.as_deref();
                 refresh_search_index(&conn, search_index);
-                put_right(&conn, &ctx, &clock.iso_utc(), search_index, &stop_clone);
+                put_right(&conn, &ctx, &clock.iso_utc(), &stop_clone);
             }
             while !stop_clone.load(Ordering::SeqCst) {
                 match rx.recv_timeout(config.poll_interval) {

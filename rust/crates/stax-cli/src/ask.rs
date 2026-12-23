@@ -259,13 +259,15 @@ mod tests {
                  id INTEGER PRIMARY KEY, provider TEXT, slug TEXT, path TEXT);
              CREATE TABLE sessions (
                  id INTEGER PRIMARY KEY, session_id TEXT, project_id INTEGER,
-                 first_ts TEXT, last_ts TEXT, message_count INTEGER);
+                 first_ts TEXT, last_ts TEXT, message_count INTEGER,
+                 agent_role TEXT, spawned_by_session_id TEXT);
              CREATE TABLE messages (
                  id INTEGER PRIMARY KEY, session_fk INTEGER, timestamp TEXT,
                  content_text TEXT);
              CREATE TABLE session_mart (session_id TEXT, cost_usd REAL);
              INSERT INTO projects VALUES (1, 'claude', '-home-dev-alpha', '/home/dev/alpha');
-             INSERT INTO sessions VALUES
+             INSERT INTO sessions (id, session_id, project_id, first_ts, last_ts, message_count)
+             VALUES
                  (1, 'aaaaaaaa-1111-4111-8111-111111111111', 1,
                   '2026-01-02T09:00:00+00:00', '2026-01-02T10:00:00+00:00', 6),
                  (2, 'bbbbbbbb-2222-4222-8222-222222222222', 1,

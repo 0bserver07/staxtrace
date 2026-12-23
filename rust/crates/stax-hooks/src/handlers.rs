@@ -549,58 +549,29 @@ fn session_totals(session_id: Option<&Value>, env: &HookEnv) -> Value {
     }
 }
 
-/// Every time a session stops. The session is named on `messages`' own column:
-/// that is a view over monthly tables, and joined to `sessions` instead, SQLite
-/// reads the whole store before it looks at which session was asked for (33 s on
-/// 1.5M messages, 0.01 like this).
+/// What the store has about one session, with the work of its sub-agents.
 const SESSION_TOTALS_SQL: &str = "
-    SELECT COUNT(*),
-           COALESCE(SUM(input_tokens), 0),
-           COALESCE(SUM(output_tokens), 0),
-           COALESCE(SUM(cache_read_tokens), 0),
-           COALESCE(SUM(cache_create_tokens), 0)
-      FROM messages
-     WHERE session_fk IN (SELECT id FROM sessions WHERE session_id = ?)";
+    SELECT message_count, input_tokens, output_tokens, cache_read, cache_create, cost_usd
+      FROM session_mart
+     WHERE session_id = ?";
 
 fn session_totals_inner(session_id: &str, env: &HookEnv) -> anyhow::Result<Value> {
     // `db.connect` — read-WRITE, like the reference (DIV-201). The totals query
     // itself is a read, but the reference reaches it through the same
     // connect-and-WAL helper the writer uses.
     let conn = open_store(env)?;
-    let row = conn.query_row(SESSION_TOTALS_SQL, [session_id], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, i64>(4)?,
-        ))
+    let totals = conn.query_row(SESSION_TOTALS_SQL, [session_id], |row| {
+        Ok(vec![
+            ("available".to_string(), Value::Bool(true)),
+            ("message_count".to_string(), Value::Int(row.get(0)?)),
+            ("input_tokens".to_string(), Value::Int(row.get(1)?)),
+            ("output_tokens".to_string(), Value::Int(row.get(2)?)),
+            ("cache_read_tokens".to_string(), Value::Int(row.get(3)?)),
+            ("cache_create_tokens".to_string(), Value::Int(row.get(4)?)),
+            ("cost_usd".to_string(), Value::Float(row.get(5)?)),
+        ])
     })?;
-
-    let mut totals = vec![
-        ("available".to_string(), Value::Bool(true)),
-        ("message_count".to_string(), Value::Int(row.0)),
-        ("input_tokens".to_string(), Value::Int(row.1)),
-        ("output_tokens".to_string(), Value::Int(row.2)),
-        ("cache_read_tokens".to_string(), Value::Int(row.3)),
-        ("cache_create_tokens".to_string(), Value::Int(row.4)),
-    ];
-    if let Some(cost) = session_cost(&conn, session_id) {
-        totals.push(("cost_usd".to_string(), Value::Float(cost)));
-    }
     Ok(Value::Object(totals))
-}
-
-/// `handlers._session_cost` — `session_mart.cost_usd`, or `None` when the mart
-/// does not exist yet or has no row.
-fn session_cost(conn: &Connection, session_id: &str) -> Option<f64> {
-    conn.query_row(
-        "SELECT cost_usd FROM session_mart WHERE session_id = ?",
-        [session_id],
-        |row| row.get::<_, Option<f64>>(0),
-    )
-    .ok()
-    .flatten()
 }
 
 // ── write path ──────────────────────────────────────────────────────────────
@@ -743,46 +714,39 @@ mod tests {
         )
     }
 
-    /// See [`SESSION_TOTALS_SQL`]: a stop must not read the store's whole history.
     #[test]
-    fn session_totals_seek_one_session_in_every_month() {
-        let conn = Connection::open_in_memory().unwrap();
-        for month in ["messages_202601", "messages_202602"] {
-            conn.execute_batch(&format!(
-                "CREATE TABLE {month} (id INTEGER PRIMARY KEY, session_fk INTEGER, seq INTEGER,
-                     input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
-                     cache_create_tokens INTEGER, UNIQUE (session_fk, seq));
-                 INSERT INTO {month} (session_fk, seq, input_tokens, output_tokens)
-                     VALUES (1, 0, 10, 1), (2, 0, 999, 9);"
-            ))
-            .unwrap();
-        }
+    fn a_stop_records_what_the_store_has_of_the_session() {
+        let folder = std::env::temp_dir().join(format!("stax-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let env = HookEnv {
+            store_path: folder.join("store.db"),
+            ..env()
+        };
+        let conn = Connection::open(&env.store_path).unwrap();
         conn.execute_batch(
-            "CREATE VIEW messages AS SELECT * FROM messages_202601
-                 UNION ALL SELECT * FROM messages_202602;
-             CREATE TABLE sessions (id INTEGER PRIMARY KEY, session_id TEXT);
-             INSERT INTO sessions VALUES (1, 'mine'), (2, 'other');",
+            "CREATE TABLE session_mart (session_id TEXT PRIMARY KEY, message_count INTEGER,
+                 input_tokens INTEGER, output_tokens INTEGER, cache_read INTEGER,
+                 cache_create INTEGER, cost_usd REAL);
+             INSERT INTO session_mart VALUES ('mine', 2, 20, 3, 400, 50, 0.5);",
         )
         .unwrap();
+        let totals = |id: &str| session_totals(Some(&Value::Str(id.into())), &env);
+        let (mine, other) = (totals("mine"), totals("other"));
+        std::fs::remove_dir_all(&folder).unwrap();
 
-        let totals: (i64, i64, i64) = conn
-            .query_row(SESSION_TOTALS_SQL, ["mine"], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .unwrap();
-        assert_eq!(totals, (2, 20, 2), "both months, and only this session");
-
-        let plan: Vec<String> = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {SESSION_TOTALS_SQL}"))
-            .unwrap()
-            .query_map(["mine"], |row| row.get(3))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        assert!(
-            !plan.iter().any(|line| line.starts_with("SCAN messages_")),
-            "{plan:#?}"
+        assert_eq!(
+            mine,
+            obj(&[
+                ("available", Value::Bool(true)),
+                ("message_count", Value::Int(2)),
+                ("input_tokens", Value::Int(20)),
+                ("output_tokens", Value::Int(3)),
+                ("cache_read_tokens", Value::Int(400)),
+                ("cache_create_tokens", Value::Int(50)),
+                ("cost_usd", Value::Float(0.5)),
+            ])
         );
+        assert_eq!(other, obj(&[("available", Value::Bool(false))]));
     }
 
     #[test]

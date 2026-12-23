@@ -375,6 +375,7 @@ pub fn search_past_decisions_unbudgeted(
     }
     let needle = query.trim();
     let since_iso = pytime::parse_since(since)?;
+    let agents = queries::SubAgents::of(conn)?;
 
     let mut sql = String::from(
         "SELECT m.id AS mid, m.session_fk AS sfk, s.session_id AS sid, \
@@ -400,7 +401,7 @@ pub fn search_past_decisions_unbudgeted(
     let hit_rows = stmt
         .query_map(rusqlite::params_from_iter(params.iter()), |row| {
             Ok((
-                row.get::<_, i64>(1)?,
+                agents.session(row.get(1)?),
                 row.get::<_, Option<String>>(2)?.unwrap_or_default(),
                 row.get::<_, Option<String>>(3)?,
             ))

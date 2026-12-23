@@ -39,6 +39,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use rusqlite::Connection;
 use serde_json::{Map, Value};
+use stax_core::subagent::LISTED;
 // Python's `round(x, n)` — correct decimal rounding, ties to even, via CPython's
 // `_Py_dg_dtoa`. One home, in the crate that owns the CPython numerics; this
 // file used to carry a private copy.
@@ -273,7 +274,9 @@ fn get_project(conn: &Connection, slug: &str) -> rusqlite::Result<Option<Project
 
 /// `queries.bulk_session_counts` — one GROUP BY over `sessions`, never `messages`.
 fn bulk_session_counts(conn: &Connection) -> rusqlite::Result<HashMap<i64, i64>> {
-    let mut stmt = conn.prepare("SELECT project_id, COUNT(*) FROM sessions GROUP BY project_id")?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT project_id, COUNT(*) FROM sessions s WHERE {LISTED} GROUP BY project_id"
+    ))?;
     let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
     rows.collect()
 }
@@ -571,15 +574,15 @@ fn error_projects(message: &str) -> JsonBody {
 async fn get_providers(State(state): State<AppState>) -> JsonBody {
     let rows = tokio::task::spawn_blocking(move || {
         let conn = state.connect()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT projects.provider AS provider, \
                     COUNT(DISTINCT projects.id) AS project_count, \
-                    COUNT(DISTINCT sessions.id) AS session_count \
+                    COUNT(DISTINCT s.id) AS session_count \
              FROM projects \
-             LEFT JOIN sessions ON sessions.project_id = projects.id \
+             LEFT JOIN sessions s ON s.project_id = projects.id AND {LISTED} \
              GROUP BY projects.provider \
-             ORDER BY project_count DESC",
-        )?;
+             ORDER BY project_count DESC"
+        ))?;
         let rows: Vec<(Option<String>, i64, i64)> = stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;

@@ -13,7 +13,6 @@
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::marts::command::{NO_PROMPT, find_command_for};
 use crate::marts::tool::parse_tool_names;
 use crate::marts::watermark::get_watermark;
 use crate::normalize::NormalizeContext;
@@ -53,12 +52,11 @@ struct Outdated {
     cost_source: &'static str,
 }
 
-/// An [`Outdated`] event with the two attributions that live in `messages`
-/// rather than on the event.
+/// An [`Outdated`] event with the tools its reply called, which are in
+/// `messages` rather than on the event.
 struct Attributed {
     event: Outdated,
     tools: Vec<String>,
-    command: String,
 }
 
 /// Give every stored event the price and label `ctx` has for it.
@@ -164,17 +162,8 @@ fn if_outdated(ctx: &NormalizeContext, row: &Row<'_>) -> Result<Option<Outdated>
     }))
 }
 
-/// The tool and command marts split an event by what its reply and its message
-/// hold.
+/// The tool mart splits an event by what its reply called.
 fn attribute(conn: &Connection, event: Outdated) -> Result<Attributed> {
-    let position: Option<(i64, i64)> = conn
-        .prepare_cached("SELECT session_fk, seq FROM messages WHERE id = ?")?
-        .query_row([event.message_id], |row| Ok((row.get(0)?, row.get(1)?)))
-        .optional()?;
-    let command = match position {
-        Some((session_fk, seq)) => find_command_for(conn, session_fk, seq)?,
-        None => NO_PROMPT.to_owned(),
-    };
     let mut tools: Vec<String> = Vec::new();
     for message in messages_of(conn, &event)? {
         let called: Option<Option<String>> = conn
@@ -187,11 +176,7 @@ fn attribute(conn: &Connection, event: Outdated) -> Result<Attributed> {
             }
         }
     }
-    Ok(Attributed {
-        event,
-        tools,
-        command,
-    })
+    Ok(Attributed { event, tools })
 }
 
 /// The messages whose tools `tool_mart` splits this event over: all of its
@@ -224,7 +209,6 @@ fn write_chunk(conn: &Connection, rows: &[Attributed]) -> Result<RepriceReport> 
         let provider_day_to = get_watermark(&tx, "provider_day")?;
         let model_day_to = get_watermark(&tx, "model_day")?;
         let tool_to = get_watermark(&tx, "tool")?;
-        let command_to = get_watermark(&tx, "command")?;
 
         let mut stamp = tx.prepare_cached(
             "UPDATE usage_events SET cost_usd = ?, cost_source = ? \
@@ -250,10 +234,6 @@ fn write_chunk(conn: &Connection, rows: &[Attributed]) -> Result<RepriceReport> 
         let mut tool = tx.prepare_cached(
             "UPDATE tool_mart SET cost_usd = cost_usd + ? \
               WHERE day = ? AND project_id = ? AND provider = ? AND tool_name = ?",
-        )?;
-        let mut command = tx.prepare_cached(
-            "UPDATE command_mart SET cost_usd = cost_usd + ? \
-              WHERE day = ? AND project_id = ? AND command_name = ?",
         )?;
 
         for row in rows {
@@ -301,9 +281,6 @@ fn write_chunk(conn: &Connection, rows: &[Attributed]) -> Result<RepriceReport> 
                 for name in &row.tools {
                     tool.execute(params![share, e.day, e.project_id, e.provider, name])?;
                 }
-            }
-            if e.id <= command_to {
-                command.execute(params![added, e.day, e.project_id, row.command])?;
             }
         }
     }
@@ -409,7 +386,6 @@ mod tests {
             "SELECT 'provider_day', day, provider, '', '', cost_usd FROM provider_day_mart",
             "SELECT 'model_day', day, model, speed, '', cost_usd FROM model_day_mart",
             "SELECT 'tool', day, project_id, provider, tool_name, cost_usd FROM tool_mart",
-            "SELECT 'command', day, project_id, command_name, '', cost_usd FROM command_mart",
         ] {
             let mut stmt = conn.prepare(sql).expect("prepare");
             let rows = stmt

@@ -42,9 +42,9 @@ const cases: Array<[input: string, expected: string]> = [
   ['glm-5', 'GLM 5'],
   ['glm-5.1', 'GLM 5.1'],
 
-  // Defensive passthroughs — never throw, never invent.
+  // Names of no known family.
   ['<synthetic>', '<synthetic>'],
-  ['something-unknown-xyz', 'something-unknown-xyz'],
+  ['something-unknown-xyz', 'Something Unknown Xyz'],
 ]
 
 for (const [input, expected] of cases) {

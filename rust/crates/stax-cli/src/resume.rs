@@ -49,6 +49,7 @@ use stax_core::queries::paths;
 use stax_core::queries::pyint::PyInt;
 use stax_core::settings;
 use stax_core::store::Store;
+use stax_core::subagent::LISTED;
 use stax_memory::{ProviderBlock, ResumeEnvelope, ResumeSession, ResumeTemplate};
 
 // ── the command surface ──────────────────────────────────────────────────────
@@ -328,17 +329,10 @@ pub fn resume_candidates(
     let placeholders = std::iter::repeat_n("?", matched.len())
         .collect::<Vec<_>>()
         .join(",");
-    // Byte-for-byte `discovery.py:781`'s concatenated literal — the SQL text is
-    // what the planner keys on, so the shape ports verbatim (§6b). The
-    // `, s.session_id` tiebreaker is part of that literal as of desk ruling 1
-    // (DIV-021, 2026-07-31): it landed in Python first, and the port follows.
     let sql = format!(
-        "{}{}{}{}{}",
-        "SELECT s.project_id, s.session_id, s.first_ts, s.last_ts,",
-        "       s.message_count",
-        "  FROM sessions s",
-        format_args!(" WHERE s.project_id IN ({placeholders})"),
-        " ORDER BY s.last_ts DESC, s.session_id",
+        "SELECT s.project_id, s.session_id, s.first_ts, s.last_ts, s.message_count \
+         FROM sessions s WHERE s.project_id IN ({placeholders}) AND {LISTED} \
+         ORDER BY s.last_ts DESC, s.session_id"
     );
     let cap = limit_per_provider.max(1);
     let mut sessions = conn.prepare(&sql)?;
@@ -789,7 +783,7 @@ mod tests {
                id INTEGER PRIMARY KEY,
                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                session_id TEXT NOT NULL, first_ts TEXT, last_ts TEXT,
-               message_count INTEGER NOT NULL DEFAULT 0,
+               message_count INTEGER NOT NULL DEFAULT 0, agent_role TEXT,
                UNIQUE (project_id, session_id));",
         )
         .expect("the fixture schema");
@@ -809,6 +803,13 @@ mod tests {
                 )
                 .expect("inserting a session");
             }
+            // One of its sub-agents is no session to resume.
+            conn.execute(
+                "INSERT INTO sessions (project_id, session_id, last_ts, agent_role)
+                 VALUES (?, 'agent-1', '2099-01-01T00:00:00+00:00', 'sidechain')",
+                [pid],
+            )
+            .expect("inserting a sub-agent");
         }
     }
 

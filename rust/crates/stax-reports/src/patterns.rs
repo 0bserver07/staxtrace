@@ -71,6 +71,7 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::Connection;
 use serde_json::{Map, Value};
+use stax_core::subagent::{LISTED, WORK_OF};
 use stax_etl::stats::aggregator::round_py;
 use stax_etl::stats::classifier::{INTERRUPT_API, INTERRUPT_PREFIX, categorise};
 use stax_etl::stats::pydatetime::{civil_from_epoch, parse_ts};
@@ -872,14 +873,14 @@ fn load_error_rows(
         return Vec::new();
     }
     let sql = format!(
-        "SELECT m.session_fk AS session_fk, s.session_id AS session_id, \
+        "SELECT m.session_fk AS session_fk, {WORK_OF} AS session_id, \
                 m.seq AS seq, m.timestamp AS timestamp, m.raw_json AS raw_json \
          FROM messages m \
          JOIN sessions s ON s.id = m.session_fk \
          WHERE m.timestamp >= ? \
            AND (m.raw_json LIKE '%\"is_error\": true%' \
                 OR m.raw_json LIKE '%\"is_error\":true%') {}\
-         ORDER BY s.session_id, m.seq LIMIT ?",
+         ORDER BY 2, m.session_fk, m.seq LIMIT ?",
         session_filter(project_ids)
     );
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(since_iso.to_owned())];
@@ -909,7 +910,8 @@ fn load_error_rows(
     read().unwrap_or_default()
 }
 
-/// `_load_interruptions` — `(total, sessions)` from the classifier's markers.
+/// `_load_interruptions` — `(total, sessions)` from the classifier's markers. One
+/// that also stopped the sub-agents at work is one interruption.
 ///
 /// The two markers contain no `%` and no `_`, so appending `%` is a pure prefix
 /// LIKE with no accidental wildcard.
@@ -925,7 +927,7 @@ fn load_interruptions(
         "SELECT s.session_id AS session_id, COUNT(*) AS n \
          FROM messages m \
          JOIN sessions s ON s.id = m.session_fk \
-         WHERE m.timestamp >= ? \
+         WHERE m.timestamp >= ? AND {LISTED} \
            AND (m.content_text LIKE ? OR m.content_text LIKE ?) {}\
          GROUP BY s.session_id",
         session_filter(project_ids)
@@ -2418,7 +2420,9 @@ mod tests {
         let conn = Connection::open_in_memory().expect("in-memory store");
         conn.execute_batch(
             "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT);
-             CREATE TABLE sessions (id INTEGER PRIMARY KEY, session_id TEXT, project_id INTEGER);
+             CREATE TABLE sessions (id INTEGER PRIMARY KEY, session_id TEXT, project_id INTEGER,
+                                    agent_role TEXT, spawned_by_session_id TEXT,
+                                    last_ts TEXT, message_count INTEGER);
              CREATE TABLE messages_part (
                  session_fk INTEGER, seq INTEGER, timestamp TEXT, role TEXT,
                  raw_json TEXT, tools_json TEXT, content_text TEXT);
@@ -2427,7 +2431,8 @@ mod tests {
                  project_id INTEGER, session_id TEXT, day TEXT, ts TEXT,
                  tool_name TEXT, file_path TEXT, message_id TEXT, call_index INTEGER);
              INSERT INTO projects VALUES (1, 'proj');
-             INSERT INTO sessions VALUES (10, 'sess-a', 1), (11, 'sess-b', 1);",
+             INSERT INTO sessions (id, session_id, project_id, message_count)
+             VALUES (10, 'sess-a', 1, 1), (11, 'sess-b', 1, 1);",
         )
         .expect("schema");
         conn

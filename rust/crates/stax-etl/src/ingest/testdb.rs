@@ -48,10 +48,8 @@ const INGEST_SCHEMA: &str = r"
         message_count INTEGER NOT NULL DEFAULT 0,
         first_ts      TEXT,
         last_ts       TEXT,
-        -- v013's four ALTER-added columns. The writer never binds them; the
-        -- post-ingest hook (`ingest::teams`) is the only thing that does, and
-        -- without them here that hook's tests would run against a store shape
-        -- no real machine has.
+        -- v013's four ALTER-added columns. The writer binds two of them for a
+        -- sub-agent, the post-ingest hook (`ingest::teams`) all four.
         team_id               TEXT,
         spawned_by_session_id TEXT,
         spawn_prompt          TEXT,
@@ -101,6 +99,7 @@ const INGEST_SCHEMA: &str = r"
         role                TEXT NOT NULL DEFAULT 'assistant',
         raw_extras          TEXT,
         reply_id            TEXT,
+        agent               TEXT,
         calls               INTEGER NOT NULL DEFAULT 1);
     CREATE UNIQUE INDEX uniq_events_msg ON usage_events(source_message_fk);
 

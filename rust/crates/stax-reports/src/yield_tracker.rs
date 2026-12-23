@@ -60,6 +60,7 @@ use std::time::Duration;
 use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value};
+use stax_core::subagent::LISTED;
 use stax_etl::stats::aggregator::jf;
 use stax_etl::stats::pydatetime::{PyDateTime, parse_ts};
 
@@ -676,14 +677,14 @@ fn query_sessions_from_messages(
     scope: &Scope,
     project_filter: Option<&[String]>,
 ) -> Result<Vec<SessionRow>, YieldError> {
-    let mut sql = String::from(
+    let mut sql = format!(
         "SELECT s.session_id AS session_id, \
                 p.slug AS project_slug, \
                 s.first_ts AS started_at, \
                 s.id AS session_fk \
          FROM sessions s \
          JOIN projects p ON p.id = s.project_id \
-         WHERE s.first_ts IS NOT NULL ",
+         WHERE s.first_ts IS NOT NULL AND {LISTED} "
     );
     let mut params: Vec<String> = Vec::new();
     // `if scope.since is not None:` — note this leg tests for None, while the

@@ -70,17 +70,18 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::Connection;
 use serde_json::{Map, Value};
+use stax_core::subagent::WORK_OF;
 use stax_etl::pricing::PricingEngine;
 use stax_etl::stats::aggregator::{jf, ji, summarise_session_costs};
 use stax_etl::stats::dataset;
 use stax_etl::stats::enricher::{Builder, Detail};
 
-/// One row of `SELECT id, session_id, project_id FROM sessions …`.
+/// One row of `sessions`.
 #[derive(Debug, Clone)]
 pub struct SessionRef {
     /// The session's integer PK — `messages.session_fk`.
     pub id: i64,
-    /// The public session id the caller passed as `a` / `b`.
+    /// The session whose work it is: the caller's `a` or `b`.
     pub session_id: String,
     /// The owning project, used only to look up the pricing provider.
     pub project_id: i64,
@@ -117,19 +118,11 @@ fn placeholders(count: usize) -> String {
 
 // ── the session-id resolution and its 404 ───────────────────────────────────
 
-/// The handler's up-front session lookup.
+/// The rows of the sessions `a` and `b`, each with those of the sub-agents it
+/// started, which go by its id.
 ///
-/// ```sql
-/// SELECT id, session_id, project_id FROM sessions
-///  WHERE project_id IN (?, …) AND session_id IN (?, ?)
-/// ```
-///
-/// The `IN (?, ?)` is ALWAYS two placeholders, both bound, even when `a == b` —
-/// SQLite collapses the duplicate and returns one row, which is exactly what
-/// Python gets and why the `a == b` case answers `200` with a zero diff instead
-/// of a 404.
-///
-/// A missing id 404s here, before a single message is read.
+/// `a` and `b` can be the same. A missing one 404s here, before a single
+/// message is read.
 ///
 /// # Errors
 /// On a SQLite failure.
@@ -140,8 +133,8 @@ pub fn resolve_sessions(
     b: &str,
 ) -> rusqlite::Result<Vec<SessionRef>> {
     let sql = format!(
-        "SELECT id, session_id, project_id FROM sessions \
-         WHERE project_id IN ({}) AND session_id IN (?, ?)",
+        "SELECT id, {WORK_OF}, project_id FROM sessions \
+         WHERE project_id IN ({}) AND {WORK_OF} IN (?, ?)",
         placeholders(project_ids.len())
     );
     let mut stmt = conn.prepare(&sql)?;

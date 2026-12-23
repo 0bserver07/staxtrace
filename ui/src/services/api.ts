@@ -718,15 +718,12 @@ export function formatEtlBadgeText(status: EtlStatusResponse): string {
 }
 
 // ---------------------------------------------------------------------------
-// Agent-teams — Claude Code parallel-agent topology surface.
+// The agents a session worked with: its teammates in an agent team and the
+// sub-agents it started.
 //
-// Three read-only endpoints:
-//   * GET /api/agent-teams                                — list view
-//   * GET /api/agent-teams/{session}                      — full graph
-//   * GET /api/agent-teams/{session}/agent/{agent_session} — drill-in
-//
-// Empty stores return {teams: []} cleanly; the route layer never raises 500
-// when no sidechain messages are present. See docs/specs/agent-teams.md.
+//   * GET /api/agent-teams                                 — the sessions
+//   * GET /api/agent-teams/{session}                       — one with its agents
+//   * GET /api/agent-teams/{session}/agent/{agent_session} — an agent's messages
 // ---------------------------------------------------------------------------
 
 export async function listAgentTeams(

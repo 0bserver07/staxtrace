@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 use stax_core::queries::pytime;
+use stax_core::subagent::LISTED;
 use stax_etl::stats::aggregator::round_py;
 
 use super::{FileMetrics, go_analyzer, python_analyzer, typescript_analyzer};
@@ -493,10 +494,10 @@ fn sessions_lacking_findings(
     since: Option<&str>,
     limit: Option<i64>,
 ) -> rusqlite::Result<Vec<String>> {
-    let mut sql = String::from(
-        "SELECT s.session_id FROM sessions s WHERE NOT EXISTS (\
+    let mut sql = format!(
+        "SELECT s.session_id FROM sessions s WHERE {LISTED} AND NOT EXISTS (\
            SELECT 1 FROM static_analysis_findings f \
-           WHERE f.session_id = s.session_id)",
+           WHERE f.session_id = s.session_id)"
     );
     let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
     if let Some(since) = since {

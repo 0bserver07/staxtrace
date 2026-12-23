@@ -291,8 +291,6 @@ mod tests {
                  || ROUND(cost_usd, 9) FROM model_day_mart",
             "SELECT 'tool ' || day || ' ' || tool_name || ' ' || event_count || ' ' || calls_total \
                  || ' ' || tokens_out || ' ' || ROUND(cost_usd, 9) FROM tool_mart",
-            "SELECT 'command ' || day || ' ' || command_name || ' ' || event_count || ' ' \
-                 || ROUND(cost_usd, 9) FROM command_mart",
         ]
         .iter()
         .flat_map(|sql| {

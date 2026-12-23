@@ -55,6 +55,7 @@ pub mod pyraw;
 pub mod reindex;
 pub mod request_copies;
 pub mod search_index;
+pub mod sub_agents;
 pub mod teams;
 pub mod writer;
 

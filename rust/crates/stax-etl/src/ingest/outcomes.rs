@@ -44,6 +44,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rusqlite::Connection;
+use stax_core::subagent::LISTED;
 
 /// `_GIT_TIMEOUT_SECONDS` — the reference's per-invocation cap.
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -433,13 +434,13 @@ fn git_repo_slug(cwd: &str, fallback: &str) -> String {
 /// A SQLite error from the session scan or an insert. The reference does not
 /// catch those either — they land in `run_ingest`'s hook fence.
 pub fn link_commits_to_sessions(conn: &Connection) -> Result<()> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT s.session_id, s.first_ts AS started_at, p.slug AS project_slug \
          FROM sessions s \
          JOIN projects p ON p.id = s.project_id \
-         WHERE s.first_ts IS NOT NULL \
-           AND s.session_id NOT IN (SELECT DISTINCT session_id FROM commit_session_link)",
-    )?;
+         WHERE s.first_ts IS NOT NULL AND {LISTED} \
+           AND s.session_id NOT IN (SELECT DISTINCT session_id FROM commit_session_link)"
+    ))?;
     let sessions: Vec<(String, String, String)> = stmt
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

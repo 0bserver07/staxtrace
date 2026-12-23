@@ -18,6 +18,7 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use rusqlite::{Connection, OptionalExtension as _, params};
+use stax_core::subagent::{AGENT, WORK_OF};
 
 /// The `index_metadata` row holding the last store message id indexed.
 const WATERMARK: &str = ".store-watermark";
@@ -135,12 +136,15 @@ pub fn refresh(store: &Connection, index_path: &Path) -> Result<u64> {
         }
     };
     // Loaded up front: joining the partitioned `messages` view would copy it.
-    let sessions: HashMap<i64, (String, String)> = {
-        let mut stmt = store.prepare(
-            "SELECT s.id, s.session_id, COALESCE(p.slug, '') FROM sessions s \
-             LEFT JOIN projects p ON p.id = s.project_id",
-        )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?;
+    // What a sub-agent wrote is found in the session that started it.
+    let sessions: HashMap<i64, (String, String, bool)> = {
+        let mut stmt = store.prepare(&format!(
+            "SELECT s.id, {WORK_OF}, COALESCE(p.slug, ''), {AGENT} IS NULL FROM sessions s \
+             LEFT JOIN projects p ON p.id = s.project_id"
+        ))?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?)))
+        })?;
         rows.collect::<rusqlite::Result<_>>()?
     };
 
@@ -158,17 +162,21 @@ pub fn refresh(store: &Connection, index_path: &Path) -> Result<u64> {
             let mut rows = read.query([from, to])?;
             while let Some(row) = rows.next()? {
                 let fk: i64 = row.get(1)?;
-                let Some((session, project)) = sessions.get(&fk) else {
+                let Some((session, project, own)) = sessions.get(&fk) else {
                     continue;
                 };
                 let timestamp: String = row.get(4)?;
-                if already.get(session).is_some_and(|seen| timestamp <= *seen) {
+                if *own && already.get(session).is_some_and(|seen| timestamp <= *seen) {
                     continue;
                 }
-                let (role, content, model): (String, String, String) =
+                let (mut role, content, model): (String, String, String) =
                     (row.get(2)?, row.get(3)?, row.get(5)?);
                 if content.trim().is_empty() {
                     continue;
+                }
+                if !own {
+                    // Its instructions come from the model, not from the user.
+                    "assistant".clone_into(&mut role);
                 }
                 write.execute(params![session, project, role, content, timestamp, model])?;
                 added += 1;
@@ -193,11 +201,12 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT);
-             CREATE TABLE sessions (id INTEGER PRIMARY KEY, session_id TEXT, project_id INTEGER);
+             CREATE TABLE sessions (id INTEGER PRIMARY KEY, session_id TEXT, project_id INTEGER,
+                                    agent_role TEXT, spawned_by_session_id TEXT);
              CREATE TABLE messages (id INTEGER PRIMARY KEY, session_fk INTEGER, role TEXT,
                                     content_text TEXT, timestamp TEXT, model TEXT);
              INSERT INTO projects VALUES (1, '-x-app');
-             INSERT INTO sessions VALUES (1, 'old', 1), (2, 'new', 1);
+             INSERT INTO sessions (id, session_id, project_id) VALUES (1, 'old', 1), (2, 'new', 1);
              INSERT INTO messages VALUES
                (1, 1, 'user',      'fix the cache watermark', '2026-05-01T10:00:00Z', NULL),
                (2, 1, 'assistant', 'done, watermark moved',   '2026-05-01T10:01:00Z', 'm'),
@@ -303,6 +312,32 @@ mod tests {
             "user and assistant text, not tool output"
         );
         assert_eq!(refresh(&store, &path).unwrap(), 0, "nothing new");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn what_a_sub_agent_wrote_is_found_in_its_session() {
+        let store = store();
+        store
+            .execute_batch(
+                "INSERT INTO sessions VALUES (3, 'agent-1', 1, 'sidechain', 'old');
+                 INSERT INTO messages VALUES
+                   (7, 3, 'user',      'look into the turbine', '2026-04-01T10:00:00Z', NULL),
+                   (8, 3, 'assistant', 'the turbine is fine',   '2026-04-01T10:01:00Z', 'm');",
+            )
+            .unwrap();
+        let path = scratch("sub-agent");
+        assert_eq!(refresh(&store, &path).unwrap(), 6);
+        let index = Connection::open(&path).unwrap();
+        let found: i64 = index
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE content LIKE '%turbine%' \
+                 AND session_id = 'old' AND role = 'assistant'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 2);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

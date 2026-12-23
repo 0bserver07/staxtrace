@@ -40,7 +40,6 @@ const MARTS: &[(&str, &str)] = &[
     ("provider_day_mart", "day, provider"),
     ("model_day_mart", "day, model, speed"),
     ("tool_mart", "day, project_id, provider, tool_name"),
-    ("command_mart", "day, project_id, command_name"),
     ("command_day_mart", "day, project_id"),
     ("message_tool_mart", "message_id, tool_name, call_index"),
     ("mart_watermark", "mart_name"),

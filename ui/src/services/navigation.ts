@@ -84,6 +84,14 @@ export function openSession(sessionId: string): void {
 }
 
 /**
+ * Switch to the Sessions tab and open what a session, or a sub-agent, wrote.
+ */
+export function openTranscript(sessionId: string): void {
+  pushParams({ tab: 'sessions', transcript: sessionId }, ['interaction', 'session', 'agent'])
+  dispatch({ tab: 'sessions', transcript: sessionId })
+}
+
+/**
  * Switch to an arbitrary tab, optionally with extra query params.
  *
  * Example: `setTab('cost', { range: '7d' })` → `?tab=cost&range=7d`.
@@ -93,7 +101,7 @@ export function setTab(tab: string, extraParams?: Record<string, string>): void 
   // A bare tab switch drops any active session/interaction detail view (unless
   // the caller re-supplies one via extraParams) but keeps provider/model
   // filters intact.
-  pushParams(params, ['session', 'interaction'])
+  pushParams(params, ['session', 'interaction', 'transcript'])
   dispatch(params as NavDetail)
 }
 

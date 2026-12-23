@@ -725,7 +725,6 @@ Every session (JSONL file) for a project, with per-session metadata and cost est
     {
       "name": "020a13e5-ad60-41e5-9313-7cdf03cecf26.jsonl",
       "path": "020a13e5-ad60-41e5-9313-7cdf03cecf26.jsonl",
-      "is_subagent": false,
       "created": 1738274291.193,
       "modified": 1738274291.193,
       "size": 0,
@@ -745,9 +744,10 @@ Every session (JSONL file) for a project, with per-session metadata and cost est
 }
 ```
 
-`is_subagent` is `true` when the session id starts with `agent-`. `provider` carries the parent project's
-provider name (`claude`, `codex`, `cursor`, `cline`, …); the React UI uses it to colour the per-session
-chip. When the slug is not found in the store the route returns a bare empty array `[]` instead of the
+The sub-agents a session started are not in the list: their work counts as the session's, and
+`/api/agent-teams/{session}` has each of them. Sessions in which nothing was said are left out too.
+`provider` carries the parent project's provider name (`claude`, `codex`, `cursor`, `cline`, …); the React
+UI uses it to colour the per-session chip. When the slug is not found in the store the route returns a bare empty array `[]` instead of the
 object form.
 
 **Status codes:** `200` success; `400` no project; `500` internal error.

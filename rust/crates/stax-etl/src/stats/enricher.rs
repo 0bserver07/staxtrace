@@ -213,6 +213,8 @@ impl ToolRef {
 pub struct Record {
     /// `te.session_id`.
     pub session_id: Arc<str>,
+    /// The sub-agent of the session that wrote the line, if it was one.
+    pub agent: Option<Arc<str>>,
     /// `te.kind`.
     pub kind: &'static str,
     /// `raw.get("timestamp", "")`.
@@ -232,7 +234,7 @@ pub struct Record {
     /// marker opens it.
     pub content_is_interrupt: bool,
     /// `content.strip() == INTERRUPT_API` over the FULL text — an aborted-request
-    /// turn, which `_next_is_interrupt` looks for after a command.
+    /// turn. See [`Record::is_aborted`].
     pub content_is_api_abort: bool,
     /// The FULL text opens, after white space, with `Error` or `failed`.
     pub content_opens_with_error: bool,
@@ -294,6 +296,19 @@ impl Record {
     #[must_use]
     pub fn is_prompt(&self) -> bool {
         self.kind == "user" && !self.has_tool_result
+    }
+
+    /// The session's request to the model was aborted. What a sub-agent asked for
+    /// can be, with the session going on.
+    #[must_use]
+    pub fn is_aborted(&self) -> bool {
+        self.kind == "assistant" && self.content_is_api_abort && self.agent.is_none()
+    }
+
+    /// The order of what each agent of a session did, one after the other.
+    #[must_use]
+    pub fn by_agent(&self, other: &Self) -> std::cmp::Ordering {
+        (&self.agent, &self.timestamp).cmp(&(&other.agent, &other.timestamp))
     }
 
     /// Whether the row's own `timestamp` column held a time.
@@ -524,6 +539,7 @@ impl Builder {
     fn push_tagged(&mut self, entry: TaggedEntry) {
         let session_id = self.shared(&entry.session_id);
         let provider = self.shared(&entry.provider);
+        let agent = sub_agent(&entry.payload).map(|id| self.shared(id));
         let reply = (entry.kind == "assistant")
             .then(|| entry.payload.pointer("/message/id"))
             .flatten()
@@ -531,6 +547,7 @@ impl Builder {
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
         let mut record = parse_entry(entry, self.detail, Arc::clone(&session_id), provider);
+        record.agent = agent;
         if let Some(reply) = reply {
             match self.replies.entry((session_id, reply)) {
                 Entry::Vacant(new) => {
@@ -566,7 +583,7 @@ impl Builder {
     }
 
     /// The records alone, as [`Builder::finish_in_time_order`] orders them.
-    pub(super) fn in_time_order(mut self) -> Vec<Record> {
+    pub(crate) fn in_time_order(mut self) -> Vec<Record> {
         self.records.sort_by(|a, b| a.time_key().cmp(&b.time_key()));
         self.records
     }
@@ -582,25 +599,22 @@ pub(crate) fn assemble(records: Vec<Record>) -> EnrichedDataset {
 }
 
 /// Step 2, `group_interactions`: each prompt with the replies and tool results
-/// that follow it. Two prompts with the same time and text are still two here.
+/// that follow it in its session, those of sub-agents included. Two prompts with
+/// the same time and text are still two here.
 pub(super) fn group(records: &[Record]) -> Vec<Interaction> {
     let mut order: Vec<usize> = (0..records.len()).collect();
     // Python: `sorted(self.records, key=lambda r: r.timestamp or "")`, stable.
     order.sort_by(|&a, &b| records[a].timestamp.cmp(&records[b].timestamp));
 
     let mut interactions: Vec<Interaction> = Vec::new();
-    let mut active: Option<Interaction> = None;
-    for &i in &order {
+    // Where the last one of each session is. Several sessions can run at once.
+    let mut active: HashMap<&str, usize> = HashMap::new();
+    for i in order {
         let rec = &records[i];
-        if rec.kind == "summary" || rec.kind == "compact_summary" || rec.kind == "task" {
-            continue;
-        }
         if rec.is_prompt() {
-            if let Some(prev) = active.take() {
-                interactions.push(prev);
-            }
+            active.insert(&rec.session_id, interactions.len());
             let key = interaction_key(rec);
-            active = Some(Interaction {
+            interactions.push(Interaction {
                 interaction_id: sha256::hexdigest(key.as_bytes())[..16].to_string(),
                 key,
                 command: i,
@@ -618,10 +632,13 @@ pub(super) fn group(records: &[Record]) -> Vec<Interaction> {
             });
             continue;
         }
-        let Some(act) = active.as_mut() else { continue };
+        let Some(&at) = active.get(&*rec.session_id) else {
+            continue;
+        };
+        let act = &mut interactions[at];
         if rec.kind == "assistant" {
             act.responses.push(i);
-            if rec.model_named {
+            if rec.model_named && (rec.agent.is_none() || act.model.as_str() == Some("N/A")) {
                 act.model = rec.model.clone();
             }
             act.tools_used.extend(rec.tools.iter().cloned());
@@ -631,9 +648,6 @@ pub(super) fn group(records: &[Record]) -> Vec<Interaction> {
         } else if rec.has_tool_result {
             act.tool_results.push(i);
         }
-    }
-    if let Some(last) = active.take() {
-        interactions.push(last);
     }
     interactions
 }
@@ -797,6 +811,7 @@ fn parse_entry(
 
     Record {
         session_id,
+        agent: None,
         kind,
         timestamp,
         model,
@@ -913,6 +928,12 @@ fn speed_from(msg: Option<&serde_json::Map<String, Value>>) -> &'static str {
         .and_then(Value::as_str)
         == Some("fast");
     if fast { "fast" } else { "standard" }
+}
+
+/// The sub-agent whose log a line is from.
+fn sub_agent(line: &Value) -> Option<&str> {
+    let aside = line.get("isSidechain").is_some_and(py_truthy);
+    line.get("agentId").filter(|_| aside)?.as_str()
 }
 
 /// `determine_kind`'s answer as one of its five names.

@@ -12,6 +12,7 @@ use std::collections::HashMap;
 
 use rusqlite::{Connection, Result as SqlResult};
 use stax_core::queries::pyjson::Value as PyValue;
+use stax_core::subagent::{AGENT, WORK_OF};
 
 use super::base::UsageEvent;
 use super::row::MsgRow;
@@ -88,6 +89,7 @@ pub fn run(conn: &Connection, ctx: &NormalizeContext) -> SqlResult<PassReport> {
                 };
                 report.messages_seen += 1;
                 row.insert("session_id", PyValue::Str(session.session_id.clone()));
+                row.insert("agent", session.agent.clone());
                 row.insert("project_id", PyValue::Int(session.project_id));
                 row.insert("provider", PyValue::Str(session.provider.clone()));
 
@@ -120,6 +122,7 @@ pub fn run(conn: &Connection, ctx: &NormalizeContext) -> SqlResult<PassReport> {
 /// What a normalizer needs to know beside the message itself.
 struct Session {
     session_id: String,
+    agent: PyValue,
     project_id: i64,
     provider: String,
     normalizer: &'static dyn Normalizer,
@@ -127,10 +130,10 @@ struct Session {
 
 /// Every session whose agent has a normalizer.
 fn sessions(conn: &Connection) -> SqlResult<HashMap<i64, Session>> {
-    let mut stmt = conn.prepare(
-        "SELECT s.id, s.session_id, s.project_id, p.provider \
+    let mut stmt = conn.prepare(&format!(
+        "SELECT s.id, {WORK_OF}, s.project_id, p.provider, {AGENT} \
          FROM sessions s JOIN projects p ON p.id = s.project_id",
-    )?;
+    ))?;
     let mut rows = stmt.query([])?;
     let mut out = HashMap::new();
     while let Some(row) = rows.next()? {
@@ -138,6 +141,7 @@ fn sessions(conn: &Connection) -> SqlResult<HashMap<i64, Session>> {
         if let Some(normalizer) = super::get(&provider) {
             let session = Session {
                 session_id: row.get(1)?,
+                agent: sqlite_to_py(row.get_ref(4)?),
                 project_id: row.get(2)?,
                 provider,
                 normalizer,
@@ -276,8 +280,8 @@ pub(crate) fn insert_event(
             session_id, ts, day, model, speed,
             input_tokens, output_tokens,
             cache_read_tokens, cache_create_tokens, reasoning_tokens,
-            cost_usd, cost_source, role, raw_extras, reply_id, calls
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            cost_usd, cost_source, role, raw_extras, reply_id, calls, agent
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )?;
     let changed = stmt.execute(rusqlite::params![
         source_fk,
@@ -303,6 +307,7 @@ pub(crate) fn insert_event(
             .map_or(SqlValue::Null, |text| SqlValue::Text(text.clone())),
         event.reply_id,
         event.calls,
+        py_to_sqlite(row.get("agent").unwrap_or(&PyValue::Null)),
     ])?;
     Ok(changed > 0)
 }
@@ -355,7 +360,8 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE projects (id INTEGER PRIMARY KEY, provider TEXT NOT NULL);
              CREATE TABLE sessions (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL,
-                                    project_id INTEGER NOT NULL);
+                                    project_id INTEGER NOT NULL, agent_role TEXT,
+                                    spawned_by_session_id TEXT);
              CREATE TABLE messages (
                 id INTEGER PRIMARY KEY, session_fk INTEGER, seq INTEGER,
                 timestamp TEXT, role TEXT, model TEXT,
@@ -377,11 +383,12 @@ mod tests {
                 cost_usd REAL NOT NULL DEFAULT 0.0,
                 cost_source TEXT NOT NULL DEFAULT 'rate_card',
                 role TEXT NOT NULL, raw_extras TEXT,
-                reasoning_tokens INTEGER NOT NULL DEFAULT 0, reply_id TEXT,
+                reasoning_tokens INTEGER NOT NULL DEFAULT 0, reply_id TEXT, agent TEXT,
                 calls INTEGER NOT NULL DEFAULT 1);
              CREATE UNIQUE INDEX uniq_events_msg ON usage_events(source_message_fk);
              INSERT INTO projects VALUES (1, 'claude'), (2, 'antigravity');
-             INSERT INTO sessions VALUES (1, 'sess-a', 1), (2, 'sess-b', 2);
+             INSERT INTO sessions (id, session_id, project_id)
+               VALUES (1, 'sess-a', 1), (2, 'sess-b', 2);
              INSERT INTO messages (id, session_fk, seq, timestamp, role, model,
                                    input_tokens, output_tokens)
                VALUES (1, 1, 0, '2026-04-25T00:00:00+00:00', 'assistant',

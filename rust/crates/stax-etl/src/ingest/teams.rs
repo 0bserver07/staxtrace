@@ -76,6 +76,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use stax_adapters::pyval;
 use stax_core::queries::{pyjson, pytime};
+use stax_core::subagent::LISTED;
 
 use crate::marts::json as pyloads;
 
@@ -1208,7 +1209,10 @@ fn build_hints_for_projects(
         return Ok(Vec::new());
     }
     let placeholders = vec!["?"; project_ids.len()].join(",");
-    let sql = format!("SELECT id, session_id FROM sessions WHERE project_id IN ({placeholders})");
+    // A sub-agent is in the team of the session that started it, if any.
+    let sql = format!(
+        "SELECT id, session_id FROM sessions s WHERE project_id IN ({placeholders}) AND {LISTED}"
+    );
     let params: Vec<i64> = project_ids.iter().copied().collect();
     let mut stmt = conn.prepare(&sql)?;
     let sessions: Vec<(i64, String)> = stmt
