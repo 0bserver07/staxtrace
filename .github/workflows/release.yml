@@ -252,6 +252,11 @@ jobs:
             version "${TAG#v}"
             license "MIT"
 
+            livecheck do
+              url :homepage
+              strategy :github_latest
+            end
+
             on_macos do
               on_arm do
           $(block aarch64-apple-darwin)
@@ -268,11 +273,6 @@ jobs:
               on_intel do
           $(block x86_64-unknown-linux-musl)
               end
-            end
-
-            livecheck do
-              url :homepage
-              strategy :github_latest
             end
 
             def install
@@ -301,4 +301,6 @@ jobs:
           cd tap
           git config user.name staxtrace-release
           git config user.email release@users.noreply.github.com
-          git commit -qam "staxtrace ${TAG#v}" && git push -q || echo "formula already current"
+          if git diff --quiet; then echo "formula already current"; exit 0; fi
+          git commit -qam "staxtrace ${TAG#v}"
+          git push -q
