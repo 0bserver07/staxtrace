@@ -31,29 +31,13 @@
 //! `{param}` one regardless. Same answer, and `stats` is therefore not
 //! reachable as a `qa_id` on either side.
 //!
-//! # `POST /api/qa/reindex` — ported, and it has no case row. Ever.
+//! # `POST /api/qa/reindex`
 //!
-//! DIV-080 deferred it; it is now written, under the same standing ruling that
-//! keeps `/api/search/reindex` and `/api/tags/reindex` out of
-//! `parity/endpoint-cases.txt`: a `!` row suppresses the *verdict* and still
-//! *fires the request* (DIV-059/078), and this handler `DELETE`s and rebuilds
-//! every row of `qa_pairs.db` on the home the two harness servers share. It is
-//! proven by `rust/QA-REINDEX-DIFFER.md` instead — two throwaway homes, two
-//! ports, an artefact diff, run twice.
-//!
-//! The extraction it drives is the interesting half: `extract_qa_pairs` pairs a
-//! user turn with every assistant turn that follows it, absorbing follow-ups
-//! ("that didn't work") into the same pair rather than starting a new one, and
-//! classifying the outcome from three signals. All of it is below, in
-//! [`extract_qa_pairs`] and its helpers, transcribed rather than approximated —
-//! the pair `id` is a SHA-256 of `session_id:timestamp:question[:200]`, so a
-//! one-character drift in what counts as the question changes the primary key.
-//!
-//! Three fields in what it leaves behind are wall-clock: `elapsed_ms` in the
-//! response, and `qa_pairs.created_at` + `qa_index_metadata.indexed_at` in the
-//! artefact. The differ compares those for shape and everything else for bytes.
+//! Goes through every session and pairs what the user asked with everything
+//! said until the next prompt, see [`questions`]. A prompt that says the answer
+//! was wrong ("that didn't work") belongs to the same question.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use axum::Router;
 use axum::extract::{Path, RawQuery, State};
@@ -61,15 +45,13 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value};
-use stax_etl::stats::aggregator::round_py;
+use stax_core::queries::pytime;
 
-use super::search::{
-    MIN_PER_PAGE, group_by_slug, index_error, merged_messages, msg_text, now_iso,
-    per_page_floor_422, py_error_text, py_strip,
-};
+use super::search::{MIN_PER_PAGE, elapsed_ms, per_page_floor_422, reindex_failure};
 use crate::json::{JsonBody, validation_422};
 use crate::pyops::{floor_div, sql_value};
 use crate::qs::Query;
+use crate::services::said::{self, Message};
 use crate::state::AppState;
 
 /// `per_page = min(per_page, 100)`.
@@ -562,44 +544,31 @@ const SNIPPET_CHARS: usize = 2000;
 /// `content_lower[:100]` in `_is_followup` — code points.
 const FOLLOWUP_WINDOW: usize = 100;
 
-/// One extracted pair, in the dict-literal order `extract_qa_pairs` builds.
-struct QaPair {
-    id: String,
-    session_id: String,
-    project: String,
-    question_text: String,
-    answer_text: String,
+/// A question of the user's with what was said to it.
+struct QaPair<'a> {
+    question: &'a Message,
+    answer: String,
     code_snippets: Vec<String>,
-    tools_used: Vec<String>,
-    timestamp: String,
-    model: String,
+    tools_used: BTreeSet<&'a str>,
+    model: &'a str,
+    /// How many replies said something.
     num_attempts: i64,
-    resolution_status: String,
-    loop_count: i64,
+    /// How often the user said that it was not solved.
+    followups: i64,
+    /// Nothing else was asked in the session.
+    is_last: bool,
 }
 
-/// `reindex_qa` — the route, its clock, and its own error wording.
-///
-/// The 500 leg here is **not** the other two modules': `qa.py` says
-/// `f"Q&A reindex failed: {str(e)}"` where `search.py` and `tags.py` both say
-/// `f"Reindex failed: {str(e)}"`. Three routes, two messages; transcribed, not
-/// harmonised.
 async fn reindex_qa(State(state): State<AppState>) -> JsonBody {
     let start = std::time::Instant::now();
-    let outcome = tokio::task::spawn_blocking(move || reindex_all(&state)).await;
-    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-    match outcome {
-        Ok(Ok(mut result)) => {
-            if let Value::Object(map) = &mut result {
-                map.insert(
-                    "elapsed_ms".to_owned(),
-                    Value::from(round_py(elapsed_ms, 2)),
-                );
-            }
-            JsonBody::ok(result)
-        }
-        Ok(Err(err)) => failure(format!("Q&A reindex failed: {}", py_error_text(&err))),
-        Err(err) => failure(format!("Q&A reindex failed: {err}")),
+    match tokio::task::spawn_blocking(move || reindex_all(&state)).await {
+        Ok(Ok((projects, pairs))) => JsonBody::ok(serde_json::json!({
+            "projects_indexed": projects,
+            "total_qa_indexed": pairs,
+            "elapsed_ms": elapsed_ms(start),
+        })),
+        Ok(Err(err)) => reindex_failure(&format!("{err:#}")),
+        Err(err) => reindex_failure(&err.to_string()),
     }
 }
 
@@ -669,286 +638,118 @@ fn open_qa_for_write(state: &AppState) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
-/// `QAService.index_project` — clear the slug, insert the pairs, stamp metadata.
-///
-/// `created_at` is one `datetime.now(UTC).isoformat()` taken **once** before the
-/// loop and reused for every row *and* for the metadata stamp, so a run's rows
-/// all share a timestamp. That is why the differ can compare `created_at` for
-/// "one distinct value per run" rather than only for shape.
-fn index_project(conn: &Connection, project: &str, pairs: &[QaPair]) -> rusqlite::Result<i64> {
-    conn.execute_batch("BEGIN")?;
-    let result = index_project_body(conn, project, pairs);
-    match &result {
-        Ok(_) => conn.execute_batch("COMMIT")?,
-        Err(_) => conn.execute_batch("ROLLBACK")?,
-    }
-    result
-}
-
-fn index_project_body(conn: &Connection, project: &str, pairs: &[QaPair]) -> rusqlite::Result<i64> {
-    conn.execute("DELETE FROM qa_pairs WHERE project = ?", [project])?;
-    let now = now_iso();
-    let mut count = 0i64;
+/// Collect the questions of every session anew; how many projects have some, and
+/// how many there are.
+fn reindex_all(state: &AppState) -> anyhow::Result<(i64, i64)> {
+    let store = state.connect()?;
+    let mut index = open_qa_for_write(state)?;
+    let change = index.transaction()?;
+    change.execute_batch("DELETE FROM qa_pairs; DELETE FROM qa_index_metadata;")?;
+    let now = pytime::isoformat_utc(pytime::now_micros());
     {
-        let mut insert = conn.prepare(
+        let mut insert = change.prepare(
             "INSERT OR REPLACE INTO qa_pairs \
              (id, session_id, project, question_text, answer_text, \
               code_snippets, tools_used, timestamp, model, num_attempts, created_at, \
               resolution_status, loop_count) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )?;
-        for qa in pairs {
-            insert.execute(rusqlite::params![
-                qa.id,
-                qa.session_id,
-                qa.project,
-                qa.question_text,
-                qa.answer_text,
-                // `json.dumps(...)` with EVERY default — `ensure_ascii=True`
-                // and the `", "` separator. Not the HTTP writer's compact form:
-                // a two-snippet list is stored as `["a", "b"]`, with the space.
-                stax_memory::pyjson::dumps_py_default(&qa.code_snippets),
-                stax_memory::pyjson::dumps_py_default(&qa.tools_used),
-                qa.timestamp,
-                qa.model,
-                qa.num_attempts,
-                now,
-                qa.resolution_status,
-                qa.loop_count,
-            ])?;
-            count += 1;
-        }
-    }
-    conn.execute(
-        "INSERT OR REPLACE INTO qa_index_metadata (project, indexed_at, qa_count) VALUES (?, ?, ?)",
-        rusqlite::params![project, now, count],
-    )?;
-    Ok(count)
-}
-
-/// `QAService.reindex_all(None, None, projects=projects)`.
-///
-/// Python calls `extract_qa_pairs` **twice** per slug — once inside
-/// `index_project` to write, once again in the loop to count `len(qa_pairs)`.
-/// The function is pure (no clock, no store, no randomness), so the two results
-/// are the same list and this port extracts once. That is a cost change, not a
-/// behaviour change; every other doubled call in this campaign was reproduced,
-/// and this one is called out rather than assumed.
-fn reindex_all(state: &AppState) -> anyhow::Result<Value> {
-    let wanted: Vec<String> = {
-        let conn = state.connect()?;
-        stax_core::api::store_list_projects(&conn)?
-            .into_iter()
-            .map(|row| row.slug)
-            .collect()
-    };
-
-    let conn = state.connect()?;
-    let rows = stax_core::api::store_list_projects(&conn)?;
-    let groups = group_by_slug(&rows, (!wanted.is_empty()).then_some(wanted.as_slice()));
-
-    let index = open_qa_for_write(state)?;
-    let mut total_qa = 0i64;
-    let mut projects_indexed = 0i64;
-    let mut errors: Vec<Value> = Vec::new();
-
-    for (slug, ids) in groups {
-        match merged_messages(&conn, &ids) {
-            Ok(merged) if merged.is_empty() => {}
-            Ok(merged) => {
-                let pairs = extract_qa_pairs(&slug, &merged);
-                match index_project(&index, &slug, &pairs) {
-                    Ok(_) => {
-                        total_qa += i64::try_from(pairs.len()).unwrap_or(i64::MAX);
-                        projects_indexed += 1;
-                    }
-                    Err(err) => errors.push(index_error(&slug, &err.to_string())),
-                }
+        for log in said::logs(&store)?.iter().filter(|log| log.own) {
+            for qa in questions(&said::messages(&store, log)?) {
+                let QaPair { question, .. } = qa;
+                insert.execute(rusqlite::params![
+                    qa_id(&log.session_id, &question.timestamp, &question.text),
+                    log.session_id,
+                    log.project,
+                    question.text,
+                    qa.answer,
+                    serde_json::to_string(&qa.code_snippets)?,
+                    serde_json::to_string(&qa.tools_used)?,
+                    question.timestamp,
+                    qa.model,
+                    qa.num_attempts,
+                    now,
+                    resolution(&qa),
+                    qa.followups,
+                ])?;
             }
-            Err(err) => errors.push(index_error(&slug, &py_error_text(&err))),
         }
     }
-
-    let mut obj = Map::new();
-    obj.insert("projects_indexed".to_owned(), Value::from(projects_indexed));
-    obj.insert("total_qa_indexed".to_owned(), Value::from(total_qa));
-    obj.insert("errors".to_owned(), Value::Array(errors));
-    Ok(Value::Object(obj))
+    change.execute(
+        "INSERT INTO qa_index_metadata (project, indexed_at, qa_count) \
+         SELECT project, ?, COUNT(*) FROM qa_pairs GROUP BY project",
+        [&now],
+    )?;
+    let sql = "SELECT COUNT(*), COALESCE(SUM(qa_count), 0) FROM qa_index_metadata";
+    let found = change.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    change.commit()?;
+    Ok(found)
 }
 
 // ── extraction ───────────────────────────────────────────────────────────────
 
-/// `QAService.extract_qa_pairs`.
+/// The questions in one session's messages.
 ///
-/// The shape is: chronological sort → keep only non-blank user/assistant turns
-/// → precompute each session's last *real* user turn → walk forward pairing a
-/// question with every assistant turn until the next unrelated user turn.
-///
-/// Two things in here are easy to get subtly wrong and are called out:
-///
-/// * the inner loop's exit index `j` becomes the outer loop's next `i` **only
-///   when it advanced past `i + 1`**; otherwise `i` moves by one. A question
-///   with no answer therefore re-examines the very next message as a possible
-///   question of its own.
-/// * `has_code_answer` looks at the next assistant turn's **unstripped**
-///   content, while every other test in the method strips first.
-fn extract_qa_pairs(project_name: &str, messages: &[Value]) -> Vec<QaPair> {
-    // `sorted(messages, key=lambda m: m.get("timestamp","") if m.get("timestamp") else "")`
-    // — a stable sort on the timestamp string, with a falsy timestamp sorting
-    // as `""` (first). `sort_by` on a `Vec` of references is stable too, so
-    // equal timestamps keep store order.
-    let mut sorted: Vec<&Value> = messages.iter().collect();
-    sorted.sort_by(|a, b| msg_text(a, "timestamp").cmp(msg_text(b, "timestamp")));
-
-    let relevant: Vec<&Value> = sorted
-        .into_iter()
-        .filter(|msg| {
-            matches!(
-                msg.get("type").and_then(Value::as_str),
-                Some("user" | "assistant")
-            ) && !py_strip(msg_text(msg, "content")).is_empty()
-        })
-        .collect();
-
-    // The highest index of a real user turn per session — a tool result is not
-    // one. `messages` spans several sessions here (reindex merges them), which
-    // is why this is keyed and not a single integer.
-    let mut last_user_idx: HashMap<&str, usize> = HashMap::new();
-    for (idx, msg) in relevant.iter().enumerate() {
-        if msg.get("type").and_then(Value::as_str) != Some("user") {
+/// A prompt is one when it reads like one or when the first reply has code. All
+/// that is said until the next prompt is the answer; a prompt that only says that
+/// it did not help is part of it.
+fn questions(messages: &[Message]) -> Vec<QaPair<'_>> {
+    let last_prompt = messages.iter().rposition(|message| message.is_prompt);
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < messages.len() {
+        let (asked, question) = (at, &messages[at]);
+        at += 1;
+        if !question.is_prompt {
             continue;
         }
-        let content = py_strip(msg_text(msg, "content"));
-        if is_tool_echo(content) {
-            continue;
-        }
-        last_user_idx.insert(msg_text(msg, "session_id"), idx);
-    }
-
-    let mut pairs: Vec<QaPair> = Vec::new();
-    let mut i = 0usize;
-    while i < relevant.len() {
-        let msg = relevant[i];
-        if msg.get("type").and_then(Value::as_str) != Some("user") {
-            i += 1;
-            continue;
-        }
-        let content_owned = py_strip(msg_text(msg, "content")).to_owned();
-        let content = content_owned.as_str();
-        if is_tool_echo(content) {
-            i += 1;
-            continue;
-        }
-
-        let is_q = is_question(content);
-
-        // The next assistant turn within the following FOUR messages —
-        // `range(i + 1, min(i + 5, n))`, so the window is i+1..=i+4.
-        let mut has_code_answer = false;
-        for candidate in relevant
+        let first_reply = messages[at..]
             .iter()
-            .take((i + 5).min(relevant.len()))
-            .skip(i + 1)
-        {
-            if candidate.get("type").and_then(Value::as_str) == Some("assistant") {
-                has_code_answer = has_code_blocks(msg_text(candidate, "content"));
-                break;
-            }
-        }
-
-        if !is_q && !has_code_answer {
-            i += 1;
+            .take_while(|message| !message.is_prompt)
+            .find(|message| !message.text.is_empty());
+        let Some(first_reply) = first_reply else {
+            continue;
+        };
+        if !is_question(&question.text) && !has_code_blocks(&first_reply.text) {
             continue;
         }
 
-        let mut answer_parts: Vec<String> = Vec::new();
-        let mut all_answer_msgs: Vec<&Value> = Vec::new();
-        let mut num_attempts = 0i64;
-        let mut followup_count = 0i64;
-        let session_id = msg_text(msg, "session_id").to_owned();
-        let timestamp = msg_text(msg, "timestamp").to_owned();
-        let mut model = "N/A".to_owned();
-
-        let mut j = i + 1;
-        while j < relevant.len() {
-            let next = relevant[j];
-            let next_type = next.get("type").and_then(Value::as_str).unwrap_or_default();
-            let next_content = py_strip(msg_text(next, "content")).to_owned();
-
-            if next_type == "assistant" {
-                // NOTE the asymmetry: an assistant turn is skipped only for
-                // `[Tool Result:`, never for `[Tool Error:` — the user branch
-                // below tests both.
-                if !next_content.is_empty() && !next_content.starts_with("[Tool Result:") {
-                    answer_parts.push(next_content);
-                    all_answer_msgs.push(next);
-                    num_attempts += 1;
-                    if let Some(msg_model) = next.get("model").and_then(Value::as_str)
-                        && !msg_model.is_empty()
-                        && msg_model != "N/A"
-                    {
-                        model = msg_model.to_owned();
-                    }
+        let mut parts: Vec<String> = Vec::new();
+        let mut qa = QaPair {
+            question,
+            answer: String::new(),
+            code_snippets: Vec::new(),
+            tools_used: BTreeSet::new(),
+            model: "N/A",
+            num_attempts: 0,
+            followups: 0,
+            is_last: last_prompt == Some(asked),
+        };
+        while let Some(message) = messages.get(at) {
+            if message.is_prompt {
+                if !is_followup(&message.text) {
+                    break;
                 }
-                j += 1;
-            } else if next_type == "user" {
-                if is_tool_echo(&next_content) {
-                    j += 1;
-                    continue;
-                }
-                if is_followup(&next_content) {
-                    answer_parts.push(format!("\n---\n[Follow-up]: {next_content}"));
-                    followup_count += 1;
-                    j += 1;
-                    continue;
-                }
-                break;
+                parts.push(format!("\n---\n[Follow-up]: {}", message.text.trim()));
+                qa.followups += 1;
             } else {
-                // Unreachable: `relevant` holds only user and assistant turns.
-                // Kept because the reference has it and a future filter change
-                // would need it back.
-                j += 1;
+                if !message.text.is_empty() {
+                    parts.push(message.text.trim().to_owned());
+                    qa.num_attempts += 1;
+                }
+                if !message.model.is_empty() {
+                    qa.model = &message.model;
+                }
+                qa.tools_used
+                    .extend(message.tools.iter().map(String::as_str));
             }
+            at += 1;
         }
-
-        if !answer_parts.is_empty() {
-            let answer_text = answer_parts.join("\n\n");
-            let code_snippets = extract_code_snippets(&answer_text);
-            let tools_used = extract_tools_used(&all_answer_msgs);
-            let qa_id = generate_qa_id(&session_id, &timestamp, content);
-            // `last_user_idx_by_session.get(session_id, i) <= i` — the default
-            // is `i` itself, so a session with no recorded real user turn (only
-            // reachable if this very turn were a tool echo, which it is not)
-            // counts as ended.
-            let ended_session = last_user_idx.get(session_id.as_str()).copied().unwrap_or(i) <= i;
-            let (resolution_status, loop_count) =
-                classify_resolution(followup_count, !code_snippets.is_empty(), ended_session);
-
-            pairs.push(QaPair {
-                id: qa_id,
-                session_id: session_id.clone(),
-                project: project_name.to_owned(),
-                question_text: content_owned.clone(),
-                answer_text,
-                code_snippets,
-                tools_used,
-                timestamp: timestamp.clone(),
-                model: model.clone(),
-                num_attempts: num_attempts.max(1),
-                resolution_status,
-                loop_count,
-            });
-        }
-
-        i = if j > i + 1 { j } else { i + 1 };
+        qa.answer = parts.join("\n\n");
+        qa.code_snippets = extract_code_snippets(&qa.answer);
+        found.push(qa);
     }
-
-    pairs
-}
-
-/// The two prefixes that mark a turn as a tool echo rather than prose.
-fn is_tool_echo(content: &str) -> bool {
-    content.starts_with("[Tool Result:") || content.starts_with("[Tool Error:")
+    found
 }
 
 /// `_is_question`.
@@ -956,14 +757,14 @@ fn is_tool_echo(content: &str) -> bool {
 /// A literal `?` anywhere wins immediately — including one inside a code block,
 /// which is why so much of this corpus classifies as a question.
 fn is_question(content: &str) -> bool {
-    if py_strip(content).is_empty() {
+    if content.trim().is_empty() {
         return false;
     }
     if content.contains('?') {
         return true;
     }
     let lowered = content.to_lowercase();
-    let lowered = py_strip(&lowered);
+    let lowered = lowered.trim();
     QUESTION_KEYWORDS.iter().any(|keyword| {
         lowered.starts_with(keyword)
             || lowered.contains(&format!("\n{keyword}"))
@@ -976,11 +777,11 @@ fn is_question(content: &str) -> bool {
 /// `pattern in content_lower[:100]` is a **code-point** window, and it is
 /// checked in addition to `startswith`, so `"ok, but "` at position 5 counts.
 fn is_followup(content: &str) -> bool {
-    if py_strip(content).is_empty() {
+    if content.trim().is_empty() {
         return false;
     }
     let lowered = content.to_lowercase();
-    let lowered = py_strip(&lowered);
+    let lowered = lowered.trim();
     let window: String = lowered.chars().take(FOLLOWUP_WINDOW).collect();
     FOLLOWUP_PATTERNS
         .iter()
@@ -1000,7 +801,7 @@ fn has_code_blocks(content: &str) -> bool {
     // because `lines()` would also swallow a trailing `\r`.
     content
         .split('\n')
-        .filter(|line| line.starts_with("    ") && !py_strip(line).is_empty())
+        .filter(|line| line.starts_with("    ") && !line.trim().is_empty())
         .count()
         >= 3
 }
@@ -1055,7 +856,7 @@ fn extract_code_snippets(content: &str) -> Vec<String> {
             continue;
         }
         let snippet: String = chars[body_start..end].iter().collect();
-        let snippet = py_strip(&snippet);
+        let snippet = snippet.trim();
         if !snippet.is_empty() && snippet.chars().count() > 10 {
             snippets.push(snippet.chars().take(SNIPPET_CHARS).collect());
         }
@@ -1064,30 +865,8 @@ fn extract_code_snippets(content: &str) -> Vec<String> {
     snippets
 }
 
-/// `_extract_tools_used` — `sorted(set(names))`.
-///
-/// A `BTreeSet<String>` is `sorted(set(...))`: Rust orders `str` by UTF-8 bytes
-/// and CPython orders `str` by code point, and for UTF-8 those are the same
-/// order.
-fn extract_tools_used(messages: &[&Value]) -> Vec<String> {
-    let mut tools: BTreeSet<String> = BTreeSet::new();
-    for msg in messages {
-        let Some(list) = msg.get("tools").and_then(Value::as_array) else {
-            continue;
-        };
-        for tool in list {
-            if let Some(name) = tool.get("name").and_then(Value::as_str)
-                && !name.is_empty()
-            {
-                tools.insert(name.to_owned());
-            }
-        }
-    }
-    tools.into_iter().collect()
-}
-
 /// `_generate_qa_id` — `sha256(f"{sid}:{ts}:{q[:200]}")[:16]`, hex.
-fn generate_qa_id(session_id: &str, timestamp: &str, question: &str) -> String {
+fn qa_id(session_id: &str, timestamp: &str, question: &str) -> String {
     let preview: String = question.chars().take(ID_PREVIEW_CHARS).collect();
     let raw = format!("{session_id}:{timestamp}:{preview}");
     let digest = stax_etl::stats::sha256::digest(raw.as_bytes());
@@ -1100,18 +879,15 @@ fn generate_qa_id(session_id: &str, timestamp: &str, question: &str) -> String {
     out
 }
 
-/// `_classify_resolution` — four rules, checked in this order.
-fn classify_resolution(followup_count: i64, has_code: bool, ended_session: bool) -> (String, i64) {
-    if followup_count >= 2 {
-        return ("looped".to_owned(), followup_count);
+/// What became of a question, as far as the words tell.
+fn resolution(qa: &QaPair<'_>) -> &'static str {
+    let has_code = !qa.code_snippets.is_empty();
+    match qa.followups {
+        2.. => "looped",
+        _ if has_code => "resolved",
+        0 if qa.is_last => "abandoned",
+        _ => "open",
     }
-    if has_code && followup_count <= 1 {
-        return ("resolved".to_owned(), followup_count);
-    }
-    if ended_session && followup_count == 0 && !has_code {
-        return ("abandoned".to_owned(), followup_count);
-    }
-    ("open".to_owned(), followup_count)
 }
 
 // ── QA's own FTS sanitiser ───────────────────────────────────────────────────
@@ -1447,80 +1223,32 @@ mod tests {
         assert_eq!(sanitize_qa_fts_query("   "), "\"\"");
     }
 
-    /// The conversation every extraction test below reads, chosen so one pass
-    /// exercises: a question, two follow-ups, a tool echo that must not break
-    /// the pair, an `N/A` model that must not win, a snippet under the
-    /// ten-character floor, and a SECOND session whose question is not a
-    /// question. Expected values are `QAService.extract_qa_pairs`' own, taken
-    /// from the reference on this exact input.
-    fn conversation() -> Vec<Value> {
-        serde_json::json!([
-          {"session_id":"s1","type":"user","timestamp":"2026-01-01T00:00:01","model":null,
-           "content":"how do I fix the failing pytest?","tools":[],"tokens":{"input":5,"output":0}},
-          {"session_id":"s1","type":"assistant","timestamp":"2026-01-01T00:00:02","model":"claude-opus-4-8",
-           "content":"Try this:\n```python\nimport pytest\nassert 1 == 1\n```\n",
-           "tools":[{"name":"Edit","id":"t1","input":{"file_path":"/repo/tests/test_x.py"}}],
-           "tokens":{"input":0,"output":9}},
-          {"session_id":"s1","type":"user","timestamp":"2026-01-01T00:00:03","model":null,
-           "content":"that didn't work","tools":[],"tokens":{}},
-          {"session_id":"s1","type":"assistant","timestamp":"2026-01-01T00:00:04","model":"claude-sonnet-4-5",
-           "content":"Then run:\n```bash\npytest -q\n```",
-           "tools":[{"name":"Bash","id":"t2","input":{"command":"pytest -q"}}],"tokens":{"input":1,"output":2}},
-          {"session_id":"s1","type":"user","timestamp":"2026-01-01T00:00:05","model":null,
-           "content":"[Tool Result: ok]","tools":[],"tokens":{}},
-          {"session_id":"s1","type":"user","timestamp":"2026-01-01T00:00:06","model":null,
-           "content":"still broken","tools":[],"tokens":{}},
-          {"session_id":"s1","type":"assistant","timestamp":"2026-01-01T00:00:07","model":"N/A",
-           "content":"Let me look at the docker deploy config.","tools":[],"tokens":{}},
-          {"session_id":"s2","type":"user","timestamp":"2026-01-02T00:00:01","model":null,
-           "content":"deploy to kubernetes please","tools":[],"tokens":{}},
-          {"session_id":"s2","type":"assistant","timestamp":"2026-01-02T00:00:02","model":"claude-opus-4-8",
-           "content":"Sure, prose only, no code here.",
-           "tools":[{"name":"Grep","id":"t3","input":{"pattern":"terraform"}}],"tokens":{}},
-          {"session_id":"s2","type":"user","timestamp":"2026-01-02T00:00:03","model":null,
-           "content":"   ","tools":[],"tokens":{}}
-        ])
-        .as_array()
-        .expect("array")
-        .clone()
-    }
-
     #[test]
-    fn one_question_absorbs_every_follow_up_until_the_next_real_question() {
-        let pairs = extract_qa_pairs("-p-fixture", &conversation());
-        assert_eq!(
-            pairs.len(),
-            1,
-            "the s2 turn is neither a question nor code-answered"
-        );
+    fn a_question_has_everything_said_until_the_next_one() {
+        let store = said::tests::store();
+        let logs = said::logs(&store).expect("logs");
+        let messages = said::messages(&store, &logs[0]).expect("messages");
+        let pairs = questions(&messages);
+        assert_eq!(pairs.len(), 1, "\"still broken\" is about the first");
         let qa = &pairs[0];
-        // The whole thread, follow-ups inlined with the `\n---\n[Follow-up]: `
-        // marker and the parts joined by a BLANK line.
+        assert_eq!(qa.question.text, "why is the pytest run failing?");
         assert_eq!(
-            qa.answer_text,
-            concat!(
-                "Try this:\n```python\nimport pytest\nassert 1 == 1\n```\n",
-                "\n\n---\n[Follow-up]: that didn't work",
-                "\n\nThen run:\n```bash\npytest -q\n```",
-                "\n\n\n---\n[Follow-up]: still broken",
-                "\n\nLet me look at the docker deploy config."
-            )
+            qa.answer,
+            "I will look.\n\n\
+             The fixture was gone:\n```python\nimport pytest\nassert total == 3\n```\n\n\
+             \n---\n[Follow-up]: still broken\n\n\
+             Now it passes."
         );
-        // The `[Tool Result:` turn did NOT end the pair, and the pair ran on
-        // past the end of its own session into s2's first user turn.
-        assert_eq!(qa.num_attempts, 3);
-        assert_eq!(qa.loop_count, 2);
-        assert_eq!(qa.resolution_status, "looped");
-        // `N/A` never wins the model, so the LAST real one does.
-        assert_eq!(qa.model, "claude-sonnet-4-5");
-        assert_eq!(qa.tools_used, vec!["Bash".to_owned(), "Edit".to_owned()]);
-        // `pytest -q` is nine characters, under the `> 10` floor.
+        assert_eq!(qa.code_snippets, ["import pytest\nassert total == 3"]);
         assert_eq!(
-            qa.code_snippets,
-            vec!["import pytest\nassert 1 == 1".to_owned()]
+            qa.tools_used.iter().copied().collect::<Vec<_>>(),
+            ["Bash", "Edit", "Read"]
         );
-        assert_eq!(qa.id, "cbcfb2120e2bc4b7");
-        assert_eq!(qa.timestamp, "2026-01-01T00:00:01");
+        assert_eq!((qa.num_attempts, qa.followups, qa.model), (3, 1, "m2"));
+        assert_eq!(resolution(qa), "resolved");
+
+        let other = said::messages(&store, &logs[2]).expect("messages");
+        assert!(questions(&other).is_empty(), "\"go on\" asks nothing");
     }
 
     #[test]
@@ -1529,7 +1257,7 @@ mod tests {
         // "stable id" test that only checks determinism would pass on the
         // wrong hash, and the id is a PRIMARY KEY.
         assert_eq!(
-            generate_qa_id(
+            qa_id(
                 "s1",
                 "2026-01-01T00:00:01",
                 "how do I fix the failing pytest?"
@@ -1587,55 +1315,27 @@ mod tests {
     }
 
     #[test]
-    fn the_writer_round_trips_and_a_second_run_changes_nothing_but_the_clock() {
+    fn a_reindex_replaces_what_was_there() {
         let scratch = Scratch::new("reindex");
         let state = state_at(&scratch.0);
-        let conn = open_qa_for_write(&state).expect("schema");
-        let pairs = extract_qa_pairs("-p-fixture", &conversation());
-        assert_eq!(
-            index_project(&conn, "-p-fixture", &pairs).expect("write"),
-            1
-        );
+        said::tests::store()
+            .execute("VACUUM INTO ?", [state.store_path().to_string_lossy()])
+            .expect("copy");
+        seed(&qa_db_path(&state));
 
-        let dump = |conn: &Connection| -> Vec<String> {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, session_id, project, question_text, answer_text, code_snippets, \
-                     tools_used, timestamp, model, num_attempts, resolution_status, loop_count \
-                     FROM qa_pairs ORDER BY id",
-                )
-                .expect("prepare");
-            stmt.query_map([], |row| {
-                Ok(format!(
-                    "{}|{}|{}|{}|{}|{}|{}",
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(8)?,
-                    row.get::<_, i64>(9)?,
-                    row.get::<_, i64>(11)?,
-                ))
-            })
-            .expect("query")
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .expect("rows")
+        for _ in 0..2 {
+            assert_eq!(reindex_all(&state).expect("reindex"), (1, 1));
+        }
+        let payload = list_qa(&state, &params());
+        assert_eq!(payload["total"], 1);
+        assert_eq!(payload["results"][0]["session_id"], "s1");
+        assert_eq!(payload["results"][0]["tools_used"][0], "Bash");
+        let searched = |word: &str| {
+            let search = Some(word.to_owned());
+            list_qa(&state, &ListParams { search, ..params() })["total"].clone()
         };
-        let first = dump(&conn);
-        // `json.dumps` defaults, so the list separator carries a SPACE.
-        assert!(first[0].contains(r#"["Bash", "Edit"]"#), "{first:?}");
-
-        // Idempotence: the DELETE-then-insert leaves exactly the same rows, and
-        // the FTS index tracks it — a stale `qa_fts` row would double the count.
-        assert_eq!(
-            index_project(&conn, "-p-fixture", &pairs).expect("rewrite"),
-            1
-        );
-        assert_eq!(dump(&conn), first);
-        let fts: i64 = conn
-            .query_row("SELECT COUNT(*) FROM qa_fts", [], |row| row.get(0))
-            .expect("fts count");
-        assert_eq!(fts, 1, "the delete trigger kept the index in step");
+        assert_eq!(searched("fixture"), 1);
+        assert_eq!(searched("sqlite"), 0, "the old pairs left the search too");
     }
 
     #[test]

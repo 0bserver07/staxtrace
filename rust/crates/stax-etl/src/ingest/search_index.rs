@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
-use rusqlite::{Connection, OptionalExtension as _, params};
+use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use stax_adapters::pyval::slug_for_path;
 use stax_core::subagent::{AGENT, WORK_OF};
 
@@ -104,6 +104,21 @@ fn open(index_path: &Path) -> Result<Connection> {
     Ok(index)
 }
 
+/// Build the index again from nothing; the number of messages added.
+///
+/// # Errors
+/// As for [`refresh`], which goes on from where this stopped.
+pub fn rebuild(store: &Connection, index_path: &Path) -> Result<u64> {
+    open(index_path)?.execute_batch(
+        "BEGIN IMMEDIATE;
+         DROP TABLE messages_fts;
+         DROP TRIGGER messages_ai; DROP TRIGGER messages_ad; DROP TRIGGER messages_au;
+         DELETE FROM messages; DELETE FROM index_metadata;
+         COMMIT;",
+    )?;
+    refresh(store, index_path, false)
+}
+
 /// Index every user and assistant message `store` gained since the last call;
 /// the number added. `all_read` when the store has every log there is.
 ///
@@ -117,13 +132,7 @@ pub fn refresh(store: &Connection, index_path: &Path, all_read: bool) -> Result<
         .query_row(NEWEST_ID_SQL, [], |row| row.get(0))
         .optional()?
         .unwrap_or(0);
-    let watermark: Option<i64> = index
-        .query_row(
-            "SELECT message_count FROM index_metadata WHERE project = ?1",
-            [WATERMARK],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let watermark = indexed_up_to(&index)?;
     put_right(store, &mut index, watermark.unwrap_or(0), all_read)?;
     if watermark.is_some_and(|mark| mark >= last) {
         return Ok(0);
@@ -153,10 +162,14 @@ pub fn refresh(store: &Connection, index_path: &Path, all_read: bool) -> Result<
     };
 
     let mut added = 0_u64;
-    let mut from = watermark.unwrap_or(0);
-    while from < last {
+    loop {
+        // Asked each time, because another process can be adding too.
+        let tx = index.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let from = indexed_up_to(&tx)?.unwrap_or(0);
+        if from >= last {
+            break;
+        }
         let to = from.saturating_add(WINDOW).min(last);
-        let tx = index.transaction()?;
         {
             let mut read = store.prepare_cached(WINDOW_SQL)?;
             let mut write = tx.prepare_cached(
@@ -192,9 +205,19 @@ pub fn refresh(store: &Connection, index_path: &Path, all_read: bool) -> Result<
             params![WATERMARK, to],
         )?;
         tx.commit()?;
-        from = to;
     }
     Ok(added)
+}
+
+/// The last store message the index has, `None` when it does not say.
+fn indexed_up_to(index: &Connection) -> rusqlite::Result<Option<i64>> {
+    index
+        .query_row(
+            "SELECT message_count FROM index_metadata WHERE project = ?",
+            [WATERMARK],
+            |row| row.get(0),
+        )
+        .optional()
 }
 
 /// Follow what reading changes in a store of an earlier build: projects get
@@ -427,6 +450,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(found, 2);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_rebuild_keeps_nothing_of_the_old_index() {
+        let store = store();
+        let path = scratch("rebuild");
+        refresh(&store, &path, true).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO messages (session_id, project, role, content)
+                   VALUES ('old', '-x-app', 'user', '[Tool Result: watermark]')",
+            )
+            .unwrap();
+        assert_eq!(matches(&path, "watermark").len(), 3);
+        assert_eq!(rebuild(&store, &path).unwrap(), 4);
+        assert_eq!(matches(&path, "watermark").len(), 2);
+        assert_eq!(refresh(&store, &path, true).unwrap(), 0);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

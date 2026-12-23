@@ -78,6 +78,7 @@ pub mod meta_agent;
 pub mod ollama_proxy;
 pub mod playback;
 pub mod playback_fs;
+pub mod said;
 pub mod session_compare;
 pub mod static_analysis;
 pub mod titles;
