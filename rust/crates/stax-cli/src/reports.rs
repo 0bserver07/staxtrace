@@ -11,44 +11,39 @@
 //!
 //! `_ingest_options` attaches `--ingest` and `--auto-ingest/--no-auto-ingest` to
 //! every data command. [`IngestFlags`] is that decorator, flattened into each
-//! command; the refresh *decision* is [`crate::status::ensure_fresh_decision`]'s
-//! and the refresh *pass* is still unported (DIV-238) — the port fails loudly
-//! rather than silently answering from a stale store, because a skipped refresh
-//! is a changed answer.
+//! command, and [`guard_refresh`] is what it asks for.
 //!
-//! # `--provider` is a stub on BOTH sides
-//!
-//! `report`'s `--provider` is a `click.Choice` built from the live adapter
-//! registry, and the body's entire use of it is `_ = provider  # stub: wired in
-//! Plan C`. So the flag validates and then does nothing. That is ported exactly:
-//! the choice list is [`stax_adapters::registry::registered_names`] sorted (the
-//! same `sorted(a.name for a in registered())` the decorator runs), and the
-//! value is dropped. A port that quietly implemented the filter would answer
-//! differently from the reference on every `--provider claude` run.
+use std::io::IsTerminal as _;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Args;
 use rusqlite::Connection;
-use stax_reports::aggregate::{Report, build_report};
-use stax_reports::render;
+use stax_core::queries::paths;
+use stax_etl::ingest::SystemClock;
+use stax_etl::ingest::lock::{self, Doing, LockHandle};
+use stax_etl::ingest::watcher::{self, CycleReport};
+use stax_etl::normalize::NormalizeContext;
+use stax_reports::aggregate::{Report, build_report_for};
+use stax_reports::render::{self, py_thousands};
 use stax_reports::scope::{Instant, Scope, parse_period};
 
 use crate::click::Output;
-use crate::status::{engine_for_cli, ensure_fresh_decision, package_dir};
+use crate::status::{engine_for_cli, needs_refresh, package_dir};
 
 /// `_ingest_options` — the two flags every data command carries.
 #[derive(Debug, Args, Clone)]
 pub struct IngestFlags {
-    /// Force a fresh ingest+backfill pass before running the command. Useful
-    /// when 'stax start' is not active.
+    /// Read new sessions before answering
     #[arg(long = "ingest", action = clap::ArgAction::SetTrue)]
     pub do_ingest: bool,
-    /// Refresh the store automatically when its newest event is older than the
-    /// staleness threshold. Default on. Disable with --no-auto-ingest.
+    /// The same, when the newest session is over six hours old and the
+    /// dashboard is not running. This is the default
     #[arg(long = "auto-ingest", action = clap::ArgAction::SetTrue,
           overrides_with = "no_auto_ingest")]
     pub auto_ingest: bool,
-    /// The `--no-auto-ingest` half of Click's `--auto-ingest/--no-auto-ingest`.
+    /// Answer from the store as it is
     #[arg(long = "no-auto-ingest", action = clap::ArgAction::SetTrue,
           overrides_with = "auto_ingest")]
     pub no_auto_ingest: bool,
@@ -81,13 +76,13 @@ pub struct ReportArgs {
     // absolute path with each non-alphanumeric character replaced), so
     // `--project -Users-…` is the normal call and clap's default would read it
     // as an unknown flag. Click has no such rule for an option's VALUE.
-    /// Include only these project dir names (repeatable)
+    /// Include only this project, by the name shown or its folder (repeatable)
     #[arg(long = "project", value_name = "PROJECT", allow_hyphen_values = true)]
     pub include: Vec<String>,
-    /// Exclude these project dir names (repeatable)
+    /// Exclude this project, by the name shown or its folder (repeatable)
     #[arg(long = "exclude", value_name = "EXCLUDE", allow_hyphen_values = true)]
     pub exclude: Vec<String>,
-    /// Provider filter (stub — wired in Plan C)
+    /// Only this agent's sessions
     #[arg(long = "provider", value_name = "PROVIDER", default_value = "all",
           value_parser = provider_choices())]
     pub provider: String,
@@ -108,10 +103,10 @@ pub struct PeriodArgs {
     #[arg(long = "format", value_name = "FMT", default_value = "text",
           value_parser = ["text", "json"])]
     pub format: String,
-    /// Filter by project slug (repeatable).
+    /// Include only this project, by the name shown or its folder (repeatable).
     #[arg(long = "project", value_name = "PROJECT", allow_hyphen_values = true)]
     pub include: Vec<String>,
-    /// Exclude this project slug (repeatable).
+    /// Exclude this project, by the name shown or its folder (repeatable).
     #[arg(long = "exclude", value_name = "EXCLUDE", allow_hyphen_values = true)]
     pub exclude: Vec<String>,
     /// `--ingest` / `--auto-ingest`.
@@ -141,15 +136,15 @@ fn provider_choices() -> clap::builder::PossibleValuesParser {
 /// An unknown period (Click's `ClickException`, exit 1), a missing store, a
 /// SQLite failure, or the unported refresh pass.
 pub fn run_report(args: &ReportArgs) -> Result<Output> {
-    // `_ = provider  # stub: wired in Plan C`. Named so the drop is deliberate.
-    let _stub = &args.provider;
     let scope = match parse_period(&args.period, Instant::now_utc()) {
         Ok(scope) => scope,
         Err(message) => return Ok(click_exception(&message)),
     };
+    let provider = Some(args.provider.as_str()).filter(|name| *name != "all");
     emit(
         &args.ingest,
         &scope,
+        provider,
         &args.include,
         &args.exclude,
         &args.format,
@@ -180,6 +175,7 @@ fn run_fixed_period(args: &PeriodArgs, spec: &str) -> Result<Output> {
     emit(
         &args.ingest,
         &scope,
+        None,
         &args.include,
         &args.exclude,
         &args.format,
@@ -189,11 +185,12 @@ fn run_fixed_period(args: &PeriodArgs, spec: &str) -> Result<Output> {
 fn emit(
     ingest: &IngestFlags,
     scope: &Scope,
+    provider: Option<&str>,
     include: &[String],
     exclude: &[String],
     format: &str,
 ) -> Result<Output> {
-    let report = build(ingest, scope, include, exclude)?;
+    let report = build(ingest, scope, provider, include, exclude)?;
     Ok(emit_report(&report, format))
 }
 
@@ -206,7 +203,12 @@ pub fn emit_report(report: &Report, format: &str) -> Output {
     if format == "json" {
         return Output::ok(format!("{}\n", render::render_json(&report.to_value())));
     }
-    Output::ok(render::render_text(report, console_width()))
+    let home = paths::home_dir();
+    Output::ok(render::render_text(
+        report,
+        console_width(),
+        home.as_deref(),
+    ))
 }
 
 /// `Console.width` — `$COLUMNS`, else 80.
@@ -227,23 +229,39 @@ pub fn console_width() -> usize {
 /// Open the store, honour the refresh decision, build the report.
 ///
 /// # Errors
-/// A missing store (DIV-239), a SQLite failure, or the unported refresh pass
-/// (DIV-238).
+/// A store that cannot be opened or read.
 pub fn build(
     ingest: &IngestFlags,
     scope: &Scope,
+    provider: Option<&str>,
     include: &[String],
     exclude: &[String],
 ) -> Result<Report> {
     let conn = open_store()?;
     guard_refresh(&conn, ingest)?;
-    let engine = engine_for_cli(package_dir().as_deref())?;
-    // `list(include) or None` — an EMPTY tuple becomes `None`, which is not the
-    // same as an empty list: `build_report` treats `[]` as "keep nothing" and
-    // `None` as "keep everything". Python's truthiness is the filter here.
-    let include = (!include.is_empty()).then_some(include);
-    let exclude = (!exclude.is_empty()).then_some(exclude);
-    build_report(&conn, scope, include, exclude, &engine).context("build_report")
+    let (include, exclude) = (called(include), called(exclude));
+    build_report_for(
+        &conn,
+        scope,
+        provider,
+        include.as_deref(),
+        exclude.as_deref(),
+    )
+    .context("build_report")
+}
+
+/// The projects given with `--project`, by every name they may have
+/// ([`paths::names_of`]). None given is no filter.
+#[must_use]
+pub fn called(projects: &[String]) -> Option<Vec<String>> {
+    let home = paths::home_dir();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    (!projects.is_empty()).then(|| {
+        projects
+            .iter()
+            .flat_map(|name| paths::names_of(name, home.as_deref(), &cwd))
+            .collect()
+    })
 }
 
 /// `_open_store()` — `db.connect(deps.store_path)` + `schema.apply(conn)`.
@@ -282,21 +300,87 @@ pub fn open_store() -> Result<Connection> {
     Ok(conn)
 }
 
-/// `_maybe_refresh_store` — the decision, and a loud failure where the pass
-/// would run.
+/// Read what the agents wrote since the store last did, if it is behind.
+///
+/// While the dashboard runs, its watcher does this. A read that fails is
+/// reported and the command answers from what the store has.
 ///
 /// # Errors
-/// When the decision says a pass must run (DIV-238), or when the staleness
-/// probe fails.
+/// When the store cannot be asked how old it is.
 pub fn guard_refresh(conn: &Connection, ingest: &IngestFlags) -> Result<()> {
     let now = stax_core::queries::pytime::now_micros();
-    anyhow::ensure!(
-        !ensure_fresh_decision(conn, ingest.do_ingest, ingest.auto(), now)?,
-        "this verb wants an ingest+backfill pass (the store is stale, or --ingest was given) \
-         and that pass is not ported yet — RS-8-104 / RS-8-089. Re-run with \
-         --no-auto-ingest to read the store as it stands."
-    );
+    if !needs_refresh(conn, ingest.do_ingest, ingest.auto(), now)? {
+        return Ok(());
+    }
+    let path = stax_core::settings::app_dir().join(lock::FILE_NAME);
+    if let Some(reader) = lock::reader(&path) {
+        if let Doing::Reading { done, files } = reader.doing {
+            eprintln!(
+                "Sessions are still being read ({} of {} files), so this is not everything yet.",
+                grouped(done),
+                grouped(files)
+            );
+        }
+        return Ok(());
+    }
+    // Somebody was faster.
+    let Some(mut lock) = lock::acquire(&path) else {
+        return Ok(());
+    };
+    if let Err(err) = read_new_sessions(conn, &mut lock) {
+        eprintln!("Could not read new sessions: {err:#}");
+    }
     Ok(())
+}
+
+/// Read what is new and put right what an earlier version stored, saying on
+/// stderr how far it is.
+///
+/// # Errors
+/// When the logs could not be read.
+pub(crate) fn read_new_sessions(conn: &Connection, lock: &mut LockHandle) -> Result<CycleReport> {
+    let engine = engine_for_cli(package_dir().as_deref())?;
+    let on_terminal = std::io::stderr().is_terminal();
+    let mut said = std::time::Instant::now();
+    // What comes next is written over it.
+    eprint!(
+        "Reading new sessions...{}",
+        if on_terminal { '\r' } else { '\n' }
+    );
+    let done = watcher::bring_up_to_date(
+        conn,
+        &stax_adapters::registry::registered(),
+        &NormalizeContext::new(engine),
+        &SystemClock,
+        Some(&stax_core::settings::app_dir().join("search_index.db")),
+        &AtomicBool::new(false),
+        &mut |doing| {
+            if said.elapsed() < Duration::from_millis(200) {
+                return;
+            }
+            said = std::time::Instant::now();
+            lock.say(doing);
+            if on_terminal {
+                let what = match doing {
+                    Doing::Reading { done, files } => format!(
+                        "Reading new sessions: {} of {} files",
+                        grouped(done),
+                        grouped(files)
+                    ),
+                    Doing::Correcting | Doing::Watching => "Adding up...".to_owned(),
+                };
+                eprint!("\x1b[K{what}\r");
+            }
+        },
+    );
+    if on_terminal {
+        eprint!("\x1b[K");
+    }
+    done
+}
+
+pub(crate) fn grouped(n: usize) -> String {
+    py_thousands(i64::try_from(n).unwrap_or(i64::MAX))
 }
 
 /// `click.ClickException(msg)` — `Error: {msg}` on stderr, exit **1**.

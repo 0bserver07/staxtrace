@@ -318,8 +318,8 @@ fn read_session_meta(path: &Path) -> (String, String) {
 /// The `.settings.json` side-car: `(model, session totals)` (`_load_settings`).
 ///
 /// A missing, unreadable, or non-object side-car is `(None, zeros)` — never an
-/// error. `thinkingTokens` folds into `output` so the Anthropic pricer bills the
-/// session the way Anthropic does.
+/// error. `thinkingTokens` folds into `output` so the
+/// session is billed the way Anthropic does.
 #[must_use]
 pub fn load_settings(path: &Path) -> (Option<String>, Tokens) {
     if !path.is_file() {

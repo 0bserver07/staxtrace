@@ -1,38 +1,15 @@
-//! `routes/pricing.py` — 1 endpoint, wave 5 (batch A).
-//!
-//! | Item | Method | FastAPI path | axum path | State |
-//! |---|---|---|---|---|
-//! | `RS-5-094` | `GET` | `/api/pricing/doctor` | `/api/pricing/doctor` | ported |
-//!
-//! `assemble_pricing_health` is the whole module: three read-only sweeps over
-//! `usage_events`, each guarded by a `sqlite_master` probe so a fresh install
-//! answers `ok` instead of 500ing, plus a freshness probe of the on-disk
-//! LiteLLM overlay that deliberately does **not** fetch.
-//!
-//! # The assembler moved; this file is the HTTP shell
-//!
-//! `cli.py`'s `pricing doctor` verb imports **this route module's**
-//! `assemble_pricing_health`, exactly as its `worktrees list` imports the
-//! worktrees route's assembler. `stax-cli` may not link `stax-server`
-//! (DIV-279), so the one implementation lives in
-//! [`stax_reports::pricing_doctor`] and both surfaces call it — DIV-375's close
-//! applied before the fork rather than after it. What stays here is what is
-//! genuinely HTTP: two query parameters, their FastAPI-ordered validation, and
-//! the primed engine the *server* prices with.
-//!
-//! * **The estimate prices through the *primed* book.** `server.py`'s lifespan
-//!   flips `infra.costs` onto the `price_book` table before it serves a byte, so
-//!   the `estimated_delta_usd` figures here are book-priced, not manifest-priced.
-//!   [`crate::pricing::engine`] pins the Rust half to the same source — this is
-//!   RS-3-082's seam, and reading the manifest instead would quietly change
-//!   every dollar in the payload. The CLI verb passes the *manifest* engine for
-//!   the mirror-image reason: `cli.py` never calls `use_price_book_store`.
+//! What models cost: `GET /api/pricing` lists the price table this build carries,
+//! `GET /api/pricing/doctor` says which models it has no price for. The report is
+//! [`stax_reports::pricing_doctor`], which `stax pricing doctor` prints too.
 
 use axum::Router;
 use axum::extract::{RawQuery, State};
 use axum::http::StatusCode;
 use axum::routing::get;
-use stax_reports::pricing_doctor::{DEFAULT_LIMIT, DEFAULT_STALE_DAYS, assemble_pricing_health};
+use serde_json::{Map, Value, json};
+use stax_etl::pricing::costs::PricingEngine;
+use stax_etl::pricing::{MILLION, today};
+use stax_reports::pricing_doctor::{DEFAULT_LIMIT, assemble_pricing_health};
 
 use crate::json::{HandlerResult, HttpError, JsonBody, join_failure, validation_422};
 use crate::qs::Query;
@@ -40,7 +17,34 @@ use crate::state::AppState;
 
 /// Mount this module's endpoints onto `router`.
 pub fn register(router: Router<AppState>) -> Router<AppState> {
-    router.route("/api/pricing/doctor", get(get_pricing_doctor))
+    router
+        .route("/api/pricing", get(get_pricing))
+        .route("/api/pricing/doctor", get(get_pricing_doctor))
+}
+
+/// Every model name with today's rates in dollars per token, and the day the
+/// table was last compared with the vendors' own pages.
+async fn get_pricing(State(state): State<AppState>) -> HandlerResult {
+    tokio::task::spawn_blocking(move || {
+        let engine = engine(&state)?;
+        let mut models = Map::new();
+        for (model, rates) in engine.rate_card(&today()) {
+            models.insert(
+                model.to_owned(),
+                json!({
+                    "input_cost_per_token": rates.input / MILLION,
+                    "output_cost_per_token": rates.output / MILLION,
+                    "cache_creation_cost_per_token": rates.cache_write / MILLION,
+                    "cache_creation_1h_cost_per_token": rates.cache_write_1h / MILLION,
+                    "cache_read_cost_per_token": rates.cache_read / MILLION,
+                }),
+            );
+        }
+        let body = json!({"checked": engine.checked(), "pricing": Value::Object(models)});
+        Ok(JsonBody::ok(body))
+    })
+    .await
+    .map_err(|err| join_failure(&err))?
 }
 
 async fn get_pricing_doctor(
@@ -48,32 +52,58 @@ async fn get_pricing_doctor(
     RawQuery(raw): RawQuery,
 ) -> HandlerResult {
     let query = Query::parse(raw.as_deref().unwrap_or_default());
-    // FastAPI validates BOTH parameters before the handler body runs, and
-    // reports the FIRST failure in declaration order (`stale_days`, then
-    // `limit`) — so a request with two bad values names `stale_days`.
-    let stale_days = match query.int_or("stale_days", DEFAULT_STALE_DAYS) {
-        Ok(value) => value,
-        Err(err) => return Ok(validation_422(&err)),
-    };
     let limit = match query.int_or("limit", DEFAULT_LIMIT) {
         Ok(value) => value,
         Err(err) => return Ok(validation_422(&err)),
     };
 
     tokio::task::spawn_blocking(move || {
-        let conn = state
-            .connect()
-            .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-        let engine = crate::pricing::engine(&conn, state.package_dir())
-            .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-        let app_dir = state
-            .store_path()
-            .parent()
-            .map(std::path::Path::to_path_buf);
-        assemble_pricing_health(&conn, &engine, app_dir.as_deref(), stale_days, limit)
+        let conn = state.connect().map_err(failed)?;
+        assemble_pricing_health(&conn, &engine(&state)?, limit)
             .map(JsonBody::ok)
-            .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+            .map_err(failed)
     })
     .await
     .map_err(|err| join_failure(&err))?
+}
+
+fn engine(state: &AppState) -> Result<PricingEngine, HttpError> {
+    let conn = state.connect().map_err(failed)?;
+    crate::pricing::engine(&conn, state.package_dir()).map_err(failed)
+}
+
+fn failed(err: impl std::fmt::Display) -> HttpError {
+    HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt as _;
+
+    #[tokio::test]
+    async fn the_price_list_has_todays_rates_and_the_day_it_was_checked() {
+        let dir = std::env::temp_dir().join(format!("stax-price-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let store = dir.join("store.db");
+        drop(rusqlite::Connection::open(&store).expect("store"));
+        let assets = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let state = AppState::new(store, assets, crate::state::Config::default());
+        let request = Request::get("/api/pricing").body(Body::empty());
+        let response = register(Router::new())
+            .with_state(state)
+            .oneshot(request.expect("request"))
+            .await
+            .expect("answer");
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.expect("body");
+        let list: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(list["checked"], PricingEngine::embedded().checked());
+        let opus = &list["pricing"]["claude-opus-5-6"];
+        assert_eq!(opus["input_cost_per_token"], 4e-6);
+        assert_eq!(opus["cache_creation_1h_cost_per_token"], 8e-6);
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
 }

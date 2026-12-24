@@ -7,18 +7,11 @@
 //     as inline ``ToolCallSurface`` blocks above the assistant bubble.
 //   * Sessions persist under a different ``localStorage`` key so the
 //     legacy chat history isn't accidentally co-mingled.
-//
-// When the user picks a model that the heuristic doesn't recognise as
-// supporting tool-calling, we still send the tools array but render a
-// pill above the composer so the user knows tool execution may be a
-// no-op.
 
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { IconAlertTriangle } from '@tabler/icons-react'
 import { ollamaApi } from '../../services/ollama'
-import { metaAgentApi, modelLikelySupportsTools } from '../../services/metaAgent'
+import { metaAgentApi } from '../../services/metaAgent'
 import type { OllamaModel } from '../../types/chat'
-import type { QADetailResponse } from '../../types/api'
 import type {
   MetaAgentEvent,
   MetaAgentMessage,
@@ -31,8 +24,6 @@ import ChatInput from './ChatInput'
 import ChatSessionManager from './ChatSessionManager'
 
 interface MetaAgentInterfaceProps {
-  currentQA: QADetailResponse | null
-  currentSessionFile: string | null
   selectedProject: string | null
 }
 
@@ -69,25 +60,7 @@ function saveSessions(sessions: MetaAgentSession[]) {
   }
 }
 
-function getContextLabel(
-  qa: QADetailResponse | null,
-  sessionFile: string | null,
-  project: string | null,
-): string {
-  if (qa) {
-    const preview = qa.question_text.substring(0, 40)
-    return preview.length < qa.question_text.length ? `${preview}...` : preview
-  }
-  if (sessionFile) return sessionFile.replace('.jsonl', '').substring(0, 30)
-  if (project) return project
-  return 'General'
-}
-
-export default function MetaAgentInterface({
-  currentQA,
-  currentSessionFile,
-  selectedProject,
-}: MetaAgentInterfaceProps) {
+export default function MetaAgentInterface({ selectedProject }: MetaAgentInterfaceProps) {
   const [sessions, setSessions] = useState<MetaAgentSession[]>(loadSessions)
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null)
   const [isGenerating, setIsGenerating] = useState(false)
@@ -105,11 +78,12 @@ export default function MetaAgentInterface({
     try {
       const modelList = await ollamaApi.listModels()
       setModels(modelList)
-      setModelsLoaded(true)
       if (modelList.length > 0 && !currentModel && modelList[0]) {
         setCurrentModel(modelList[0].name)
       }
     } catch {
+      setModels([])
+    } finally {
       setModelsLoaded(true)
     }
   }, [currentModel])
@@ -126,10 +100,8 @@ export default function MetaAgentInterface({
   }, [sessions])
 
   const createNewSession = useCallback(() => {
-    const label = getContextLabel(currentQA, currentSessionFile, selectedProject)
     const newSession: MetaAgentSession = {
       id: generateId(),
-      contextLabel: label,
       createdAt: new Date(),
       updatedAt: new Date(),
       messages: [],
@@ -138,7 +110,7 @@ export default function MetaAgentInterface({
     setSessions((prev) => [newSession, ...prev])
     setCurrentSessionId(newSession.id)
     return newSession.id
-  }, [currentQA, currentSessionFile, selectedProject])
+  }, [selectedProject])
 
   const handleSend = useCallback(
     async (content: string) => {
@@ -274,11 +246,10 @@ export default function MetaAgentInterface({
 
   const sessionSummaries = sessions.map((s) => ({
     id: s.id,
-    contextLabel: s.contextLabel,
+    // Called by its first question.
+    label: s.messages.find((m) => m.role === 'user')?.content ?? 'New conversation',
     updatedAt: s.updatedAt,
   }))
-
-  const toolsLikelyWork = modelLikelySupportsTools(currentModel)
 
   return (
     <div className="h-full flex flex-col bg-white dark:bg-gray-950">
@@ -295,21 +266,22 @@ export default function MetaAgentInterface({
         onNew={createNewSession}
         onDelete={handleDeleteSession}
       />
-      {!toolsLikelyWork && currentModel && (
-        <div
-          data-testid="meta-agent-tools-warning"
-          className="mx-3 mt-2 px-2 py-1.5 bg-amber-50 dark:bg-amber-900/20 border border-amber-300 dark:border-amber-800 rounded text-[11px] text-amber-800 dark:text-amber-300 flex items-center gap-1.5"
-        >
-          <IconAlertTriangle size={12} className="shrink-0" />
-          <span>
-            Tool-calling may not work with <span className="font-mono">{currentModel}</span> — pick a
-            tools-capable model (qwen2.5-coder, llama3.2…)
-          </span>
-        </div>
-      )}
       {error && (
         <div className="mx-3 mt-2 px-3 py-2 bg-red-100 dark:bg-red-900/20 border border-red-300 dark:border-red-800 rounded text-xs text-red-700 dark:text-red-400">
           {error}
+        </div>
+      )}
+      {modelsLoaded && models.length === 0 && (
+        <div
+          data-testid="meta-agent-no-models"
+          className="mx-3 mt-2 px-3 py-2 bg-amber-50 dark:bg-amber-900/20 border border-amber-300 dark:border-amber-800 rounded text-xs text-amber-800 dark:text-amber-300"
+        >
+          The chat answers with a model on this computer, through Ollama, and none was found at{' '}
+          <span className="font-mono">localhost:11434</span>. Start Ollama, get a model that can
+          call tools (<span className="font-mono">ollama pull qwen3</span>), then press the
+          button above. Ollama runs elsewhere? Set{' '}
+          <span className="font-mono">STAXTRACE_OLLAMA_URL</span> before{' '}
+          <span className="font-mono">stax start</span>.
         </div>
       )}
       <MetaAgentMessageList messages={messages} />

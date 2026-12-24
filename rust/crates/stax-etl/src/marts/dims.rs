@@ -11,38 +11,30 @@
 //! counts equal `get_project_stats` (the Python suite's equivalence tests pin
 //! it).
 //!
-//! # This is where DIV-002 lands in a column
-//!
-//! The classifier's fall-through sends every unplaceable entry to `"assistant"`.
-//! On the maintainer's store that is 5,656 legacy-history user turns counted as
-//! assistant messages, and it is *also* why 57 of 243 events-backed rows report
-//! `total_commands = 0`. Cent-exact mart parity means reproducing both numbers
-//! exactly (§6b divergence 2), so nothing here rounds the corner off.
-//!
 //! # Only what is new is read again
 //!
 //! `project_mart` and `command_day_mart` are both counted from a project's
 //! messages, and both used to read all of them each time the project gained
 //! one. On a machine where agents work all day that was 157,000 messages, twice,
 //! for a few hundred new ones. [`totals`] counts a project whole once and
-//! remembers what everything up to some prompt added up to ([`Settled`]). After
-//! that it reads from that prompt on, as long as nothing arrived from before it.
+//! remembers what everything up to some message added up to ([`Settled`]). After
+//! that it reads from that message on, as long as nothing arrived from before it.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::Result;
 use rusqlite::Connection;
-use serde_json::Value;
 
-use crate::stats::command_analysis::{CommandAnalysis, command_analysis};
-use crate::stats::dataset::{Row, Window, entry, expected, walk};
-use crate::stats::enricher::{Builder, Detail, EnrichedDataset, Record, assemble};
+use super::command;
+use super::watermark::{get_watermark, set_watermark};
+use crate::stats::dataset::{Row, Window, expected, walk};
+use crate::stats::enricher::{Builder, Detail, Record};
 use crate::stats::pytext::{py_char_prefix, py_json_dumps_counter};
 
 /// How many of a project's latest messages to read again each time, at least.
 /// Messages arrive a little out of order when several sessions run at once, and
-/// one from before the settled prompt costs a whole count.
+/// one from before the settled ones costs a whole count.
 const KEEP: usize = 5_000;
 
 /// What a run of a project's messages adds up to.
@@ -65,27 +57,22 @@ pub(super) struct Totals {
     /// `len(EnrichedDataset.records)` — the all-kinds record count `errors.rate`
     /// divides by. Distinct from `total_messages`, which is billable events.
     records: i64,
-    /// `_CacheCollector.w_read` — the `cache.hit_rate` numerator.
-    cache_read_messages: i64,
     /// `_ErrorsCollector.by_category`, in order of first occurrence: that is
     /// the order `json.dumps` writes a `Counter` in.
     errors: Vec<(String, i64)>,
-    /// `_command_analysis`'s numerators.
-    analysis: CommandAnalysis,
+    /// Commands whose reply the user cut short.
+    interrupted: i64,
+    /// Tools called for the commands.
+    command_tools: i64,
+    /// Replies of the model to the commands.
+    command_steps: i64,
+    /// The sessions that are at a command, and whether nothing has said yet that
+    /// its reply was cut short.
+    at: BTreeMap<Arc<str>, bool>,
 }
 
 impl Totals {
-    fn of(dataset: &EnrichedDataset) -> Self {
-        let mut totals = Self {
-            analysis: command_analysis(dataset),
-            ..Self::default()
-        };
-        for record in &dataset.records {
-            totals.tally(record);
-        }
-        totals
-    }
-
+    /// Count the next record in time order.
     fn tally(&mut self, record: &Record) {
         self.records += 1;
         if record.has_tool_result {
@@ -93,58 +80,44 @@ impl Totals {
         }
         if record.kind == "user" {
             self.user += 1;
-            if record.is_prompt() && !record.content_is_interrupt {
-                self.commands += 1;
-                if record.is_timed() {
-                    let day = py_char_prefix(&record.timestamp, 10);
-                    *self.days.entry(day.to_owned()).or_default() += 1;
-                }
-            }
         } else if record.kind == "assistant" {
             self.assistant += 1;
             if !record.tools.is_empty() {
                 self.tool_use += 1;
             }
-            if record.cache_read_truthy {
-                self.cache_read_messages += 1;
+        }
+        if record.is_prompt() {
+            self.tally_prompt(record);
+        } else if let Some(open) = self.at.get_mut(&record.session_id) {
+            if record.kind == "assistant" {
+                self.command_steps += 1;
+                self.command_tools += i64::try_from(record.tools.len()).unwrap_or(i64::MAX);
+            }
+            if record.cuts_short() && std::mem::take(open) {
+                self.interrupted += 1;
             }
         }
         if record.is_error {
             // `rec.error_category or "Other"` — falsy includes the empty string.
             let category = record.error_category.as_deref().filter(|c| !c.is_empty());
-            self.count_error(category.unwrap_or("Other"), 1);
+            self.count_error(category.unwrap_or("Other"));
         }
     }
 
-    fn count_error(&mut self, category: &str, n: i64) {
+    fn tally_prompt(&mut self, record: &Record) {
+        self.commands += 1;
+        self.at.insert(Arc::clone(&record.session_id), true);
+        if record.is_timed() {
+            let day = py_char_prefix(&record.timestamp, 10);
+            *self.days.entry(day.to_owned()).or_default() += 1;
+        }
+    }
+
+    fn count_error(&mut self, category: &str) {
         match self.errors.iter_mut().find(|(known, _)| known == category) {
-            Some((_, count)) => *count += n,
-            None => self.errors.push((category.to_owned(), n)),
+            Some((_, count)) => *count += 1,
+            None => self.errors.push((category.to_owned(), 1)),
         }
-    }
-
-    /// Put `later`, the messages that follow these, on the end (`sign` 1) or
-    /// take them off it again (-1).
-    fn add(&mut self, later: &Self, sign: i64) {
-        self.user += sign * later.user;
-        self.assistant += sign * later.assistant;
-        self.tool_use += sign * later.tool_use;
-        self.tool_result += sign * later.tool_result;
-        self.commands += sign * later.commands;
-        self.records += sign * later.records;
-        self.cache_read_messages += sign * later.cache_read_messages;
-        self.analysis.commands_followed_by_interruption +=
-            sign * later.analysis.commands_followed_by_interruption;
-        self.analysis.total_tools_used += sign * later.analysis.total_tools_used;
-        self.analysis.total_assistant_steps += sign * later.analysis.total_assistant_steps;
-        for (category, n) in &later.errors {
-            self.count_error(category, sign * n);
-        }
-        self.errors.retain(|(_, n)| *n != 0);
-        for (day, n) in &later.days {
-            *self.days.entry(day.clone()).or_default() += sign * n;
-        }
-        self.days.retain(|_, n| *n != 0);
     }
 
     fn errors_total(&self) -> i64 {
@@ -152,16 +125,11 @@ impl Totals {
     }
 }
 
-/// A project's totals up to a prompt it has moved on from.
-///
-/// Cutting there is safe because nothing after a prompt changes what was
-/// counted before it: a prompt ends the reply to the one before, whichever
-/// session either is in, and the only messages merged with one another share
-/// their time. So the totals are the settled ones plus those of the rest.
+/// A project's totals up to some message.
 #[derive(Debug, Clone)]
 struct Settled {
     totals: Totals,
-    /// The prompt's time. It and everything later is not in `totals`.
+    /// The message's time. It and everything later is not in `totals`.
     from: String,
     /// The lowest id of a message not in `totals`.
     first_id: i64,
@@ -261,50 +229,55 @@ fn count(
             messages += 1;
         }
         last_id = last_id.max(row.id);
-        push(&mut records, row);
+        push(conn, &mut records, row)
     })?;
 
-    let dataset = records.finish_in_time_order();
-    let mut before = match &settled {
-        Some(settled) => settled.totals.clone(),
-        None => Totals::default(),
-    };
-    before.add(&Totals::of(&dataset), 1);
-    let totals = before.clone();
-
-    let settled = match cut(&dataset.records, keep) {
-        Some(at) => {
-            let mut records = dataset.records;
-            let rest = records.split_off(at);
-            let from = rest[0].timestamp.clone();
-            let first_id = rest.iter().map(|r| r.row_id).min().unwrap_or_default();
-            before.add(&Totals::of(&assemble(rest)), -1);
-            Some(Settled {
-                totals: before,
-                from,
-                first_id,
-                last_id,
-                messages,
-            })
-        }
-        None => settled.map(|settled| Settled {
+    let records = records.in_time_order();
+    let mut totals = settled
+        .as_ref()
+        .map(|settled| settled.totals.clone())
+        .unwrap_or_default();
+    let at = cut(&records, keep);
+    for record in &records[..at.unwrap_or_default()] {
+        totals.tally(record);
+    }
+    let rest = &records[at.unwrap_or_default()..];
+    let settled = match (at, settled) {
+        (Some(_), _) => Some(Settled {
+            totals: totals.clone(),
+            from: rest[0].timestamp.clone(),
+            first_id: rest.iter().map(|r| r.row_id).min().unwrap_or_default(),
+            last_id,
+            messages,
+        }),
+        (None, settled) => settled.map(|settled| Settled {
             last_id,
             messages,
             ..settled
         }),
     };
+    for record in rest {
+        totals.tally(record);
+    }
     Ok((totals, settled))
 }
 
-/// The last prompt with `keep` records after it that is the first of its time.
+/// The last record with `keep` records after it that is the first of its time,
+/// and that no reply from before it goes on after.
 ///
 /// `None` when a row without a time of its own took one from its payload: such
 /// a record isn't where its time says it is.
 fn cut(records: &[Record], keep: usize) -> Option<usize> {
     let end = records.len().checked_sub(keep)?;
-    let at = (1..end)
-        .rev()
-        .find(|&i| records[i].is_prompt() && records[i - 1].timestamp < records[i].timestamp)?;
+    let mut at = None;
+    let mut ended = "";
+    for (i, record) in records[..end].iter().enumerate() {
+        if i > 0 && *ended < *record.timestamp {
+            at = Some(i);
+        }
+        ended = ended.max(record.ended());
+    }
+    let at = at?;
     records
         .iter()
         .all(|r| r.is_timed() || r.timestamp.is_empty())
@@ -327,7 +300,6 @@ pub fn refresh_message_dims(conn: &Connection, project_ids: &[i64]) -> Result<()
          total_records = ?, \
          total_errors = ?, \
          errors_by_category = ?, \
-         total_cache_read_messages = ?, \
          total_commands_followed_by_interruption = ?, \
          total_command_tools = ?, \
          total_command_steps = ? \
@@ -345,50 +317,89 @@ pub fn refresh_message_dims(conn: &Connection, project_ids: &[i64]) -> Result<()
             t.records,
             t.errors_total(),
             py_json_dumps_counter(&t.errors),
-            t.cache_read_messages,
-            t.analysis.commands_followed_by_interruption,
-            t.analysis.total_tools_used,
-            t.analysis.total_assistant_steps,
+            t.interrupted,
+            t.command_tools,
+            t.command_steps,
             pid,
         ])?;
     }
     Ok(())
 }
 
-fn push(records: &mut Builder, row: Row<'_>) {
-    if let Some(payload) = parse(row.raw_json) {
-        let timestamp = row.timestamp.as_deref();
-        let entry = entry(payload, timestamp, row.session_id, row.provider);
-        records.push_row(row.id, timestamp, entry);
-    }
+/// Which way of reading a message the stored counts come from. Raise it when
+/// that changes, and every project is counted again, once.
+const READING: i64 = 3;
+
+/// The row of `mart_watermark` with the [`READING`] of a store. The number in it
+/// is not that of an event.
+pub const COUNTED_BY: &str = "message_counts";
+
+/// Take note that every project was counted by this [`READING`].
+pub(super) fn all_counted(conn: &Connection, now: &str) -> Result<()> {
+    set_watermark(conn, COUNTED_BY, READING, now)
 }
 
-/// One row's payload, its text dropped. `None` skips the row.
+/// Count every project's messages again if they were last counted by a build that
+/// read them differently. Returns whether there was a need to.
 ///
-/// Both Python counters open with the identical guard, so one filter serves
-/// both:
-///
-/// ```text
-/// try:
-///     payload = json.loads(rj) if rj else {}
-/// except (json.JSONDecodeError, TypeError, ValueError):
-///     continue
-/// if not isinstance(payload, dict):
-///     continue
-/// ```
-///
-/// The `if rj else {}` is not a convenience — a NULL or empty `raw_json` is
-/// **processed as an empty dict**, not skipped, and an empty dict has no
-/// `type` and no `message.role`, so DIV-002's fall-through files it as an
-/// *assistant message*. It then also counts as an assistant step of whatever
-/// command precedes it. A port that treats "nothing to parse" as "nothing to
-/// count" reads the same and moves four columns.
-fn parse(raw_json: Option<String>) -> Option<Value> {
-    let payload = match raw_json.as_deref() {
-        None | Some("") => Value::Object(serde_json::Map::new()),
-        Some(text) => super::json::loads(Some(text))?,
-    };
-    payload.is_object().then_some(payload)
+/// # Errors
+/// Any SQLite error. The next call starts over, as it does after a stop.
+pub(crate) fn recount_if_read_differently(
+    conn: &Connection,
+    now: &str,
+    keep_going: &dyn Fn() -> bool,
+) -> Result<bool> {
+    if get_watermark(conn, COUNTED_BY)? == READING {
+        return Ok(false);
+    }
+    let projects: Vec<i64> = conn
+        .prepare("SELECT project_id FROM project_mart")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for project_id in projects {
+        if !keep_going() {
+            return Ok(true);
+        }
+        refresh_message_dims(conn, &[project_id])?;
+        command::recount_days(conn, project_id)?;
+        correct_starts(conn, project_id)?;
+    }
+    all_counted(conn, now)?;
+    Ok(true)
+}
+
+/// Set when the project's sessions began. Early builds took the end of what they
+/// read first for the beginning, so those sessions seem to have lasted no time.
+fn correct_starts(conn: &Connection, project_id: i64) -> Result<()> {
+    let sessions: Vec<i64> = conn
+        .prepare_cached("SELECT id FROM sessions WHERE project_id = ?")?
+        .query_map([project_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut first = conn.prepare_cached(FIRST_TS_SQL)?;
+    let mut correct = conn
+        .prepare_cached("UPDATE sessions SET first_ts = ?2 WHERE id = ?1 AND first_ts IS NOT ?2")?;
+    for session in sessions {
+        let began: Option<String> = first.query_row([session], |row| row.get(0))?;
+        if began.is_some() {
+            correct.execute(rusqlite::params![session, began])?;
+        }
+    }
+    Ok(())
+}
+
+const FIRST_TS_SQL: &str =
+    "SELECT MIN(timestamp) FROM messages WHERE session_fk = ? AND timestamp <> ''";
+
+/// Add a row's record. A message without a line of its own counts as a reply; a
+/// line that can't be read counts for nothing.
+fn push(conn: &Connection, records: &mut Builder, mut row: Row<'_>) -> rusqlite::Result<()> {
+    if row.raw_json.as_deref().unwrap_or_default().is_empty() {
+        row.raw_json = Some("{}".to_owned());
+    }
+    if let Some(entry) = row.entry(conn)? {
+        records.push_row(row.id, row.timestamp.as_deref(), entry);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -429,6 +440,7 @@ mod tests {
             let mut walked: Vec<(Option<String>, i64)> = Vec::new();
             walk(&conn, &[*pid], Window::default(), |row| {
                 walked.push((row.timestamp, row.id));
+                Ok(())
             })
             .unwrap();
             walked.sort_by(|a, b| a.0.cmp(&b.0));
@@ -497,6 +509,8 @@ mod tests {
 
     use super::super::testdb;
     use super::*;
+    use crate::pricing::PricingEngine;
+    use crate::stats::dataset::project_stats;
 
     fn row(raw: &str, ts: &str) -> Row<'static> {
         Row {
@@ -509,21 +523,16 @@ mod tests {
     }
 
     fn count_rows(rows: Vec<Row<'_>>) -> Totals {
+        let conn = Connection::open_in_memory().unwrap();
         let mut records = Builder::new(Detail::Lean);
         for row in rows {
-            push(&mut records, row);
+            push(&conn, &mut records, row).unwrap();
         }
-        Totals::of(&records.finish_in_time_order())
-    }
-
-    #[test]
-    fn div_002_a_legacy_user_turn_is_counted_as_an_assistant_message() {
-        // No `type`, no `message.role` — exactly the shape behind the 5,656.
-        let rows = vec![row(r#"{"message":{"content":"legacy user text"}}"#, "t1")];
-        let totals = count_rows(rows);
-        assert_eq!(totals.user, 0, "the bug: this IS a user turn");
-        assert_eq!(totals.assistant, 1, "…and Python counts it as an assistant");
-        assert_eq!(totals.commands, 0, "…so it is not a command either");
+        let mut totals = Totals::default();
+        for record in records.in_time_order() {
+            totals.tally(&record);
+        }
+        totals
     }
 
     #[test]
@@ -592,9 +601,9 @@ mod tests {
     #[test]
     fn an_empty_raw_json_is_counted_as_an_assistant_not_skipped() {
         // `json.loads(rj) if rj else {}` — NULL and '' become an empty dict,
-        // which has no `type` and no `message.role`, so DIV-002's fall-through
-        // files it as an assistant message AND as a step of the command before
-        // it. "Nothing to parse" is not "nothing to count".
+        // which says of no one that it is theirs, so it is filed as an assistant
+        // message and as a step of the command before it. "Nothing to parse" is not
+        // "nothing to count".
         let rows = vec![
             row(r#"{"type":"human","message":{"content":"go"}}"#, "t1"),
             Row {
@@ -611,7 +620,7 @@ mod tests {
         );
         assert_eq!(totals.records, 3);
         assert_eq!(
-            totals.analysis.total_assistant_steps, 2,
+            totals.command_steps, 2,
             "…and both are steps of the command"
         );
     }
@@ -650,27 +659,6 @@ mod tests {
     }
 
     #[test]
-    fn cache_read_messages_count_assistant_records_with_cache_tokens() {
-        let rows = vec![
-            row(
-                r#"{"type":"assistant","message":{"usage":{"cache_read_input_tokens":10}}}"#,
-                "t1",
-            ),
-            row(
-                r#"{"type":"assistant","message":{"usage":{"cache_read_input_tokens":0}}}"#,
-                "t2",
-            ),
-            // A user turn with cache tokens is not counted — assistant only.
-            row(
-                r#"{"type":"human","message":{"usage":{"cache_read_input_tokens":99}}}"#,
-                "t3",
-            ),
-        ];
-        let totals = count_rows(rows);
-        assert_eq!(totals.cache_read_messages, 1);
-    }
-
-    #[test]
     fn the_column_timestamp_wins_over_the_payloads_own() {
         // `build_enriched_dataset`'s rule, and it changes the interaction order.
         let rows = vec![
@@ -687,29 +675,122 @@ mod tests {
         // With the column timestamps (a < b) the assistant follows the user and
         // counts as its step. With the payload ones (z-late > a-early) it would
         // precede it and count as nothing.
-        assert_eq!(totals.analysis.total_assistant_steps, 1);
+        assert_eq!(totals.command_steps, 1);
     }
 
     #[test]
-    fn command_numerators_come_from_the_real_command_analysis() {
-        let rows = vec![
-            row(r#"{"type":"human","message":{"content":"go"}}"#, "t1"),
-            row(
-                r#"{"type":"assistant","message":{"content":[
-                    {"type":"tool_use","id":"a","name":"Read","input":{}},
-                    {"type":"tool_use","id":"b","name":"Edit","input":{}}]}}"#,
-                "t2",
-            ),
-            row(
-                r#"{"type":"human","message":{"content":"[Request interrupted by user for tool use]"}}"#,
-                "t3",
-            ),
-        ];
-        let totals = count_rows(rows);
-        assert_eq!(totals.analysis.total_tools_used, 2);
-        assert_eq!(totals.analysis.total_assistant_steps, 1);
-        assert_eq!(totals.analysis.commands_followed_by_interruption, 1);
-        assert_eq!(totals.records, 3);
+    fn a_command_has_the_replies_of_its_own_session() {
+        let ask = r#"{"type":"human","message":{"content":"go"}}"#;
+        let note = r#"{"type":"human","message":{"content":"[Request interrupted by user for tool use]"}}"#;
+        let tools = r#"{"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"a","name":"Read","input":{}},
+            {"type":"tool_use","id":"b","name":"Edit","input":{}}]}}"#;
+        let aborted = r#"{"type":"assistant","message":{"content":
+            " API Error: Request was aborted. "}}"#;
+        let other = |raw, time| Row {
+            session_id: "s2",
+            ..row(raw, time)
+        };
+        let numbers = |rows| {
+            let totals = count_rows(rows);
+            let Totals {
+                commands,
+                command_steps,
+                command_tools,
+                interrupted,
+                ..
+            } = totals;
+            (commands, command_steps, command_tools, interrupted)
+        };
+        assert_eq!(
+            numbers(vec![row(ask, "t1"), row(tools, "t2"), row(note, "t3")]),
+            (1, 1, 2, 1)
+        );
+        // Nobody asked for what comes first.
+        assert_eq!(
+            numbers(vec![row(tools, "t1"), row(note, "t2"), row(tools, "t3")]),
+            (0, 0, 0, 0)
+        );
+        // What was under way when the user stopped it can still come in.
+        assert_eq!(
+            numbers(vec![row(ask, "t1"), row(note, "t2"), row(tools, "t3")]),
+            (1, 1, 2, 1)
+        );
+        // The other session's reply goes on, and only that one is cut short.
+        assert_eq!(
+            numbers(vec![
+                other(ask, "t1"),
+                row(ask, "t2"),
+                other(tools, "t3"),
+                row(tools, "t4"),
+                other(aborted, "t5"),
+                other(note, "t6"),
+                row(tools, "t7"),
+            ]),
+            (2, 4, 6, 1)
+        );
+    }
+
+    #[test]
+    fn what_a_sub_agent_does_is_for_the_command_at_the_time() {
+        let ask = r#"{"type":"user","message":{"role":"user","content":"go"}}"#;
+        let errand = r#"{"type":"user","isSidechain":true,"agentId":"a1",
+            "message":{"role":"user","content":"look there"}}"#;
+        let call = r#"{"type":"assistant","isSidechain":true,"agentId":"a1",
+            "message":{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Read"}]}}"#;
+        let result = r#"{"type":"user","isSidechain":true,"agentId":"a1",
+            "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a"}]}}"#;
+        let totals = count_rows(vec![
+            row(ask, "t1"),
+            row(errand, "t2"),
+            row(call, "t3"),
+            row(result, "t4"),
+        ]);
+        assert_eq!((totals.commands, totals.user), (1, 2), "{totals:?}");
+        assert_eq!((totals.command_steps, totals.command_tools), (1, 1));
+        assert_eq!(totals.records, 4);
+    }
+
+    #[test]
+    fn prompts_taken_for_replies_are_counted_again_once() {
+        let c = Connection::open_in_memory().unwrap();
+        stax_core::schema::apply(&c).unwrap();
+        let prompt = r#"{"type":"response_item","payload":{"type":"message","role":"user"}}"#;
+        c.execute_batch(&format!(
+            "INSERT INTO projects (id, provider, slug, display_name, first_seen, last_modified) \
+             VALUES (1, 'codex', 'p', 'p', 0, 0);
+             INSERT INTO sessions (id, project_id, session_id, first_ts, last_ts) \
+             VALUES (1, 1, 's', '2026-09-01T00:00:09Z', '2026-09-01T00:00:09Z');
+             INSERT INTO messages_unknown (id, session_fk, seq, timestamp, role, content_text, \
+             tools_json, raw_json) VALUES (1, 1, 1, '2026-09-01T00:00:00Z', 'user', 'go', '[]', \
+             '{prompt}'), (2, 1, 2, '', 'user', '', '[]', '');
+             INSERT INTO project_mart (project_id, provider, slug, display_name, \
+             total_assistant_messages) VALUES (1, 'codex', 'p', 'p', 1);"
+        ))
+        .unwrap();
+        let counted = || -> (i64, i64, i64) {
+            c.query_row(
+                "SELECT total_user_messages, total_assistant_messages, \
+                 (SELECT SUM(command_count) FROM command_day_mart) FROM project_mart",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert!(recount_if_read_differently(&c, "t", &|| false).unwrap());
+        assert!(
+            recount_if_read_differently(&c, "t", &|| true).unwrap(),
+            "stopped before it was done"
+        );
+        assert_eq!(counted(), (2, 0, 1));
+        let began: String = c
+            .query_row("SELECT first_ts FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            began, "2026-09-01T00:00:00Z",
+            "not the end it was taken for"
+        );
+        assert!(!recount_if_read_differently(&c, "t", &|| true).unwrap());
     }
 
     #[test]
@@ -757,8 +838,10 @@ mod tests {
             self.id += 1;
             let session = i64::try_from(self.pick(3)).unwrap() + 1;
             let (id, tool) = (self.id, self.pick(40));
-            let raw = match self.pick(12) {
-                0 | 1 => format!(r#"{{"type":"human","message":{{"content":"ask {tool}"}}}}"#),
+            // Up to three lines in a row can be of one reply.
+            let reply = id / 3;
+            let raw = match self.pick(13) {
+                0 | 1 => format!(r#"{{"type":"human","message":{{"content":"ask {id}"}}}}"#),
                 2 => r#"{"type":"human","message":{"content":"[Request interrupted by user]"}}"#
                     .to_owned(),
                 3 => format!(
@@ -771,10 +854,12 @@ mod tests {
                     .to_owned(),
                 5 => "not json".to_owned(),
                 6 => r#"{"type":"summary","summary":"s"}"#.to_owned(),
+                7 => r#"{"type":"assistant","isSidechain":true,"agentId":"a1",
+                        "message":{"content":"API Error: Request was aborted."}}"#
+                    .to_owned(),
                 _ => format!(
-                    r#"{{"type":"assistant","message":{{"usage":{{"cache_read_input_tokens":{}}},
-                        "content":[{{"type":"tool_use","id":"t{tool}","name":"Read"}}]}}}}"#,
-                    tool % 2
+                    r#"{{"type":"assistant","message":{{"id":"m{reply}",
+                        "content":[{{"type":"tool_use","id":"t{id}","name":"Read"}}]}}}}"#
                 ),
             };
             testdb::message(&self.conn, id, session, id, time, "user", "", "[]", &raw);
@@ -794,7 +879,36 @@ mod tests {
     }
 
     #[test]
-    fn counting_from_a_settled_prompt_gives_the_whole_count() {
+    fn commands_are_counted_as_the_statistics_count_them() {
+        for seed in 1..=4 {
+            let mut project = Growing::new(seed * 104_729);
+            for i in 0..400 {
+                project.add(&format!("2026-09-{:02}T00:00:{:02}", i / 60 + 1, i % 60));
+            }
+            let (totals, _) = count(&project.conn, 1, None, KEEP).unwrap();
+            let engine = PricingEngine::embedded();
+            let statistics = project_stats(&project.conn, &[1], 0, &engine).unwrap();
+            let theirs = |name: &str| statistics["user_interactions"][name].as_i64().unwrap();
+            assert_eq!(
+                (
+                    totals.commands,
+                    totals.command_steps,
+                    totals.command_tools,
+                    totals.interrupted,
+                ),
+                (
+                    theirs("user_commands_analyzed"),
+                    theirs("total_assistant_steps"),
+                    theirs("total_tools_used"),
+                    theirs("commands_followed_by_interruption"),
+                )
+            );
+            assert!(totals.interrupted > 5 && totals.command_steps > 100);
+        }
+    }
+
+    #[test]
+    fn counting_from_a_settled_message_gives_the_whole_count() {
         let (mut short, mut long) = (0, 0);
         for seed in 1..=8 {
             let mut project = Growing::new(seed * 7_919);

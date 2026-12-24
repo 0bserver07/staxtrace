@@ -59,11 +59,13 @@ function withFetch(impl: (input: string, init?: RequestInit) => Promise<MockResp
 
 const sampleStatus: EtlStatusResponse = {
   watcher: {
-    enabled: true,
     running: true,
+    doing: 'watching',
+    files_read: null,
+    files: null,
     last_refresh_ts: '2026-05-04T12:00:00Z',
     seconds_since_refresh: 7,
-    events_in_last_cycle: 0,
+    lock_held_by: 4242,
   },
   marts: {
     daily_mart: { watermark: 1234, row_count: 100, last_refresh_ts: '2026-05-04T12:00:00Z' },
@@ -75,7 +77,7 @@ const sampleStatus: EtlStatusResponse = {
     by_provider: { claude: 800, codex: 300, cursor: 134 },
     by_cost_source: { actual: 1100, estimated: 134 },
   },
-  lag_seconds: 7,
+  events_behind: 0,
   health: 'live',
   current_job: null,
   last_job: null,
@@ -97,7 +99,7 @@ test('getEtlStatus parses the response shape', async () => {
     assert.equal(data.events.by_provider.claude, 800)
     assert.equal(data.watcher.running, true)
     assert.equal(data.marts.daily_mart!.row_count, 100)
-    assert.equal(data.lag_seconds, 7)
+    assert.equal(data.events_behind, 0)
   } finally {
     restore()
   }
@@ -277,49 +279,32 @@ for (const [secs, expected] of lagCases) {
 // formatEtlBadgeText — sentence-style label per health state.
 // ---------------------------------------------------------------------------
 
-test('formatEtlBadgeText: live shows synced-ago duration', () => {
-  const text = formatEtlBadgeText({ ...sampleStatus, health: 'live' })
-  assert.match(text, /Live \(synced 7s ago\)/)
+test('formatEtlBadgeText: live says when something last arrived', () => {
+  assert.equal(formatEtlBadgeText(sampleStatus), 'Live · updated 7s ago')
+  const { watcher } = sampleStatus
+  const empty = { ...sampleStatus, watcher: { ...watcher, seconds_since_refresh: null } }
+  assert.equal(formatEtlBadgeText(empty), 'Live')
 })
 
-test('formatEtlBadgeText: syncing shows event backlog (singular)', () => {
-  const text = formatEtlBadgeText({
-    ...sampleStatus,
-    health: 'syncing',
-    watcher: { ...sampleStatus.watcher, events_in_last_cycle: 1 },
-  })
-  assert.equal(text, 'Syncing (1 event behind)')
+test('formatEtlBadgeText: syncing says what is being done', () => {
+  const doing = (watcher: Partial<EtlStatusResponse['watcher']>, events_behind = 0) =>
+    formatEtlBadgeText({
+      ...sampleStatus,
+      health: 'syncing',
+      events_behind,
+      watcher: { ...sampleStatus.watcher, ...watcher },
+    })
+  assert.equal(
+    doing({ doing: 'reading', files_read: 1234, files: 9368 }),
+    'Reading sessions: 1,234 of 9,368 files',
+  )
+  assert.equal(doing({ doing: 'correcting' }), 'Checking stored totals')
+  assert.equal(doing({ doing: 'watching' }, 1500), 'Adding up 1,500 replies')
 })
 
-test('formatEtlBadgeText: syncing shows event backlog (plural)', () => {
-  const text = formatEtlBadgeText({
-    ...sampleStatus,
-    health: 'syncing',
-    watcher: { ...sampleStatus.watcher, events_in_last_cycle: 12 },
-  })
-  assert.equal(text, 'Syncing (12 events behind)')
-})
-
-test('formatEtlBadgeText: stale renders short lag', () => {
-  const text = formatEtlBadgeText({ ...sampleStatus, health: 'stale', lag_seconds: 120 })
-  assert.equal(text, 'Stale by 2m')
-})
-
-test('formatEtlBadgeText: stale renders day-scale lag', () => {
-  const text = formatEtlBadgeText({
-    ...sampleStatus,
-    health: 'stale',
-    lag_seconds: 3600 * 24,
-  })
-  assert.equal(text, 'Stale by 1d')
-})
-
-test('formatEtlBadgeText: error has the canonical pointer to /etl/status', () => {
-  // Generic error path — no recently failed last_job. The badge falls
-  // back to the canonical pointer so the user knows where to look.
-  const text = formatEtlBadgeText({ ...sampleStatus, health: 'error' })
-  assert.match(text, /ETL error/)
-  assert.match(text, /\/etl\/status/)
+test('formatEtlBadgeText: stale says that nobody reads', () => {
+  const text = formatEtlBadgeText({ ...sampleStatus, health: 'stale' })
+  assert.equal(text, 'New sessions are not being read')
 })
 
 // ---------------------------------------------------------------------------
@@ -392,41 +377,13 @@ test('formatEtlBadgeText: failed last_job surfaces the job id', () => {
     },
   }
   const text = formatEtlBadgeText(failed)
-  assert.match(text, /Backfill failed/)
+  assert.match(text, /failed/)
   // First 8 hex chars of the job id should appear so the operator can
   // correlate with the server log line.
   assert.match(text, /d41d8cd9/)
-  // The generic "/etl/status" hint must NOT appear when we have a more
-  // specific message — that's the whole point of this branch.
-  assert.doesNotMatch(text, /\/etl\/status/)
 })
 
-test('formatEtlBadgeText: error without last_job falls back to generic message', () => {
-  // health=error can also come from a dead-watcher + lag combination.
-  // When last_job isn't a recently failed run we keep the canonical
-  // generic message so the user is pointed at the route for context.
-  const dead: EtlStatusResponse = { ...sampleStatus, health: 'error', last_job: null }
-  const text = formatEtlBadgeText(dead)
-  assert.match(text, /ETL error/)
-  assert.match(text, /\/etl\/status/)
-})
-
-test('formatEtlBadgeText: error with a last_job that is *complete* still uses generic msg', () => {
-  // A successful last_job alongside health=error means the failure
-  // came from somewhere else (watcher/lag) — don't claim a backfill
-  // failed when it didn't.
-  const generic: EtlStatusResponse = {
-    ...sampleStatus,
-    health: 'error',
-    last_job: {
-      job_id: 'cccccccccccccccccccccccccccccccc',
-      started_at: '2026-05-06T12:00:00+00:00',
-      completed_at: '2026-05-06T12:00:42+00:00',
-      force: false,
-      status: 'complete',
-    },
-  }
-  const text = formatEtlBadgeText(generic)
-  assert.match(text, /ETL error/)
-  assert.match(text, /\/etl\/status/)
+test('formatEtlBadgeText: error without last_job', () => {
+  const text = formatEtlBadgeText({ ...sampleStatus, health: 'error', last_job: null })
+  assert.equal(text, 'Checking the totals failed')
 })

@@ -80,6 +80,7 @@ fn generate(dry_run: bool, format: &str) -> SkillsArgs {
             scope: "project".to_string(),
             min_occurrences: 5,
             kinds: Vec::new(),
+            patterns: Vec::new(),
             window: "all".to_string(),
             out_path: None,
             dry_run,
@@ -372,11 +373,28 @@ fn recommend_skills_filters_what_is_already_installed() {
             .all(|row| row.suggested_skill_name != "auto-avoid-pkill")
     );
     let first = &result.recommendations[0];
-    assert!(
-        first
-            .accept_command
-            .ends_with(&format!("--pattern {}", first.pattern_id))
+    assert_eq!(
+        first.accept_command,
+        format!(
+            "stax skills generate --project {PROJECT} --pattern {} --window 3650d",
+            first.pattern_id
+        )
     );
+
+    // Which writes that skill and no other.
+    let mut one = generate(true, "text");
+    if let SkillsVerb::Generate(args) = &mut one.verb {
+        args.patterns = vec![first.pattern_id.clone()];
+    }
+    let output = run_skills_with(&one, &env).expect("generates");
+    assert!(
+        output
+            .stdout
+            .starts_with("Would generate 1 skill(s) under "),
+        "{}",
+        output.stdout
+    );
+    assert!(output.stdout.contains(&first.suggested_skill_name));
     assert!(first.suggested_skill_template.starts_with("---\nname: "));
 
     // Bypassed still WRITES, which is what makes the second call a hit.

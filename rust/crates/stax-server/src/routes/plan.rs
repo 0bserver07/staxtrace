@@ -111,10 +111,17 @@ async fn get_plan_status(State(state): State<AppState>) -> HandlerResult {
 
 /// The whole handler body, off the event loop.
 fn build_payload(state: &AppState) -> HandlerResult {
+    plan_payload(state).map(JsonBody::ok)
+}
+
+/// The plan, what it has used, and where it is heading.
+///
+/// # Errors
+/// When the settings hold a plan that cannot be read, or a query fails.
+pub(crate) fn plan_payload(state: &AppState) -> Result<Value, HttpError> {
     // `currency = active_currency_payload()` runs FIRST, before the plan lookup,
     // so a currency failure is reported even when there is no plan at all.
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
 
     let app_dir = app_dir(state);
     let config = load_config(&app_dir);
@@ -128,7 +135,7 @@ fn build_payload(state: &AppState) -> HandlerResult {
         payload.insert("usage".to_owned(), Value::Null);
         payload.insert("projection".to_owned(), Value::Null);
         payload.insert("currency".to_owned(), currency);
-        return Ok(JsonBody::ok(Value::Object(payload)));
+        return Ok(Value::Object(payload));
     };
 
     // First call resolves the period window; the `used=0` argument is a
@@ -170,7 +177,7 @@ fn build_payload(state: &AppState) -> HandlerResult {
         projection_block(&projection_usd, rate),
     );
     payload.insert("currency".to_owned(), currency);
-    Ok(JsonBody::ok(Value::Object(payload)))
+    Ok(Value::Object(payload))
 }
 
 /// `{"name": …, "monthly_usd": …, "reset_day": …}`.
@@ -355,18 +362,11 @@ fn spend_for_window(
         .connect()
         .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
 
-    // Law 2: the engine is built from THIS connection's `price_book`, never
-    // `default_engine()`. The legacy `messages` fallback inside `build_report`
-    // is the only consumer, but a store where the mart gate flips is exactly
-    // where an un-injected pricer would silently mis-bill by 2%.
-    let engine = crate::pricing::engine(&conn, state.package_dir())
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-
     // `_spend_in_window` — one `Scope` built BY HAND, not through
     // `parse_period`: the label is the literal "plan-period" and the bounds are
     // naive midnight stamps, not the offset-aware ones `parse_period` renders.
     let scope = Scope::new(Some(since.clone()), Some(until.clone()), "plan-period");
-    let report = build_report(&conn, &scope, None, None, &engine)
+    let report = build_report(&conn, &scope, None, None)
         .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
     // `float(report["total_cost"])` — already a float; the cast is Python's.
     let used = report.total_cost;
@@ -501,7 +501,7 @@ mod tests {
              CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL);
              CREATE TABLE usage_events (
                  id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL,
-                 session_id TEXT, ts TEXT, cost_usd REAL);
+                 session_id TEXT, ts TEXT, cost_usd REAL, calls INTEGER NOT NULL DEFAULT 1);
              INSERT INTO projects (id, slug) VALUES (1, 'alpha');
              INSERT INTO usage_events (project_id, session_id, ts, cost_usd)
              VALUES (1, 's', '1999-01-01T00:00:00+00:00', 12.0);",
@@ -559,19 +559,11 @@ mod tests {
 
         let state = state_at(&home);
         let conn = state.connect().expect("store");
-        // `usage_events` exists but is EMPTY, so `_has_usage_events` is false and
-        // `build_report` takes the legacy `messages` path — the branch the
-        // differ can never reach on a backfilled harness store.
         conn.execute_batch(
             "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT NOT NULL);
-             CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL);
-             CREATE TABLE messages (
-                 id INTEGER PRIMARY KEY, session_fk INTEGER NOT NULL,
-                 timestamp TEXT, model TEXT, speed TEXT,
-                 input_tokens INTEGER, output_tokens INTEGER);
              CREATE TABLE usage_events (
                  id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL,
-                 session_id TEXT, ts TEXT, cost_usd REAL);",
+                 session_id TEXT, ts TEXT, cost_usd REAL, calls INTEGER NOT NULL DEFAULT 1);",
         )
         .expect("fixture");
         drop(conn);

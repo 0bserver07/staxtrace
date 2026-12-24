@@ -49,12 +49,15 @@
 pub mod enumerate;
 pub mod hooks;
 pub mod lock;
+mod old_codex;
 pub mod outcomes;
 pub mod pr_ci;
+mod project_names;
 pub mod pyraw;
 pub mod reindex;
 pub mod request_copies;
 pub mod search_index;
+pub mod sub_agents;
 pub mod teams;
 pub mod writer;
 
@@ -163,10 +166,7 @@ pub struct IngestReport {
 /// gained messages.
 ///
 /// # Errors
-/// A ref whose provider is not in `adapters` (Python raises `KeyError` and does
-/// not catch it), or any SQLite error from the skip-unchanged probe. Errors from
-/// [`ingest_file`] propagate too — Python does not fence that call here; the
-/// *watcher* fences it, which is a different call site and is ported as such.
+/// As [`ingest_changed`].
 pub fn run_ingest(
     conn: &Connection,
     adapters: &[Box<dyn SourceAdapter>],
@@ -187,7 +187,7 @@ fn run_ingest_in(
     reindex_config: &ReindexConfig<'_>,
     home: hooks::HookEnv,
 ) -> Result<IngestReport> {
-    let mut report = ingest_changed(conn, adapters, ctx, clock)?;
+    let mut report = ingest_changed(conn, adapters, ctx, clock, &mut |_, _| {})?;
 
     let provider_names: Vec<&str> = adapters.iter().map(|a| a.name()).collect();
     report.notes.extend(hooks::run_all(
@@ -213,6 +213,9 @@ fn run_ingest_in(
 /// tenth of the time, on a fast machine and a slow one.
 pub(crate) const REST: u32 = 10;
 
+/// Told how many of the logs have been looked at, and how many there are.
+pub type Progress<'a> = &'a mut dyn FnMut(usize, usize);
+
 /// The file half of [`run_ingest`]: read every changed file and bring the marts
 /// up to them, nothing after.
 ///
@@ -221,18 +224,31 @@ pub(crate) const REST: u32 = 10;
 /// goes.
 ///
 /// # Errors
-/// As [`run_ingest`]'s per-file step.
+/// A log of an agent that isn't in `adapters`, or any SQLite error, except that
+/// the store refuses what a log says: the report has a note then, and the other
+/// logs are read.
 pub fn ingest_changed(
     conn: &Connection,
     adapters: &[Box<dyn SourceAdapter>],
     ctx: &NormalizeContext,
     clock: &dyn Clock,
+    progress: Progress<'_>,
 ) -> Result<IngestReport> {
     let mut report = IngestReport::default();
     let mut refresh_at = Instant::now();
-    let mut marts_behind = false;
+    let names = project_names::correct(conn)?;
+    if names != project_names::Corrected::default() {
+        report.notes.push(format!(
+            "ingest: projects now have the name of their folder: {} renamed, {} put together",
+            names.renamed, names.joined
+        ));
+    }
+    let mut marts_behind = names.joined > 0;
 
-    for session in enumerate::iter_refs(adapters) {
+    let sessions: Vec<SessionRef> = enumerate::iter_refs(adapters).collect();
+    let files = sessions.len();
+    for (done, session) in sessions.into_iter().enumerate() {
+        progress(done, files);
         let Some(since) = resume_offset(conn, &session, &mut report)? else {
             report.files_skipped += 1;
             continue;
@@ -242,7 +258,17 @@ pub fn ingest_changed(
         // The writer's own count. The reference took `COUNT(*)` of the whole
         // messages view before and after each file instead, which on a store of
         // 1.5 million messages cost more than reading most of the files.
-        let file_report = ingest_file_without_marts(conn, adapter, &session, since, ctx, clock)?;
+        let file_report =
+            match ingest_file_without_marts(conn, adapter, &session, since, ctx, clock) {
+                Err(err) if refuses_this_log(&err) => {
+                    let log = session.file_path.display();
+                    report
+                        .notes
+                        .push(format!("ingest: could not store {log}: {err:#}"));
+                    continue;
+                }
+                done => done?,
+            };
         let added = i64::try_from(file_report.messages_added).unwrap_or(i64::MAX);
         report.files_processed += 1;
         report.events_inserted += file_report.events_inserted;
@@ -271,6 +297,15 @@ pub fn ingest_changed(
         refresh_marts(conn, clock, &mut report);
     }
     Ok(report)
+}
+
+/// Whether it is what the log says that the store does not take. A full disk or a
+/// locked store would refuse the other logs too.
+fn refuses_this_log(err: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{ConstraintViolation, TooBig, TypeMismatch};
+    err.downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code)
+        .is_some_and(|code| matches!(code, ConstraintViolation | TooBig | TypeMismatch))
 }
 
 /// A failure is a note, not an error: the messages are committed, and the marts
@@ -568,7 +603,7 @@ mod tests {
             })
             .collect();
 
-        ingest_changed(&conn, &adapters, &testdb::ctx(), &clock).unwrap();
+        ingest_changed(&conn, &adapters, &testdb::ctx(), &clock, &mut |_, _| {}).unwrap();
         assert_eq!(testdb::count(&conn, "usage_events"), 3);
         assert_eq!(testdb::count(&conn, "session_mart"), 3);
         let counted: i64 = conn
@@ -633,6 +668,77 @@ mod tests {
             .query_row("SELECT processed_offset FROM ingest_log", [], |r| r.get(0))
             .unwrap();
         assert_eq!(offset, 360);
+    }
+
+    #[test]
+    fn a_log_that_is_not_finished_is_looked_at_again() {
+        let dir = std::env::temp_dir().join(format!("stax-unfinished-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("rollout-one.jsonl");
+        // The tokens of the reply can still come.
+        let lines = [
+            r#"{"type":"session_meta","payload":{"id":"one","cwd":"/srv/shop"}}"#,
+            r#"{"type":"turn_context","payload":{"model":"gpt-5.4"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"words"}]}}"#,
+        ];
+        std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+        let conn = testdb::store();
+        let clock = FixedClock::new(1_700_000_100.0, "2026-07-31T00:00:00+00:00");
+        let adapter = stax_adapters::codex::CodexAdapter::with_sessions_root(&dir);
+        let adapters: Vec<Box<dyn SourceAdapter>> = vec![Box::new(adapter)];
+        let read = || {
+            let ctx = testdb::ctx();
+            ingest_changed(&conn, &adapters, &ctx, &clock, &mut |_, _| {}).unwrap();
+            let known = "SELECT mtime FROM ingest_log";
+            let known: f64 = conn.query_row(known, [], |r| r.get(0)).unwrap();
+            (testdb::count(&conn, "messages"), known > 0.0)
+        };
+        assert_eq!(read(), (1, false), "the log's time isn't noted yet");
+        assert_eq!(read(), (1, false));
+
+        // Two hours later the model was surely cut off.
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(7_200);
+        let file = std::fs::File::options().append(true).open(&log).unwrap();
+        file.set_modified(past).unwrap();
+        assert_eq!(read(), (2, true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_log_the_store_refuses_does_not_keep_the_others_out() {
+        let conn = testdb::store();
+        conn.execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON sessions WHEN new.session_id = 's1' \
+             BEGIN SELECT RAISE(ABORT, 'not this one'); END",
+        )
+        .unwrap();
+        let clock = FixedClock::new(1_700_000_100.0, "2026-07-31T00:00:00+00:00");
+        let adapters: Vec<Box<dyn SourceAdapter>> = ["s1", "s2"]
+            .map(|id| -> Box<dyn SourceAdapter> {
+                Box::new(testdb::FakeAdapter::new_with_ref(
+                    "claude",
+                    testdb::session_ref("claude", "-a-proj", id, 1_700_000_000.0, 240),
+                    vec![testdb::record(0, "2026-04-01T00:00:00Z")],
+                ))
+            })
+            .into();
+        let read = || {
+            let ctx = testdb::ctx();
+            ingest_changed(&conn, &adapters, &ctx, &clock, &mut |_, _| {})
+        };
+        let report = read().unwrap();
+        assert_eq!(report.files_processed, 1);
+        assert!(
+            report.notes[0].contains("not this one"),
+            "{:?}",
+            report.notes
+        );
+
+        // This isn't about a log.
+        conn.execute_batch("DROP TRIGGER refuse; ALTER TABLE sessions RENAME TO gone")
+            .unwrap();
+        assert!(read().is_err());
     }
 
     #[test]

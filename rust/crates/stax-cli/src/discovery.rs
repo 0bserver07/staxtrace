@@ -40,6 +40,7 @@ use stax_core::settings;
 use stax_core::store::Store;
 
 use crate::memory::{EmitFlags, Format, MemoryEnv, Output, emit_sessions_with, py_int};
+use crate::project_name;
 
 // ── option types ─────────────────────────────────────────────────────────────
 
@@ -132,7 +133,7 @@ fn py_clamp_unit(value: f64) -> f64 {
 /// `find-sessions-in-path PATH`.
 #[derive(Debug, Clone, Args)]
 pub struct InPathArgs {
-    /// Directory or file whose project ancestry to search.
+    /// The folder of a project, or a folder or file in one.
     #[arg(allow_hyphen_values = true)]
     pub path: String,
     /// Only sessions whose last activity is newer than this.
@@ -147,7 +148,7 @@ pub struct InPathArgs {
         overrides_with = "limit"
     )]
     pub limit: PyInt,
-    /// Token budget for the output. Pass 0 to disable.
+    /// How many tokens the results may take, by estimate; 0 for no limit.
     #[arg(
         long = "context-budget",
         value_name = "TOKENS",
@@ -184,7 +185,7 @@ pub struct TouchingFileArgs {
         overrides_with = "limit"
     )]
     pub limit: PyInt,
-    /// Token budget for the output. Pass 0 to disable.
+    /// How many tokens the results may take, by estimate; 0 for no limit.
     #[arg(
         long = "context-budget",
         value_name = "TOKENS",
@@ -217,7 +218,8 @@ pub struct PastDecisionsArgs {
     /// Text to substring-search across past message content.
     #[arg(allow_hyphen_values = true)]
     pub query: String,
-    /// Filter by project slug (e.g. -Users-yad-dev-foo).
+    /// Project to search, by the name the reports show or its folder. Default:
+    /// every project.
     #[arg(long, allow_hyphen_values = true, overrides_with = "project")]
     pub project: Option<String>,
     /// Filter to messages newer than this.
@@ -232,7 +234,7 @@ pub struct PastDecisionsArgs {
         overrides_with = "limit"
     )]
     pub limit: PyInt,
-    /// Token budget for the output. Pass 0 to disable.
+    /// How many tokens the results may take, by estimate; 0 for no limit.
     #[arg(
         long = "context-budget",
         value_name = "TOKENS",
@@ -268,7 +270,8 @@ pub struct ActionWorkedArgs {
     /// Action to match against tool calls and message text.
     #[arg(allow_hyphen_values = true)]
     pub action: String,
-    /// Filter by project slug (e.g. -Users-yad-dev-foo).
+    /// Project to search, by the name the reports show or its folder. Default:
+    /// every project.
     #[arg(long, allow_hyphen_values = true, overrides_with = "project")]
     pub project: Option<String>,
     /// Narrow to sessions that also touched this file.
@@ -464,11 +467,31 @@ fn touching_file(conn: &Connection, args: &TouchingFileArgs, env: &MemoryEnv) ->
 
 // ── search-past-decisions ────────────────────────────────────────────────────
 
+fn named(
+    conn: &Connection,
+    project: Option<&str>,
+    env: &MemoryEnv,
+) -> Result<Option<String>, String> {
+    project
+        .map(|name| project_name::find(conn, name, env.home.as_deref(), &env.cwd))
+        .transpose()
+}
+
 fn past_decisions(conn: &Connection, args: &PastDecisionsArgs, env: &MemoryEnv) -> Result<Output> {
     let budget = env.budget(args.context_budget.as_ref());
     // `scope_to_cwd=False`: the alias's `--project` default really is "every
     // project", the opposite of `memory decisions`. Left as found.
-    let project = args.project.as_deref();
+    let project = match named(conn, args.project.as_deref(), env) {
+        Ok(project) => project,
+        Err(why) => {
+            return Ok(usage_error(
+                "search-past-decisions",
+                "[OPTIONS] QUERY",
+                &why,
+            ));
+        }
+    };
+    let project = project.as_deref();
     let result = if args.use_embeddings {
         // The embeddings path keeps its own substring+cosine pipeline, so the
         // lexical index is deliberately *not* injected — `--use-embeddings` on
@@ -520,12 +543,19 @@ fn action_worked(conn: &Connection, args: &ActionWorkedArgs, env: &MemoryEnv) ->
     let threshold = args
         .min_confidence
         .map_or(outcome::DEFAULT_MIN_OUTCOME_CONFIDENCE, py_clamp_unit);
+    let project = match named(conn, args.project.as_deref(), env) {
+        Ok(project) => project,
+        Err(why) => {
+            let path = "find-sessions-where-action-worked";
+            return Ok(usage_error(path, "[OPTIONS] ACTION", &why));
+        }
+    };
     let matches = queries::find_sessions_where_action_worked_indexed(
         conn,
         env.index.as_ref(),
         &args.action,
         &ActionWorked {
-            project: args.project.as_deref(),
+            project: project.as_deref(),
             file_path: args.file_path.as_deref(),
             since: args.since.as_deref(),
             limit: args.limit.saturating_i64(),
@@ -601,21 +631,24 @@ fn caught<T>(
     match result {
         Ok(value) => Ok(Ok(value)),
         Err(error) => match ValueError::of(&error) {
-            Some(message) => Ok(Err(bad_since(command, usage_args, message))),
+            Some(message) => {
+                let message = format!("Invalid value for --since: {message}");
+                Ok(Err(usage_error(command, usage_args, &message)))
+            }
             None => Err(error),
         },
     }
 }
 
-/// Click's `BadParameter(param_hint="--since")` rendering, on stderr, exit 2.
-fn bad_since(command: &str, usage_args: &str, message: &str) -> Output {
+/// How a command was used wrongly, on stderr, exit 2.
+fn usage_error(command: &str, usage_args: &str, message: &str) -> Output {
     Output {
         stdout: String::new(),
         stderr: format!(
             "Usage: stax {command} {usage_args}\n\
              Try 'stax {command} --help' for help.\n\
              \n\
-             Error: Invalid value for --since: {message}\n"
+             Error: {message}\n"
         ),
         code: 2,
     }
@@ -818,11 +851,11 @@ mod tests {
     }
 
     #[test]
-    fn the_bad_since_error_is_clicks_parameter_error() {
-        let failure = bad_since(
+    fn a_wrong_use_is_told_with_the_usage() {
+        let failure = usage_error(
             "find-sessions-in-path",
             "[OPTIONS] PATH",
-            "Invalid since value 'x'",
+            "Invalid value for --since: Invalid since value 'x'",
         );
         assert_eq!(failure.code, 2);
         assert!(failure.stdout.is_empty());

@@ -85,7 +85,7 @@ impl Normalizer for CopilotNormalizer {
         let cost_source = if estimated {
             CostSource::Estimated
         } else {
-            ctx.rate_card_or_unknown(&model)
+            ctx.price_source(&model)
         };
 
         Ok(vec![

@@ -8,8 +8,7 @@
 //!
 //! * `str.lstrip()` strips CPython's `Py_UNICODE_ISSPACE` set, which includes
 //!   `U+001C`..`U+001F` (the C0 separators). Rust's `char::is_whitespace` is the
-//!   Unicode `White_Space` property and does *not*. `command_mart.command_name`
-//!   is parsed off an `lstrip`ped prompt, so the difference is a mart key.
+//!   Unicode `White_Space` property and does *not*.
 //! * `s[:64]` slices *code points*. `&s[..64]` slices bytes and panics
 //!   mid-character. The 64-char prefix is the interaction identity used by
 //!   `_command_analysis`'s lookup table.

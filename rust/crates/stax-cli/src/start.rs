@@ -35,19 +35,6 @@
 //!   maintainer-only) and the timestamp is a wall clock, so this file can never
 //!   be byte-compared, not even between two runs of the *same* implementation.
 //!   The differ compares its key set and shape instead.
-//! * **DIV-304 — CLOSED at the flip (2026-08-05).** `--no-watcher` /
-//!   `--no-lock` were accepted-and-inert while the watcher was unwired; the
-//!   resident flip wired it at THIS layer (`stax-cli` links `stax-etl`;
-//!   `stax-server` may not — DIV-279/308), so both flags now gate a real
-//!   watcher and a real `server.lock`, no environment variable involved —
-//!   which is what the injection law wanted all along.
-//! * **DIV-305 — NARROWED at the flip.** The lifespan's watcher now runs (see
-//!   [`resident_watcher`]); its one-shot boot-time catch-up ingest and
-//!   price-book activation remain unported — a store that changed while the
-//!   server was down is picked up on the file's next change or a manual
-//!   `stax etl backfill`, and the flip's runbook does that catch-up
-//!   explicitly. The **synchronous** half — `db.connect` + `schema.apply` —
-//!   was already ported (wave 7).
 //! * **DIV-306** — a bind failure. The reference launches uvicorn on a daemon
 //!   thread, sleeps 1.0 s, and prints `staxtrace is live at …` *whether or
 //!   not the bind succeeded*; with the port already in use it then falls
@@ -83,20 +70,20 @@ pub struct StartArgs {
     /// Don't open the browser
     #[arg(long)]
     pub headless: bool,
-    /// Clear disk cache first
+    /// Empty the cache folder first
     #[arg(long)]
     pub fresh: bool,
-    /// Disable the Wave 2C ETL filesystem watcher (headless / debugging).
+    /// Do not follow the session folders; new sessions wait for the next start
     #[arg(long = "no-watcher")]
     pub no_watcher: bool,
-    /// Skip the singleton watcher lock (server.lock in the data folder).
-    /// Headless / test scenarios only — letting two instances run watchers
-    /// against the same store will race on ingest+marts.
+    /// Read new sessions even while another staxtrace does. For tests: two
+    /// readers of one store get in each other's way.
     #[arg(long = "no-lock")]
     pub no_lock: bool,
-    /// Serve a dataset from somewhere other than the default data folder
-    /// (~/.staxtrace) — a store copied off another machine, or the state
-    /// folder inside a backup. Same as setting STAXTRACE_HOME.
+    /// Use the data in this folder instead of ~/.staxtrace: a store copied from
+    /// another machine or taken out of a backup. New sessions of this machine
+    /// are added to it unless --no-watcher is given. The same as
+    /// STAXTRACE_HOME.
     #[arg(long = "data-dir", value_name = "DIRECTORY")]
     pub data_dir: Option<PathBuf>,
 }
@@ -459,10 +446,9 @@ pub fn exposed_bind_refusal(host: &str) -> String {
 #[must_use]
 pub fn exposure_warning(host: &str) -> String {
     format!(
-        "  ⚠  Binding to {host} exposes the dashboard to anyone who can reach \
-that interface. The API has no authentication — session data, tokens, and cost \
-info are served unauthenticated. Use 127.0.0.1 unless you know what you're \
-doing.\n"
+        "  ⚠  Binding to {host} lets every machine that can reach it ask for the \
+dashboard. Anyone with the access token can read all your sessions, and the \
+connection is not encrypted. Use 127.0.0.1 unless you need this.\n"
     )
 }
 
@@ -501,8 +487,8 @@ fn bind_addr(host: &str, port: i64) -> Result<SocketAddr> {
 ///   then claims the dashboard is live whether or not the bind worked (DIV-306);
 ///   this waits for the child's own `listening on …` line, so the message is
 ///   true when it prints and a failed bind is reported instead of celebrated.
-/// * Ctrl-C reaches the child through the terminal's process group, exactly as
-///   it reaches uvicorn's thread, so `\nStopped.` still prints on the way out.
+/// * Ctrl-C reaches the child through the terminal's process group. Any other
+///   end of this process reaches it as the end of its standard input.
 fn boot(
     args: &StartArgs,
     host: &str,
@@ -522,7 +508,16 @@ fn boot(
     // store somebody else had migrated.
     apply_schema_at_boot(&store_path)?;
 
-    let mut command = std::process::Command::new(server_binary());
+    let server = server_binary();
+    if !server.is_absolute() && !on_path(&server) {
+        anyhow::bail!(
+            "stax-server is neither next to this binary nor on PATH. The brew tap and \
+             install.sh ship all three binaries side by side — a partial install (e.g. \
+             `cargo install` of one crate) is the usual cause. `stax doctor --install` \
+             shows what's missing."
+        );
+    }
+    let mut command = std::process::Command::new(server);
     command
         .arg("--host")
         .arg(addr.ip().to_string())
@@ -530,6 +525,8 @@ fn boot(
         .arg(addr.port().to_string())
         .arg("--data-dir")
         .arg(&home)
+        .arg("--stop-with-stdin")
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped());
     // Only name a package dir the resolver actually found — with none, the
     // server's own default applies, which since the wave-10 packaging pass
@@ -545,18 +542,21 @@ fn boot(
         command.arg("--resident");
     }
     let mut child = command.spawn()?;
+    // Held until this function returns, and closed by the system if this
+    // process ends first; either way the server stops with it. Taken out
+    // because `wait` closes the one inside `child` before it waits.
+    let _leash = child.stdin.take();
 
-    // Readiness: the child prints one line on stdout when it is bound.
-    let ready = {
+    // Readiness: the child says so on stdout once it is bound. On a network
+    // bind another line comes first, so read up to the one that counts.
+    let ready = child.stdout.take().is_some_and(|stdout| {
         use std::io::BufRead as _;
-        let stdout = child.stdout.take();
-        let mut line = String::new();
-        if let Some(stdout) = stdout {
-            let _ = std::io::BufReader::new(stdout).read_line(&mut line);
-        }
-        line
-    };
-    if ready.is_empty() {
+        std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(std::io::Result::ok)
+            .any(|line| line.contains(" listening on "))
+    });
+    if !ready {
         let status = child.wait()?;
         anyhow::bail!(
             "the dashboard server exited before it bound {addr} ({status}). \
@@ -580,13 +580,9 @@ fn boot(
         open_browser(&url);
     }
 
-    // The asynchronous half of the reference's lifespan — the filesystem
-    // watcher (DIV-304/305) — wired at the supervisor layer because
-    // `stax-server` may not link `stax-etl` (DIV-279/308). Started only after
-    // the child is bound, so a failed bind never leaves a held lock; dropped
-    // after the child exits, which stops the thread and releases the lock.
-    // Cycle reports go to stderr, where the reference's logging goes — stdout
-    // stays byte-identical to the pre-watcher shape.
+    // Reads new sessions. Started only after the child is bound, so a failed
+    // bind never leaves a held lock; dropped after the child exits, which stops
+    // the thread and releases the lock. What it reports goes to stderr.
     let watcher = if args.no_watcher {
         None
     } else {
@@ -600,32 +596,15 @@ fn boot(
     Ok(Output::ok("\nStopped.\n"))
 }
 
-/// The resident watcher: singleton lock, pricing-primed normalize context,
-/// then [`stax_etl::ingest::watcher::start_watcher`] over the default adapter
-/// registry. `None` — with the reason on stderr — means "serve HTTP without a
-/// watcher", which is the reference's disposition for every failure here: the
-/// dashboard reads the store and is happy without one.
+/// Read new sessions into the store for as long as the dashboard runs. `None`,
+/// with the reason on stderr, when that cannot be started: the dashboard shows
+/// what the store has all the same.
 fn resident_watcher(
     home: &Path,
     store_path: &Path,
     no_lock: bool,
-) -> Option<(
-    Option<stax_etl::ingest::lock::LockHandle>,
-    stax_etl::ingest::watcher::WatcherHandle,
-)> {
+) -> Option<stax_etl::ingest::watcher::WatcherHandle> {
     use stax_etl::ingest::{SystemClock, guard, lock, watcher};
-
-    let lock_handle = if no_lock {
-        None
-    } else {
-        match lock::acquire_watcher_lock(&home.join("server.lock")) {
-            Some(handle) => Some(handle),
-            None => {
-                eprintln!("  watcher: lock held by another instance; serving without one");
-                return None;
-            }
-        }
-    };
 
     let engine = match crate::status::engine_for_cli(crate::status::package_dir().as_deref()) {
         Ok(engine) => engine,
@@ -637,7 +616,7 @@ fn resident_watcher(
     let ctx = stax_etl::normalize::NormalizeContext::new(engine);
 
     let store = store_path.to_path_buf();
-    match watcher::start_watcher(
+    watcher::start_watcher(
         move || guard::open_resident(&store),
         stax_adapters::registry::registered,
         ctx,
@@ -645,10 +624,10 @@ fn resident_watcher(
         watcher::WatcherConfig {
             catch_up: true,
             search_index: Some(store_path.with_file_name("search_index.db")),
+            lock: (!no_lock).then(|| home.join(lock::FILE_NAME)),
             ..watcher::WatcherConfig::default()
         },
         |report| {
-            // Python's single `_log.info` line per cycle.
             eprintln!(
                 "  watcher: +{} messages, {} events, {} marts, {:.1} ms",
                 report.messages_added(),
@@ -656,21 +635,34 @@ fn resident_watcher(
                 report.marts.len(),
                 report.elapsed.as_secs_f64() * 1000.0
             );
+            for note in report.notes.iter().take(MOST_NOTES) {
+                eprintln!("  watcher: {note}");
+            }
+            if report.notes.len() > MOST_NOTES {
+                eprintln!("  watcher: and {} more", report.notes.len() - MOST_NOTES);
+            }
         },
-    ) {
-        Ok(handle) => Some((lock_handle, handle)),
-        Err(err) => {
-            eprintln!("  watcher: could not start ({err}); serving without one");
-            None
-        }
-    }
+    )
+    .map_err(|err| eprintln!("  watcher: could not start ({err}); serving without one"))
+    .ok()
 }
+
+/// How many of a pass's notes the log gets.
+const MOST_NOTES: usize = 5;
 
 /// Where the `stax-server` binary is.
 ///
 /// Next to this executable is the answer for every layout the campaign has —
 /// `target/<profile>/` in development, one install directory in a package — and
 /// the bare name on `$PATH` is the fallback rather than a guess at a prefix.
+/// Is a bare binary name resolvable through `$PATH`?
+fn on_path(name: &Path) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+}
+
 fn server_binary() -> PathBuf {
     let sibling = std::env::current_exe()
         .ok()
@@ -812,8 +804,8 @@ mod tests {
     fn the_exposure_warning_is_one_line_and_names_the_host() {
         let warning = exposure_warning("0.0.0.0");
         assert_eq!(warning.matches('\n').count(), 1);
-        assert!(warning.starts_with("  ⚠  Binding to 0.0.0.0 exposes"));
-        assert!(warning.ends_with("unless you know what you're doing.\n"));
+        assert!(warning.starts_with("  ⚠  Binding to 0.0.0.0 lets every machine"));
+        assert!(warning.contains("access token"));
     }
 
     #[test]

@@ -170,7 +170,9 @@ export default function TagsTab() {
         {filtered.length === 0 ? (
           <EmptyState
             title="No tags found"
-            description={search ? 'Try a different filter.' : 'No tags available yet.'}
+            description={search
+              ? 'Try a different filter.'
+              : 'Sessions are not tagged on their own. Press Reindex to tag every session.'}
           />
         ) : (
           <div className="flex flex-wrap gap-2 p-4 bg-zinc-50/50 dark:bg-zinc-900/50 border border-zinc-200 dark:border-zinc-800 rounded-xl">

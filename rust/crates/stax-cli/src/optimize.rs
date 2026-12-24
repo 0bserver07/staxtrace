@@ -40,19 +40,19 @@ use anyhow::Result;
 use serde_json::{Map, Value};
 
 use clap::Args;
+use stax_core::queries::paths;
 use stax_reports::optimize::{Finding, FsRoots, find_patterns, find_waste, lookback_iso};
 use stax_reports::render::{self, py_thousands};
 use stax_reports::scope::{Instant, Scope, parse_period};
 
 use crate::click::Output;
-use crate::reports::{IngestFlags, click_exception, guard_refresh, open_store};
+use crate::reports::{IngestFlags, called, click_exception, guard_refresh, open_store};
 use crate::status::{engine_for_cli, package_dir};
 
 /// `stax optimize`.
 #[derive(Debug, Args)]
 pub struct OptimizeArgs {
-    /// The window. Free text, not a `Choice` — `parse_period` validates it and
-    /// raises a `ClickException` (exit 1), where a `Choice` would be exit 2.
+    /// today, week, month, 7days, 30days or all
     #[arg(
         short = 'p',
         long = "period",
@@ -64,10 +64,10 @@ pub struct OptimizeArgs {
     #[arg(long = "format", value_name = "FMT", default_value = "text",
           value_parser = ["text", "json"])]
     pub format: String,
-    /// Include only this project slug (repeatable).
+    /// Include only this project, by the name shown or its folder (repeatable).
     #[arg(long = "project", value_name = "PROJECT", allow_hyphen_values = true)]
     pub include: Vec<String>,
-    /// Exclude this project slug (repeatable).
+    /// Exclude this project, by the name shown or its folder (repeatable).
     #[arg(long = "exclude", value_name = "EXCLUDE", allow_hyphen_values = true)]
     pub exclude: Vec<String>,
     /// `--ingest` / `--auto-ingest`.
@@ -98,11 +98,8 @@ pub fn run_optimize(args: &OptimizeArgs) -> Result<Output> {
     guard_refresh(&conn, &args.ingest)?;
     let engine = engine_for_cli(package_dir().as_deref())?;
 
-    // `list(include) or None` twice over — an empty repeatable option is `None`
-    // ("keep everything"), never `[]` ("keep nothing"). `find_waste` tests
-    // `is not None`, so the distinction is load-bearing on both arguments.
-    let include = (!args.include.is_empty()).then_some(args.include.as_slice());
-    let exclude = (!args.exclude.is_empty()).then_some(args.exclude.as_slice());
+    let (include, exclude) = (called(&args.include), called(&args.exclude));
+    let (include, exclude) = (include.as_deref(), exclude.as_deref());
 
     let qa_db = qa_db_path();
     let waste = find_waste(&conn, Some(qa_db.as_path()), &scope, include, exclude)?;
@@ -148,12 +145,12 @@ pub fn emit(scope: &Scope, waste: &[Value], patterns: &[Finding], format: &str) 
 
     if !waste.is_empty() {
         out.push_str("Q&A loops:\n");
+        let home = paths::home_dir();
         for row in waste {
+            let project = row.get("project").and_then(Value::as_str);
             out.push_str(&format!(
                 "  {}: {} looped pair(s)\n",
-                row.get("project")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
+                paths::short_name(project.unwrap_or_default(), home.as_deref()),
                 // `{row['looped_pairs']}` is `str(int)` — NO thousands
                 // separator here, unlike the token line below.
                 row.get("looped_pairs").and_then(Value::as_i64).unwrap_or(0),

@@ -2,7 +2,9 @@
 //!
 //! Two on-disk formats, both handled here:
 //!
-//! 1. **Modern**, one JSONL per session at `~/.claude/projects/<slug>/<uuid>.jsonl`.
+//! 1. **Modern**, one JSONL per session at `~/.claude/projects/<slug>/<uuid>.jsonl`,
+//!    and one per sub-agent below `<uuid>/subagents/`. The lines of a sub-agent have
+//!    the id of the session that started it.
 //! 2. **Legacy**, a single centralised `~/.claude/history.jsonl` for projects
 //!    that pre-date the per-project layout. Those projects are recognisable on
 //!    disk as a project directory holding *no* `.jsonl` and a
@@ -207,8 +209,7 @@ impl ClaudeAdapter {
         }
     }
 
-    /// One `SessionRef` per JSONL file in a modern project directory
-    /// (`_refs_from_jsonl`).
+    /// One `SessionRef` per log of a modern project directory (`_refs_from_jsonl`).
     fn refs_from_jsonl(&self, project_dir: &Path, files: &[PathBuf], out: &mut Vec<SessionRef>) {
         for path in files {
             // Python catches FileNotFoundError only; any other stat error
@@ -276,12 +277,10 @@ impl ClaudeAdapter {
             let Some(obj) = parse_json(stripped) else {
                 continue;
             };
-            // A syntactically-valid JSON line that is not an object (bare list /
-            // string / number) cannot be a session event.
-            if !obj.is_object() {
-                continue;
-            }
-            if let Some(record) = parse_line(&obj, session, line_offset) {
+            if let Some(mut record) = parse_line(obj, session, line_offset) {
+                if session.session_id.starts_with(SUB_AGENT) {
+                    lighten(&mut record.raw);
+                }
                 sink(record);
             }
         }
@@ -375,13 +374,41 @@ impl SourceAdapter for ClaudeAdapter {
         let mut project_dirs = read_dir_sorted(&root);
         project_dirs.retain(|path| path.is_dir());
         for project_dir in project_dirs {
-            let jsonl_files = glob_suffix(&project_dir, ".jsonl");
-            if jsonl_files.is_empty() {
-                if project_dir.join(".continuation_cache.json").exists() {
-                    self.refs_from_history(&project_dir, &mut out);
+            let entries = read_dir_sorted(&project_dir);
+            let (mut logs, others): (Vec<_>, Vec<_>) = entries
+                .into_iter()
+                // Python's `Path.glob` finds hidden files too.
+                .partition(|path| path.to_string_lossy().ends_with(".jsonl"));
+            if logs.is_empty() && project_dir.join(".continuation_cache.json").exists() {
+                self.refs_from_history(&project_dir, &mut out);
+            }
+            for session in others {
+                logs.extend(sub_agent_logs(session.join("subagents")));
+            }
+            self.refs_from_jsonl(&project_dir, &logs, &mut out);
+        }
+        out
+    }
+
+    fn sessions_in(&self, files: &[PathBuf]) -> Vec<SessionRef> {
+        let root = self.projects_root();
+        let resolved = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let mut out = Vec::new();
+        for file in files {
+            let Ok(inside) = file.strip_prefix(&resolved) else {
+                continue;
+            };
+            let names: Vec<_> = inside.iter().map(OsStr::to_string_lossy).collect();
+            let is_log = match &names[..] {
+                [_, log] => log.ends_with(".jsonl"),
+                [_, _, folder, .., log] => {
+                    folder == "subagents" && log.starts_with(SUB_AGENT) && log.ends_with(".jsonl")
                 }
-            } else {
-                self.refs_from_jsonl(&project_dir, &jsonl_files, &mut out);
+                _ => false,
+            };
+            if is_log {
+                // Named as `enumerate` does, which is how the store knows it.
+                self.refs_from_jsonl(&root.join(&*names[0]), &[root.join(inside)], &mut out);
             }
         }
         out
@@ -414,9 +441,43 @@ impl SourceAdapter for ClaudeAdapter {
     }
 }
 
+/// How the name of a sub-agent's log begins.
+const SUB_AGENT: &str = "agent-";
+
+/// Leave out of a sub-agent's line what takes room and tells nothing: the
+/// second copy of a tool's result, the data of pictures and the signatures of
+/// thinking. They are two fifths of such logs, of which there can be thousands.
+fn lighten(line: &mut Value) {
+    if let Some(map) = line.as_object_mut() {
+        map.shift_remove("toolUseResult");
+    }
+    lighten_blocks(line.pointer_mut("/message/content"));
+}
+
+fn lighten_blocks(content: Option<&mut Value>) {
+    for block in content.and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(map) = block.as_object_mut() {
+            map.shift_remove("signature");
+        }
+        if let Some(source) = block.get_mut("source").and_then(Value::as_object_mut)
+            && let Some(data) = source.get("data").and_then(Value::as_str)
+        {
+            let kind = source.get("media_type").and_then(Value::as_str);
+            let note = format!(
+                "<elided: {} base64, {} bytes>",
+                kind.unwrap_or("media"),
+                data.len()
+            );
+            source.insert("data".to_owned(), Value::String(note));
+        }
+        lighten_blocks(block.get_mut("content"));
+    }
+}
+
 /// One JSONL line → a `Record`, or `None` for a non-conversational line
 /// (`_parse_line`).
-fn parse_line(obj: &Value, session: &SessionRef, seq: i64) -> Option<Record> {
+fn parse_line(obj: Value, session: &SessionRef, seq: i64) -> Option<Record> {
+    // A line that is no object (a bare list, string or number) is no message.
     let map = obj.as_object()?;
     let msg = map.get("message").filter(|value| value.is_object());
     let role = role_from(map, msg)?;
@@ -432,7 +493,7 @@ fn parse_line(obj: &Value, session: &SessionRef, seq: i64) -> Option<Record> {
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .map_or_else(|| session.session_id.clone(), ToString::to_string);
-    Some(Record {
+    let mut record = Record {
         provider: NAME.to_string(),
         session_id,
         seq,
@@ -462,9 +523,11 @@ fn parse_line(obj: &Value, session: &SessionRef, seq: i64) -> Option<Record> {
             .get("parentUuid")
             .and_then(Value::as_str)
             .map(ToString::to_string),
-        raw: obj.clone(),
+        raw: Value::Null,
         speed: speed_from(usage),
-    })
+    };
+    record.raw = obj;
+    Some(record)
 }
 
 /// The `type` of a line that repeats messages which have lines of their own.
@@ -551,15 +614,13 @@ fn text_from(msg: Option<&Value>) -> String {
     pieces.join("\n")
 }
 
-/// `service_tier` → the two-value speed enum (`_speed_from`).
+/// `usage.speed` is `"fast"` when the reply ran in fast mode (`/fast`).
 ///
-/// Anthropic documents `standard` / `priority` / `batch`, and the field is
-/// `null` on pre-rollout records. Anything other than `priority` is standard, so
-/// we never *over*-charge: billing standard records at the ~6× Opus priority
-/// rate is a far worse failure than under-reporting a priority one.
+/// `usage.service_tier` says nothing about it: `priority` is a capacity
+/// commitment at the standard price, and fast mode is not sold with one.
 fn speed_from(usage: Option<&Value>) -> Speed {
-    match usage.and_then(|usage| usage.get("service_tier")) {
-        Some(Value::String(tier)) if tier == "priority" => Speed::Fast,
+    match usage.and_then(|usage| usage.get("speed")) {
+        Some(Value::String(speed)) if speed == "fast" => Speed::Fast,
         _ => Speed::Standard,
     }
 }
@@ -619,21 +680,24 @@ fn read_dir_sorted(root: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// `Path.glob("*<suffix>")`, sorted.
-///
-/// pathlib's `glob` — unlike `glob.glob` — does **not** hide dotfiles, so
-/// neither does this: a `.foo.jsonl` in a project directory is enumerated by
-/// both implementations.
-fn glob_suffix(dir: &Path, suffix: &str) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = read_dir_sorted(dir)
-        .into_iter()
-        .filter(|path| {
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().ends_with(suffix))
-        })
-        .collect();
-    paths.sort();
-    paths
+/// The logs of a session's sub-agents, sorted: `agent-*.jsonl` in `folder` and
+/// in the folders in it, where those of a workflow are.
+fn sub_agent_logs(folder: PathBuf) -> Vec<PathBuf> {
+    let mut logs = Vec::new();
+    let mut folders = vec![folder];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(SUB_AGENT) && name.ends_with(".jsonl") {
+                logs.push(entry.path());
+            } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push(entry.path());
+            }
+        }
+    }
+    logs.sort();
+    logs
 }
 
 #[cfg(test)]

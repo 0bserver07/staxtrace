@@ -17,10 +17,14 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
-use rusqlite::{Connection, OptionalExtension as _, params};
+use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
+use stax_adapters::pyval::slug_for_path;
+use stax_core::subagent::{AGENT, WORK_OF};
 
 /// The `index_metadata` row holding the last store message id indexed.
 const WATERMARK: &str = ".store-watermark";
+/// The row that says that [`put_right`] has nothing left to do.
+const RIGHT: &str = ".put-right";
 /// Store ids read per transaction: bounded memory, and progress that survives
 /// an interrupted first pass.
 const WINDOW: i64 = 20_000;
@@ -100,26 +104,36 @@ fn open(index_path: &Path) -> Result<Connection> {
     Ok(index)
 }
 
+/// Build the index again from nothing; the number of messages added.
+///
+/// # Errors
+/// As for [`refresh`], which goes on from where this stopped.
+pub fn rebuild(store: &Connection, index_path: &Path) -> Result<u64> {
+    open(index_path)?.execute_batch(
+        "BEGIN IMMEDIATE;
+         DROP TABLE messages_fts;
+         DROP TRIGGER messages_ai; DROP TRIGGER messages_ad; DROP TRIGGER messages_au;
+         DELETE FROM messages; DELETE FROM index_metadata;
+         COMMIT;",
+    )?;
+    refresh(store, index_path, false)
+}
+
 /// Index every user and assistant message `store` gained since the last call;
-/// the number added.
+/// the number added. `all_read` when the store has every log there is.
 ///
 /// # Errors
 /// The index cannot be opened or written, or the store cannot be read. What
 /// earlier windows added stays: the next call continues from there.
-pub fn refresh(store: &Connection, index_path: &Path) -> Result<u64> {
+pub fn refresh(store: &Connection, index_path: &Path, all_read: bool) -> Result<u64> {
     let mut index = open(index_path)?;
 
     let last: i64 = store
         .query_row(NEWEST_ID_SQL, [], |row| row.get(0))
         .optional()?
         .unwrap_or(0);
-    let watermark: Option<i64> = index
-        .query_row(
-            "SELECT message_count FROM index_metadata WHERE project = ?1",
-            [WATERMARK],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let watermark = indexed_up_to(&index)?;
+    put_right(store, &mut index, watermark.unwrap_or(0), all_read)?;
     if watermark.is_some_and(|mark| mark >= last) {
         return Ok(0);
     }
@@ -135,20 +149,27 @@ pub fn refresh(store: &Connection, index_path: &Path) -> Result<u64> {
         }
     };
     // Loaded up front: joining the partitioned `messages` view would copy it.
-    let sessions: HashMap<i64, (String, String)> = {
-        let mut stmt = store.prepare(
-            "SELECT s.id, s.session_id, COALESCE(p.slug, '') FROM sessions s \
-             LEFT JOIN projects p ON p.id = s.project_id",
-        )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?;
+    // What a sub-agent wrote is found in the session that started it.
+    let sessions: HashMap<i64, (String, String, bool)> = {
+        let mut stmt = store.prepare(&format!(
+            "SELECT s.id, {WORK_OF}, COALESCE(p.slug, ''), {AGENT} IS NULL FROM sessions s \
+             LEFT JOIN projects p ON p.id = s.project_id"
+        ))?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?)))
+        })?;
         rows.collect::<rusqlite::Result<_>>()?
     };
 
     let mut added = 0_u64;
-    let mut from = watermark.unwrap_or(0);
-    while from < last {
+    loop {
+        // Asked each time, because another process can be adding too.
+        let tx = index.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let from = indexed_up_to(&tx)?.unwrap_or(0);
+        if from >= last {
+            break;
+        }
         let to = from.saturating_add(WINDOW).min(last);
-        let tx = index.transaction()?;
         {
             let mut read = store.prepare_cached(WINDOW_SQL)?;
             let mut write = tx.prepare_cached(
@@ -158,17 +179,21 @@ pub fn refresh(store: &Connection, index_path: &Path) -> Result<u64> {
             let mut rows = read.query([from, to])?;
             while let Some(row) = rows.next()? {
                 let fk: i64 = row.get(1)?;
-                let Some((session, project)) = sessions.get(&fk) else {
+                let Some((session, project, own)) = sessions.get(&fk) else {
                     continue;
                 };
                 let timestamp: String = row.get(4)?;
-                if already.get(session).is_some_and(|seen| timestamp <= *seen) {
+                if *own && already.get(session).is_some_and(|seen| timestamp <= *seen) {
                     continue;
                 }
-                let (role, content, model): (String, String, String) =
+                let (mut role, content, model): (String, String, String) =
                     (row.get(2)?, row.get(3)?, row.get(5)?);
                 if content.trim().is_empty() {
                     continue;
+                }
+                if !own {
+                    // Its instructions come from the model, not from the user.
+                    "assistant".clone_into(&mut role);
                 }
                 write.execute(params![session, project, role, content, timestamp, model])?;
                 added += 1;
@@ -180,9 +205,84 @@ pub fn refresh(store: &Connection, index_path: &Path) -> Result<u64> {
             params![WATERMARK, to],
         )?;
         tx.commit()?;
-        from = to;
     }
     Ok(added)
+}
+
+/// The last store message the index has, `None` when it does not say.
+fn indexed_up_to(index: &Connection) -> rusqlite::Result<Option<i64>> {
+    index
+        .query_row(
+            "SELECT message_count FROM index_metadata WHERE project = ?",
+            [WATERMARK],
+            |row| row.get(0),
+        )
+        .optional()
+}
+
+/// Follow what reading changes in a store of an earlier build: projects get
+/// other names ([`super::project_names`]), and Codex sessions are read anew
+/// ([`super::old_codex`]). Of those the index drops what it has, because all they
+/// say is in messages after the `watermark`.
+///
+/// Nothing is left to do once every log was read.
+fn put_right(
+    store: &Connection,
+    index: &mut Connection,
+    watermark: i64,
+    all_read: bool,
+) -> Result<()> {
+    let is_done = index
+        .prepare("SELECT 1 FROM index_metadata WHERE project = ?")?
+        .exists([RIGHT])?;
+    if is_done {
+        return Ok(());
+    }
+    let mut is_project = store.prepare("SELECT 1 FROM projects WHERE slug = ?")?;
+    let mut renamed: Vec<(String, String)> = Vec::new();
+    {
+        let mut indexed = index.prepare("SELECT DISTINCT project FROM messages")?;
+        let mut rows = indexed.query([])?;
+        while let Some(row) = rows.next()? {
+            let old: String = row.get(0)?;
+            let new = slug_for_path(&old);
+            if new != old && !is_project.exists([&old])? && is_project.exists([&new])? {
+                renamed.push((new, old));
+            }
+        }
+    }
+    let mut sessions = store.prepare(
+        "SELECT s.id, s.session_id FROM projects p JOIN sessions s ON s.project_id = p.id \
+          WHERE p.provider = 'codex'",
+    )?;
+    let mut known =
+        store.prepare("SELECT 1 FROM messages WHERE session_fk = ? AND +id <= ? LIMIT 1")?;
+    let mut old: Vec<String> = Vec::new();
+    let mut rows = sessions.query([])?;
+    while let Some(row) = rows.next()? {
+        if !known.exists([row.get::<_, i64>(0)?, watermark])? {
+            old.push(row.get(1)?);
+        }
+    }
+    let change = index.transaction()?;
+    change.execute(
+        "DELETE FROM messages WHERE session_id IN (SELECT value FROM json_each(?))",
+        [serde_json::to_string(&old)?],
+    )?;
+    for (new, old) in renamed {
+        change.execute(
+            "UPDATE messages SET project = ? WHERE project = ?",
+            [new, old],
+        )?;
+    }
+    if all_read {
+        change.execute(
+            "INSERT INTO index_metadata (project, indexed_at) \
+             VALUES (?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+            [RIGHT],
+        )?;
+    }
+    Ok(change.commit()?)
 }
 
 #[cfg(test)]
@@ -192,12 +292,13 @@ mod tests {
     fn store() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT);
-             CREATE TABLE sessions (id INTEGER PRIMARY KEY, session_id TEXT, project_id INTEGER);
+            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT, provider TEXT);
+             CREATE TABLE sessions (id INTEGER PRIMARY KEY, session_id TEXT, project_id INTEGER,
+                                    agent_role TEXT, spawned_by_session_id TEXT);
              CREATE TABLE messages (id INTEGER PRIMARY KEY, session_fk INTEGER, role TEXT,
                                     content_text TEXT, timestamp TEXT, model TEXT);
-             INSERT INTO projects VALUES (1, '-x-app');
-             INSERT INTO sessions VALUES (1, 'old', 1), (2, 'new', 1);
+             INSERT INTO projects VALUES (1, '-x-app', 'claude');
+             INSERT INTO sessions (id, session_id, project_id) VALUES (1, 'old', 1), (2, 'new', 1);
              INSERT INTO messages VALUES
                (1, 1, 'user',      'fix the cache watermark', '2026-05-01T10:00:00Z', NULL),
                (2, 1, 'assistant', 'done, watermark moved',   '2026-05-01T10:01:00Z', 'm'),
@@ -270,7 +371,7 @@ mod tests {
             copies(&plan("SELECT MAX(id) FROM messages")),
             "the shape this replaced is still the slow one"
         );
-        assert_eq!(refresh(&store, &scratch("partitioned")).unwrap(), 4);
+        assert_eq!(refresh(&store, &scratch("partitioned"), true).unwrap(), 4);
     }
 
     /// The case on every machine that came from Python: an index that stops in
@@ -291,7 +392,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert_eq!(refresh(&store, &path).unwrap(), 2);
+        assert_eq!(refresh(&store, &path, true).unwrap(), 2);
         assert_eq!(
             matches(&path, "watermark"),
             [(7, "old".to_owned()), (8, "old".to_owned())]
@@ -302,7 +403,72 @@ mod tests {
             2,
             "user and assistant text, not tool output"
         );
-        assert_eq!(refresh(&store, &path).unwrap(), 0, "nothing new");
+        assert_eq!(refresh(&store, &path, true).unwrap(), 0, "nothing new");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn texts_follow_a_project_to_its_new_name() {
+        let store = store();
+        let path = scratch("renamed");
+        refresh(&store, &path, false).unwrap();
+        let index = Connection::open(&path).unwrap();
+        index
+            .execute_batch("UPDATE messages SET project = '-x.app' WHERE id < 3")
+            .unwrap();
+        let names = || -> String {
+            let sql = "SELECT MIN(project) || ' ' || MAX(project) FROM messages";
+            index.query_row(sql, [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(names(), "-x-app -x.app");
+        refresh(&store, &path, true).unwrap();
+        assert_eq!(names(), "-x-app -x-app");
+        assert_eq!(matches(&path, "watermark").len(), 2);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn what_a_sub_agent_wrote_is_found_in_its_session() {
+        let store = store();
+        store
+            .execute_batch(
+                "INSERT INTO sessions VALUES (3, 'agent-1', 1, 'sidechain', 'old');
+                 INSERT INTO messages VALUES
+                   (7, 3, 'user',      'look into the turbine', '2026-04-01T10:00:00Z', NULL),
+                   (8, 3, 'assistant', 'the turbine is fine',   '2026-04-01T10:01:00Z', 'm');",
+            )
+            .unwrap();
+        let path = scratch("sub-agent");
+        assert_eq!(refresh(&store, &path, true).unwrap(), 6);
+        let index = Connection::open(&path).unwrap();
+        let found: i64 = index
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE content LIKE '%turbine%' \
+                 AND session_id = 'old' AND role = 'assistant'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 2);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_rebuild_keeps_nothing_of_the_old_index() {
+        let store = store();
+        let path = scratch("rebuild");
+        refresh(&store, &path, true).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO messages (session_id, project, role, content)
+                   VALUES ('old', '-x-app', 'user', '[Tool Result: watermark]')",
+            )
+            .unwrap();
+        assert_eq!(matches(&path, "watermark").len(), 3);
+        assert_eq!(rebuild(&store, &path).unwrap(), 4);
+        assert_eq!(matches(&path, "watermark").len(), 2);
+        assert_eq!(refresh(&store, &path, true).unwrap(), 0);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -311,7 +477,7 @@ mod tests {
         let store = store();
         let path = scratch("fresh");
         assert_eq!(
-            refresh(&store, &path).unwrap(),
+            refresh(&store, &path, true).unwrap(),
             4,
             "a missing index is created"
         );
@@ -322,7 +488,7 @@ mod tests {
             .unwrap();
         // Once there is a watermark, only the id decides: a late-arriving old
         // session is new to the index whatever its timestamp says.
-        assert_eq!(refresh(&store, &path).unwrap(), 1);
+        assert_eq!(refresh(&store, &path, true).unwrap(), 1);
         assert_eq!(matches(&path, "rebinding").len(), 3);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

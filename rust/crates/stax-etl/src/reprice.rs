@@ -1,74 +1,65 @@
-//! Price the events that were stored before the rate card knew their model.
+//! Keep what is stored in step with the price table.
 //!
-//! An event is priced once, when it is written. A model the rate card does not
-//! list is stamped `cost_source = 'unknown'` at `$0`, and nothing looked at that
-//! row again: adding the model to `models.toml` priced new events only, and the
-//! earlier ones kept `$0` until `etl backfill --force` wiped and rebuilt every
-//! derived table.
+//! An event is priced once, when it is written. Later the table lists a model it
+//! did not have, corrects a price, or the user gives a model an alias. This pass
+//! looks at every stored event and gives those whose price or label is no longer
+//! what the table says the one they would get today, at the price of their own
+//! day.
 //!
-//! This pass finds those rows, prices each at the rate in effect on its own
-//! date, and adds the difference to every mart that has already counted it. A
-//! mart's cost column is a sum over events, so adding the difference gives what
-//! a rebuild would. Token and message counts do not depend on price and are left
-//! alone.
-//!
-//! It never re-prices an event that already has a price.
+//! The difference is added to every mart that has already counted the event. A
+//! mart's cost column is a sum over events, so that gives what a rebuild would.
+//! Token and message counts do not depend on price and are left alone.
 
 use anyhow::Result;
-use rusqlite::{
-    Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter,
-};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::marts::command::{NO_PROMPT, find_command_for};
 use crate::marts::tool::parse_tool_names;
 use crate::marts::watermark::get_watermark;
-use crate::normalize::base::{CostArgs, CostSource};
-use crate::normalize::{self, NormalizeContext};
+use crate::normalize::NormalizeContext;
+use crate::normalize::base::CostSource;
+use crate::pricing::Tokens;
 
-/// Events priced per transaction. Small enough that another writer never waits
-/// long for the lock.
+/// Events looked at per transaction. Small enough that another writer never
+/// waits long for the lock.
 const CHUNK: usize = 5_000;
 
 /// WAL checkpoint cadence, so a large store does not grow a large WAL.
 const CHECKPOINT_EVERY_CHUNKS: u64 = 5;
 
-/// What one [`reprice_unknown`] call did.
+/// What one [`reprice`] call did.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RepriceReport {
-    /// Events that had no price and now do.
+    /// Events whose price or label changed.
     pub events: u64,
-    /// Dollars those events add.
+    /// Dollars those events add, or take away.
     pub added_usd: f64,
 }
 
-/// One event waiting for a price, as `usage_events` holds it.
-struct Unpriced {
+/// A stored event whose price or label is out of date, with the right ones.
+struct Outdated {
     id: i64,
     message_id: Option<i64>,
+    reply_id: Option<String>,
     provider: String,
     project_id: i64,
     session_id: String,
-    ts: String,
     day: String,
     model: String,
     speed: String,
-    input_tokens: i64,
-    output_tokens: i64,
-    cache_read_tokens: i64,
-    cache_create_tokens: i64,
+    stored_usd: f64,
+    stored_source: String,
     cost_usd: f64,
+    cost_source: &'static str,
 }
 
-/// An [`Unpriced`] event with its price and the two attributions that live in
+/// An [`Outdated`] event with the tools its reply called, which are in
 /// `messages` rather than on the event.
-struct Priced {
-    event: Unpriced,
-    cost_usd: f64,
+struct Attributed {
+    event: Outdated,
     tools: Vec<String>,
-    command: String,
 }
 
-/// Price every `unknown` event whose model is on `ctx`'s rate card.
+/// Give every stored event the price and label `ctx` has for it.
 ///
 /// Each chunk commits on its own: the events and the marts move together, so
 /// stopping at any point leaves totals that agree, and the next call carries on.
@@ -76,50 +67,34 @@ struct Priced {
 ///
 /// # Errors
 /// Any SQLite error. Chunks already committed stay.
-pub fn reprice_unknown(
+pub fn reprice(
     conn: &Connection,
     ctx: &NormalizeContext,
     keep_going: &dyn Fn() -> bool,
 ) -> Result<RepriceReport> {
     let mut report = RepriceReport::default();
-    let models = models_now_known(conn, ctx)?;
-    if models.is_empty() {
-        return Ok(report);
-    }
-
-    let placeholders = vec!["?"; models.len()].join(",");
-    // `+model` keeps the planner off the (model, day) index. Through it, every
-    // chunk would sort all the remaining candidates to find the next 5,000.
-    let sql = format!(
-        "SELECT id, source_message_fk, provider, project_id, session_id, ts, day, model, speed, \
-                input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, cost_usd \
-           FROM usage_events \
-          WHERE id > ? AND cost_source = 'unknown' AND +model IN ({placeholders}) \
-          ORDER BY id LIMIT {CHUNK}"
-    );
-
-    let mut last_id = 0_i64;
-    let mut chunks = 0_u64;
+    let mut last_id = 0;
+    let mut written = 0_u64;
     while keep_going() {
-        let chunk = fetch_chunk(conn, &sql, last_id, &models)?;
-        let Some(last) = chunk.last() else {
+        // Every read happens before the write lock is taken.
+        let (outdated, read_to) = outdated_after(conn, ctx, last_id)?;
+        let Some(read_to) = read_to else {
             break;
         };
-        last_id = last.id;
-
-        // Every read happens before the write lock is taken.
-        let mut priced = Vec::with_capacity(chunk.len());
-        for event in chunk {
-            if let Some(row) = price(conn, ctx, event)? {
-                priced.push(row);
-            }
+        last_id = read_to;
+        if outdated.is_empty() {
+            continue;
         }
-        let done = write_chunk(conn, &priced)?;
+        let events = outdated
+            .into_iter()
+            .map(|event| attribute(conn, event))
+            .collect::<Result<Vec<_>>>()?;
+        let done = write_chunk(conn, &events)?;
         report.events += done.events;
         report.added_usd += done.added_usd;
 
-        chunks += 1;
-        if chunks.is_multiple_of(CHECKPOINT_EVERY_CHUNKS) {
+        written += 1;
+        if written.is_multiple_of(CHECKPOINT_EVERY_CHUNKS) {
             // Best-effort: PASSIVE never blocks, and a busy reader only defers it.
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
         }
@@ -127,100 +102,104 @@ pub fn reprice_unknown(
     Ok(report)
 }
 
-/// Models with `unknown` events that the rate card lists today.
-fn models_now_known(conn: &Connection, ctx: &NormalizeContext) -> Result<Vec<String>> {
-    let mut stmt =
-        conn.prepare("SELECT DISTINCT model FROM usage_events WHERE cost_source = 'unknown'")?;
-    let models = stmt
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(models
-        .into_iter()
-        .filter(|model| ctx.is_rate_card_model(model))
-        .collect())
-}
-
-fn fetch_chunk(
+/// The outdated ones of the next [`CHUNK`] events, and the last id looked at.
+fn outdated_after(
     conn: &Connection,
-    sql: &str,
+    ctx: &NormalizeContext,
     after: i64,
-    models: &[String],
-) -> Result<Vec<Unpriced>> {
-    use rusqlite::types::Value;
-
-    let binds = std::iter::once(Value::Integer(after))
-        .chain(models.iter().map(|model| Value::Text(model.clone())));
-    let mut stmt = conn.prepare_cached(sql)?;
-    let rows = stmt
-        .query_map(params_from_iter(binds), |row| {
-            Ok(Unpriced {
-                id: row.get(0)?,
-                message_id: row.get(1)?,
-                provider: row.get(2)?,
-                project_id: row.get(3)?,
-                session_id: row.get(4)?,
-                ts: row.get(5)?,
-                day: row.get(6)?,
-                model: row.get(7)?,
-                speed: row.get(8)?,
-                input_tokens: row.get(9)?,
-                output_tokens: row.get(10)?,
-                cache_read_tokens: row.get(11)?,
-                cache_create_tokens: row.get(12)?,
-                cost_usd: row.get(13)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(rows)
+) -> Result<(Vec<Outdated>, Option<i64>)> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT id, source_message_fk, provider, project_id, session_id, day, model, speed, \
+                cost_usd, cost_source, ts, \
+                input_tokens, output_tokens, cache_create_tokens, cache_read_tokens, reply_id, \
+                cache_create_1h_tokens \
+           FROM usage_events WHERE id > ? ORDER BY id LIMIT {CHUNK}"
+    ))?;
+    let mut rows = stmt.query([after])?;
+    let mut outdated = Vec::new();
+    let mut read_to = None;
+    while let Some(row) = rows.next()? {
+        read_to = Some(row.get(0)?);
+        outdated.extend(if_outdated(ctx, row)?);
+    }
+    Ok((outdated, read_to))
 }
 
-/// Price one event the way its own normalizer would today, or `None` when no
-/// normalizer is registered for its provider.
-fn price(conn: &Connection, ctx: &NormalizeContext, event: Unpriced) -> Result<Option<Priced>> {
-    let Some(normalizer) = normalize::get(&event.provider) else {
+fn if_outdated(ctx: &NormalizeContext, row: &Row<'_>) -> Result<Option<Outdated>> {
+    let text = |column| anyhow::Ok(row.get_ref(column)?.as_str()?);
+    let (model, speed) = (text(6)?, text(7)?);
+    let (stored_usd, stored_source): (f64, _) = (row.get(8)?, text(9)?);
+    let tokens =
+        Tokens::new(row.get(11)?, row.get(12)?, row.get(13)?, row.get(14)?).with_1h(row.get(16)?);
+    let cost_usd = ctx
+        .engine()
+        .request_cost(&tokens, model, speed, text(10)?)
+        .total_cost;
+    // That the tokens are a guess says more than where the price came from.
+    let cost_source = if stored_source == CostSource::Estimated.as_str() {
+        CostSource::Estimated
+    } else {
+        ctx.price_source(model)
+    }
+    .as_str();
+    // Sums made in another order differ in their last digits.
+    let same_price = (cost_usd - stored_usd).abs() <= 1e-9 * cost_usd.max(stored_usd);
+    if same_price && cost_source == stored_source {
         return Ok(None);
-    };
-    let cost_usd = normalizer.compute_cost_usd(
-        ctx,
-        &CostArgs {
-            input_tokens: event.input_tokens,
-            output_tokens: event.output_tokens,
-            cache_read_tokens: event.cache_read_tokens,
-            cache_create_tokens: event.cache_create_tokens,
-            model: &event.model,
-            speed: &event.speed,
-            cost_source: CostSource::RateCard,
-            at_ts: &event.ts,
-        },
-    );
-
-    // The tool and command marts split an event by what its message holds.
-    let message: Option<(i64, i64, Option<String>)> = conn
-        .prepare_cached("SELECT session_fk, seq, tools_json FROM messages WHERE id = ?")?
-        .query_row([event.message_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
-        .optional()?;
-    let (tools_json, command) = match message {
-        Some((session_fk, seq, tools_json)) => {
-            (tools_json, find_command_for(conn, session_fk, seq)?)
-        }
-        None => (None, NO_PROMPT.to_owned()),
-    };
-    let tools = parse_tool_names(tools_json.as_deref())
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
-    Ok(Some(Priced {
-        event,
+    }
+    Ok(Some(Outdated {
+        id: row.get(0)?,
+        message_id: row.get(1)?,
+        reply_id: row.get(15)?,
+        provider: row.get(2)?,
+        project_id: row.get(3)?,
+        session_id: row.get(4)?,
+        day: row.get(5)?,
+        model: model.to_owned(),
+        speed: speed.to_owned(),
+        stored_usd,
+        stored_source: stored_source.to_owned(),
         cost_usd,
-        tools,
-        command,
+        cost_source,
     }))
 }
 
+/// The tool mart splits an event by what its reply called.
+fn attribute(conn: &Connection, event: Outdated) -> Result<Attributed> {
+    let mut tools: Vec<String> = Vec::new();
+    for message in messages_of(conn, &event)? {
+        let called: Option<Option<String>> = conn
+            .prepare_cached("SELECT tools_json FROM messages WHERE id = ?")?
+            .query_row([message], |row| row.get(0))
+            .optional()?;
+        for (name, _) in parse_tool_names(called.flatten().as_deref()) {
+            if !tools.contains(&name) {
+                tools.push(name);
+            }
+        }
+    }
+    Ok(Attributed { event, tools })
+}
+
+/// The messages whose tools `tool_mart` splits this event over: all of its
+/// reply's that are in the same row of it, or its own.
+fn messages_of(conn: &Connection, event: &Outdated) -> Result<Vec<i64>> {
+    let Some(reply) = &event.reply_id else {
+        return Ok(event.message_id.into_iter().collect());
+    };
+    let mut lines = conn.prepare_cached(
+        "SELECT source_message_fk FROM usage_events \
+          WHERE reply_id = ? AND day = ? AND project_id = ? AND provider = ? ORDER BY id",
+    )?;
+    let ids = lines.query_map(
+        params![reply, event.day, event.project_id, event.provider],
+        |row| row.get(0),
+    )?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Stamp one chunk and move the marts by the same amount, in one transaction.
-fn write_chunk(conn: &Connection, rows: &[Priced]) -> Result<RepriceReport> {
+fn write_chunk(conn: &Connection, rows: &[Attributed]) -> Result<RepriceReport> {
     let mut report = RepriceReport::default();
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     {
@@ -232,11 +211,10 @@ fn write_chunk(conn: &Connection, rows: &[Priced]) -> Result<RepriceReport> {
         let provider_day_to = get_watermark(&tx, "provider_day")?;
         let model_day_to = get_watermark(&tx, "model_day")?;
         let tool_to = get_watermark(&tx, "tool")?;
-        let command_to = get_watermark(&tx, "command")?;
 
         let mut stamp = tx.prepare_cached(
-            "UPDATE usage_events SET cost_usd = ?, cost_source = 'rate_card' \
-              WHERE id = ? AND cost_source = 'unknown'",
+            "UPDATE usage_events SET cost_usd = ?, cost_source = ? \
+              WHERE id = ? AND cost_usd = ? AND cost_source = ?",
         )?;
         let mut daily = tx.prepare_cached(
             "UPDATE daily_mart SET cost_usd = cost_usd + ? \
@@ -259,18 +237,21 @@ fn write_chunk(conn: &Connection, rows: &[Priced]) -> Result<RepriceReport> {
             "UPDATE tool_mart SET cost_usd = cost_usd + ? \
               WHERE day = ? AND project_id = ? AND provider = ? AND tool_name = ?",
         )?;
-        let mut command = tx.prepare_cached(
-            "UPDATE command_mart SET cost_usd = cost_usd + ? \
-              WHERE day = ? AND project_id = ? AND command_name = ?",
-        )?;
 
         for row in rows {
             let e = &row.event;
-            if stamp.execute(params![row.cost_usd, e.id])? == 0 {
-                // Another process priced it between the read and the lock.
+            let stamped = stamp.execute(params![
+                e.cost_usd,
+                e.cost_source,
+                e.id,
+                e.stored_usd,
+                e.stored_source
+            ])?;
+            if stamped == 0 {
+                // Another process did it between the read and the lock.
                 continue;
             }
-            let added = row.cost_usd - e.cost_usd;
+            let added = e.cost_usd - e.stored_usd;
             report.events += 1;
             report.added_usd += added;
 
@@ -303,9 +284,6 @@ fn write_chunk(conn: &Connection, rows: &[Priced]) -> Result<RepriceReport> {
                     tool.execute(params![share, e.day, e.project_id, e.provider, name])?;
                 }
             }
-            if e.id <= command_to {
-                command.execute(params![added, e.day, e.project_id, row.command])?;
-            }
         }
     }
     tx.commit()?;
@@ -317,37 +295,59 @@ mod tests {
     use super::*;
     use crate::backfill::{backfill, testdb};
     use crate::marts::watermark::{rebuild_all_marts, refresh_all_marts};
-    use crate::pricing::{EMBEDDED_MANIFEST, Manifest, PricingEngine};
+    use crate::pricing::{Manifest, PricingEngine};
 
     const MODEL: &str = "claude-opus-5-5";
 
-    fn card(text: &str) -> NormalizeContext {
-        NormalizeContext::new(PricingEngine::from_manifest(
-            Manifest::from_str_manifest(text).expect("parses"),
-        ))
+    /// A price table with these models, at these dollars per million of input.
+    fn card(models: &[(&str, f64)]) -> NormalizeContext {
+        let entry = |(id, input): &(&str, f64)| {
+            format!(
+                "[[model]]\nids = [\"{id}\"]\n[[model.price]]\ninput = {input:?}\noutput = {:?}\n\
+                 cache_write = {:?}\ncache_read = {:?}\n",
+                input * 5.0,
+                input * 1.25,
+                input * 0.05,
+            )
+        };
+        let table: String = models.iter().map(entry).collect();
+        let table = Manifest::parse(&table).expect("a usable table");
+        NormalizeContext::new(PricingEngine::from_manifest(table))
     }
 
-    /// Today's rate card.
-    fn knows_it() -> NormalizeContext {
-        card(EMBEDDED_MANIFEST)
+    /// A table that has [`MODEL`]'s price.
+    fn lists_it() -> NormalizeContext {
+        card(&[
+            ("claude-sonnet-4-6", 3.0),
+            ("claude-opus-5", 5.0),
+            (MODEL, 4.0),
+        ])
     }
 
-    /// The same card from before [`MODEL`] was on it.
-    fn does_not_know_it() -> NormalizeContext {
-        let ctx = card(&EMBEDDED_MANIFEST.replace(&format!("\"{MODEL}\","), ""));
-        assert!(!ctx.is_rate_card_model(MODEL));
-        ctx
+    /// One from before that, which has an earlier version.
+    fn lists_the_one_before() -> NormalizeContext {
+        card(&[("claude-sonnet-4-6", 3.0), ("claude-opus-5", 5.0)])
+    }
+
+    /// One that has neither.
+    fn lists_neither() -> NormalizeContext {
+        card(&[("claude-sonnet-4-6", 3.0)])
+    }
+
+    /// One with a mistake in it.
+    fn has_it_wrong() -> NormalizeContext {
+        card(&[("claude-sonnet-4-6", 3.0), (MODEL, 15.0)])
     }
 
     /// Two projects and three sessions. The unlisted model appears with several
     /// tools, with one, with none, and before any prompt, next to a listed model
-    /// and one no card lists.
+    /// and one no table lists. The second project's agent logs no token counts.
     fn store() -> Connection {
         let conn = testdb::conn();
         conn.execute_batch(
             r#"
             INSERT INTO projects (id, provider, slug, display_name)
-                VALUES (1, 'claude', 'p1', 'p1'), (2, 'claude', 'p2', 'p2');
+                VALUES (1, 'claude', 'p1', 'p1'), (2, 'grok', 'p2', 'p2');
             INSERT INTO sessions (id, project_id, session_id)
                 VALUES (1, 1, 's1'), (2, 1, 's2'), (3, 2, 's3');
             INSERT INTO messages (id, session_fk, seq, timestamp, role, model, content_text,
@@ -359,7 +359,7 @@ mod tests {
                  '["Read","Read","Bash"]', 10, 2000, 150000, 9000),
              (3, 1, 2, '2026-12-01T09:00:02Z', 'assistant', 'claude-opus-5-5', '', '["Bash"]',
                  3, 700, 160000, 1200),
-             (4, 1, 3, '2026-12-01T09:00:03Z', 'assistant', 'claude-opus-4-8', '', '["Read"]',
+             (4, 1, 3, '2026-12-01T09:00:03Z', 'assistant', 'claude-sonnet-4-6', '', '["Read"]',
                  5, 400, 90000, 800),
              (5, 1, 4, '2026-12-01T09:05:00Z', 'user', NULL, 'now fix it', '[]', 0, 0, 0, 0),
              (6, 1, 5, '2026-12-02T00:00:01Z', 'assistant', 'claude-opus-5-5', 'done', '[]',
@@ -367,7 +367,9 @@ mod tests {
              (7, 2, 0, '2026-12-02T10:00:00Z', 'assistant', 'claude-opus-5-5', '', '["Edit"]',
                  2, 300, 20000, 20000),
              (8, 3, 0, '2026-12-02T11:00:00Z', 'user', NULL, 'hello', '[]', 0, 0, 0, 0),
-             (9, 3, 1, '2026-12-02T11:00:01Z', 'assistant', 'mystery-model', '', '["Edit"]',
+             (9, 3, 1, '2026-12-02T11:00:01Z', 'assistant', 'claude-opus-5-5',
+                 'as long as the text it is counted from', '["Edit"]', 0, 0, 0, 0),
+             (10, 2, 1, '2026-12-02T10:00:01Z', 'assistant', 'mystery-model', '', '["Edit"]',
                  1000, 1000, 0, 0);
             "#,
         )
@@ -386,7 +388,6 @@ mod tests {
             "SELECT 'provider_day', day, provider, '', '', cost_usd FROM provider_day_mart",
             "SELECT 'model_day', day, model, speed, '', cost_usd FROM model_day_mart",
             "SELECT 'tool', day, project_id, provider, tool_name, cost_usd FROM tool_mart",
-            "SELECT 'command', day, project_id, command_name, '', cost_usd FROM command_mart",
         ] {
             let mut stmt = conn.prepare(sql).expect("prepare");
             let rows = stmt
@@ -417,43 +418,49 @@ mod tests {
         }
     }
 
-    fn rebuilt() -> Vec<(String, f64)> {
+    fn rebuilt(ctx: &NormalizeContext) -> Vec<(String, f64)> {
         let conn = store();
-        backfill(&conn, &knows_it(), true, "t").expect("rebuild");
+        backfill(&conn, ctx, true, "t").expect("rebuild");
         costs(&conn)
     }
 
-    /// The claim the module makes: the result is what a full rebuild gives, in
-    /// the events and in every mart.
+    /// What the events cost together, and the labels of [`MODEL`]'s.
+    fn total(conn: &Connection) -> (f64, String) {
+        conn.query_row(
+            "SELECT SUM(cost_usd), (SELECT GROUP_CONCAT(DISTINCT cost_source) \
+                                      FROM usage_events WHERE model = ?) FROM usage_events",
+            [MODEL],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("total")
+    }
+
+    /// The claim the module makes: whatever table priced the events first, the
+    /// result is what a full rebuild with today's gives, in the events and in
+    /// every mart.
     #[test]
     fn repricing_matches_a_rebuild_from_scratch() {
-        let conn = store();
-        backfill(&conn, &does_not_know_it(), false, "t").expect("stored unpriced");
-        let before: f64 = conn
-            .query_row(
-                "SELECT SUM(cost_usd) FROM daily_mart WHERE model = ?",
-                [MODEL],
-                |row| row.get(0),
-            )
-            .expect("sum");
-        assert_eq!(before, 0.0, "the symptom: usage, and no cost");
+        for (first, then, labels) in [
+            (lists_neither(), lists_it(), "rate_card,estimated"),
+            (lists_the_one_before(), lists_it(), "rate_card,estimated"),
+            (has_it_wrong(), lists_it(), "rate_card,estimated"),
+            (lists_neither(), lists_the_one_before(), "assumed,estimated"),
+            (lists_it(), lists_neither(), "unknown,estimated"),
+        ] {
+            let conn = store();
+            backfill(&conn, &first, false, "t").expect("stored");
+            let (before, _) = total(&conn);
 
-        let report = reprice_unknown(&conn, &knows_it(), &|| true).expect("reprice");
-        assert_eq!(report.events, 4);
-        assert_same_costs(&costs(&conn), &rebuilt());
+            let report = reprice(&conn, &then, &|| true).expect("reprice");
+            assert_eq!(report.events, 5);
+            let (after, now) = total(&conn);
+            assert_eq!(now, labels);
+            assert!((report.added_usd - (after - before)).abs() < 1e-9);
+            assert_same_costs(&costs(&conn), &rebuilt(&then));
 
-        let total: f64 = conn
-            .query_row(
-                "SELECT SUM(cost_usd) FROM usage_events WHERE model = ?",
-                [MODEL],
-                |row| row.get(0),
-            )
-            .expect("sum");
-        assert!((report.added_usd - total).abs() < 1e-9);
-
-        let again = reprice_unknown(&conn, &knows_it(), &|| true).expect("again");
-        assert_eq!(again, RepriceReport::default(), "nothing left to price");
-        assert_same_costs(&costs(&conn), &rebuilt());
+            let again = reprice(&conn, &then, &|| true).expect("again");
+            assert_eq!(again, RepriceReport::default(), "nothing left to do");
+        }
     }
 
     /// An event the marts have not counted yet must not be added here as well as
@@ -461,7 +468,7 @@ mod tests {
     #[test]
     fn an_event_past_the_watermark_is_counted_once() {
         let conn = store();
-        backfill(&conn, &does_not_know_it(), false, "t").expect("stored unpriced");
+        backfill(&conn, &lists_neither(), false, "t").expect("stored unpriced");
         // Leave the last two events uncounted, as a stop between the event insert
         // and the mart refresh does.
         conn.execute(
@@ -470,37 +477,25 @@ mod tests {
         )
         .expect("rewind");
         rebuild_all_marts(&conn, "t").expect("marts without them");
-        crate::normalize::pass::run(&conn, &does_not_know_it()).expect("two more events");
+        crate::normalize::pass::run(&conn, &lists_neither()).expect("two more events");
 
-        reprice_unknown(&conn, &knows_it(), &|| true).expect("reprice");
+        reprice(&conn, &lists_it(), &|| true).expect("reprice");
         refresh_all_marts(&conn, "t").expect("refresh");
         let strip = |rows: Vec<(String, f64)>| -> Vec<(String, f64)> {
             rows.into_iter()
                 .filter(|row| !row.0.starts_with("event|"))
                 .collect()
         };
-        assert_same_costs(&strip(costs(&conn)), &strip(rebuilt()));
+        assert_same_costs(&strip(costs(&conn)), &strip(rebuilt(&lists_it())));
     }
 
     #[test]
-    fn a_model_no_card_lists_stays_unknown_and_a_stop_is_honoured() {
+    fn a_stop_is_honoured() {
         let conn = store();
-        backfill(&conn, &does_not_know_it(), false, "t").expect("stored unpriced");
-        let unknown = |conn: &Connection| -> i64 {
-            conn.query_row(
-                "SELECT COUNT(*) FROM usage_events WHERE cost_source = 'unknown'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("count")
-        };
-        assert_eq!(unknown(&conn), 5);
-
-        let stopped = reprice_unknown(&conn, &knows_it(), &|| false).expect("stopped");
-        assert_eq!(stopped.events, 0);
-        assert_eq!(unknown(&conn), 5);
-
-        reprice_unknown(&conn, &knows_it(), &|| true).expect("reprice");
-        assert_eq!(unknown(&conn), 1, "mystery-model has no price to give it");
+        backfill(&conn, &lists_neither(), false, "t").expect("stored unpriced");
+        let before = costs(&conn);
+        let stopped = reprice(&conn, &lists_it(), &|| false).expect("stopped");
+        assert_eq!(stopped, RepriceReport::default());
+        assert_same_costs(&costs(&conn), &before);
     }
 }

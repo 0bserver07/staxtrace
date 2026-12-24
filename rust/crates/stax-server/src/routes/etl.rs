@@ -76,23 +76,9 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
 
 // ── GET /api/etl/status ──────────────────────────────────────────────────────
 
-/// `GET /api/etl/status` — RS-5-071. The live ETL snapshot.
-///
-/// `STACKUNDERFLOW_DISABLE_WATCHER` is read *here*, per request, because Python
-/// reads `os.environ` per request in `_watcher_env_disabled` — it is not one of
-/// the settings `Config` resolves once at startup, and a server whose operator
-/// exported the variable after boot would report the new value on the reference.
-/// Reading (unlike `set_var`) is safe and needs no `unsafe`.
-///
-/// The app directory is `store_path.parent()`: Python's `deps.store_path` is
-/// `settings.app_dir() / "store.db"` and `etl/lock.py`'s `DEFAULT_LOCK_PATH` is
-/// `settings.app_dir() / "server.lock"`, so the two are siblings by
-/// construction.
+/// `GET /api/etl/status`: is everything read, and is somebody reading?
 async fn get_etl_status(State(state): State<AppState>) -> HandlerResult {
     let worker = state.clone();
-    let disable_watcher = stax_core::settings::env_var("DISABLE_WATCHER")
-        .ok_or(())
-        .ok();
     let payload = tokio::task::spawn_blocking(move || {
         let conn = worker.connect().map_err(|err| any_500(&err))?;
         let app_dir = worker
@@ -100,25 +86,11 @@ async fn get_etl_status(State(state): State<AppState>) -> HandlerResult {
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
             .to_path_buf();
-        // The two job slots are the server's, and only the server has any:
-        // `assemble_status` takes them as parameters now (it moved to
-        // `stax-reports` so `stax etl status` could call it, and a
-        // CLI process passes `None, None`). `get_last_job`'s lazy, DESTRUCTIVE
-        // TTL expiry therefore fires HERE, on this read, exactly as it fired
-        // inside the assembler before — same clock, same call, same side
-        // effect. Read before the blocking work so the two slots are sampled at
-        // the same instant Python samples them.
+        // Asking for the last job forgets it once it is 30 s old.
         let now = pytime::now_micros();
         let current_job = get_current_job().map(|job| job.current_value());
         let last_job = get_last_job(now).map(|job| job.last_value());
-        assemble_status(
-            &conn,
-            &app_dir,
-            disable_watcher.as_deref(),
-            current_job,
-            last_job,
-        )
-        .map_err(sql_500)
+        assemble_status(&conn, &app_dir, current_job, last_job).map_err(sql_500)
     })
     .await
     .map_err(|err| join_failure(&err))??;
@@ -320,6 +292,21 @@ mod tests {
             .expect("request")
     }
 
+    /// Wait for the run that a `202` with this body started. It writes to the
+    /// test's folder, so the folder has to stay until then: SQLite's shared
+    /// memory is a mapped file, and removing that kills the whole process.
+    async fn finished(body: &str) {
+        let started: Value = serde_json::from_str(body).expect("json");
+        for _ in 0..2_000 {
+            let last = get_last_job(pytime::now_micros());
+            if last.is_some_and(|job| started["job_id"] == job.job_id.as_str()) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("the backfill never finished");
+    }
+
     // The job slot is a process global; `test_lock` serialises the tests that
     // touch it. The guard is a `std::sync::MutexGuard` held across `.await`,
     // which `#[tokio::test]` drives on a single-threaded runtime — nothing can
@@ -341,8 +328,8 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         let parsed: Value = serde_json::from_str(&body).expect("json");
-        assert_eq!(parsed["health"], Value::from("live"));
-        assert_eq!(parsed["lag_seconds"], Value::from(0));
+        assert_eq!(parsed["health"], "stale", "nobody reads new sessions");
+        assert_eq!(parsed["events_behind"], 0);
         assert_eq!(parsed["current_job"], Value::Null);
         assert_eq!(
             parsed["marts"].as_object().expect("marts").len(),
@@ -382,6 +369,7 @@ mod tests {
             first.as_object().expect("obj").keys().collect::<Vec<_>>(),
             vec!["job_id", "started_at"]
         );
+        finished(&body).await;
 
         // Claim the slot by hand so the conflict cannot race the background
         // task's completion — this is the state the 409 leg needs and the state
@@ -399,8 +387,9 @@ mod tests {
         );
 
         reset_for_tests();
-        let (status, _) = send(&router, post("{}")).await;
+        let (status, body) = send(&router, post("{}")).await;
         assert_eq!(status, StatusCode::ACCEPTED, "the slot is free again");
+        finished(&body).await;
         reset_for_tests();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -419,8 +408,9 @@ mod tests {
 
         for accepted in ["", "null", "{}", r#"{"other": 1}"#] {
             reset_for_tests();
-            let (status, _) = send(&router, post(accepted)).await;
+            let (status, body) = send(&router, post(accepted)).await;
             assert_eq!(status, StatusCode::ACCEPTED, "body {accepted:?}");
+            finished(&body).await;
         }
 
         reset_for_tests();

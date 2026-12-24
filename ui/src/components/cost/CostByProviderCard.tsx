@@ -4,7 +4,7 @@ import { IconUsersGroup } from '@tabler/icons-react'
 import { getCostByProvider } from '../../services/api'
 import type { ComparePeriod } from '../../services/api'
 import type { CostByProviderRow } from '../../types/api'
-import { formatCost, formatNumber } from '../../services/format'
+import { counted, formatCost } from '../../services/format'
 import { useCurrency } from '../../services/currency'
 import { getProviderColor, getProviderLabel } from '../../services/providerStyle'
 import { useFilters } from '../../services/filters'
@@ -171,10 +171,10 @@ export default function CostByProviderCard({ initialPeriod = 'month' }: CostByPr
                     {formatCost(r.cost_usd, currency)}
                   </span>
                   <span className="text-gray-500 tabular-nums">
-                    · {formatNumber(r.session_count)} sessions
+                    · {counted(r.session_count, 'session')}
                   </span>
                   <span className="text-gray-500 tabular-nums">
-                    · {formatNumber(r.message_count)} msgs
+                    · {counted(r.message_count, 'msg')}
                   </span>
                 </li>
               )

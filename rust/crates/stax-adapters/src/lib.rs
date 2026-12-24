@@ -14,8 +14,8 @@
 //! capability-table loader ([`capabilities`]), the registry ([`registry`]), and
 //! the first two providers — [`claude`] and [`codex`], which between them
 //! exercise every hard part of the contract: a legacy pseudo-session, a
-//! mid-session model switch, retroactive token attachment, and a resume
-//! watermark that lands mid-turn.
+//! mid-session model switch, a reply logged in pieces, and a reading that ends in
+//! the middle of one.
 //!
 //! The remaining 18 providers stamp out against this surface. What they inherit,
 //! and must not re-derive:
@@ -101,6 +101,7 @@ pub mod jsonl;
 pub mod kiro;
 pub mod openclaw;
 pub mod opencode;
+pub mod packed;
 pub mod pi;
 pub mod pydecode;
 pub mod pytime;

@@ -24,8 +24,8 @@ export function _writePersisted(value: SidebarState) {
   }
 }
 
-// Default state — viewport-aware. ``>= 1280px`` opens expanded;
-// ``>= 768px`` defaults to collapsed (icon rail); below that we hide.
+// Folded to an icon rail until it is opened: the chat needs a model running on
+// this computer, and most people have none. Too narrow for the rail, it hides.
 export function _resolveInitialState(
   persisted: SidebarState | null,
   viewportWidth: number,
@@ -33,7 +33,5 @@ export function _resolveInitialState(
   // Hidden breakpoint always wins on small screens; the user can still
   // open the overlay from the header.
   if (viewportWidth < 768) return 'hidden'
-  if (persisted) return persisted
-  if (viewportWidth >= 1280) return 'expanded'
-  return 'collapsed'
+  return persisted ?? 'collapsed'
 }

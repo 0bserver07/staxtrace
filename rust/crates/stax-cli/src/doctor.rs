@@ -58,6 +58,7 @@
 //! cell has to already be right.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -87,7 +88,18 @@ pub struct DoctorArgs {
                 (GAP/DISK_GAP in the delivery scoreboard). For CI / pre-release gates."
     )]
     pub fail_on_gap: bool,
+    /// Verify the installation itself (binary, siblings, signatures, data
+    /// dir) instead of the store.
+    #[arg(long)]
+    pub install: bool,
+    /// Read every message for damage, also in a store of over 1 GB.
+    #[arg(long, conflicts_with = "install")]
+    pub full: bool,
 }
+
+/// How large a store is read whole. The messages are nearly all of it, and
+/// those of one of 14 GB take minutes.
+const WHOLE_UP_TO: u64 = 1_000_000_000;
 
 // ── health ───────────────────────────────────────────────────────────────────
 
@@ -110,6 +122,8 @@ pub struct Health {
     pub store_path: String,
     /// In check order: integrity, foreign_key, schema, watermark, orphan.
     pub findings: Vec<Finding>,
+    /// The size of the store, if its messages weren't read for damage.
+    pub messages_unread: Option<u64>,
 }
 
 impl Health {
@@ -178,10 +192,16 @@ pub fn sqlite_object_exists(conn: &Connection, name: &str) -> rusqlite::Result<b
 /// Never returns an error: every failure mode is a finding, which is the
 /// reference's contract and what `test_missing_store_is_a_finding_not_a_crash`
 /// pins.
+///
+/// In a store of over `whole_up_to` bytes, the messages aren't read for damage.
 #[must_use]
-pub fn run_store_health_checks(store_path: &Path) -> Health {
+pub fn run_store_health_checks(store_path: &Path, whole_up_to: u64) -> Health {
     let mut findings: Vec<Finding> = Vec::new();
     let rendered = store_path.display().to_string();
+    let messages_unread = std::fs::metadata(store_path)
+        .map(|file| file.len())
+        .ok()
+        .filter(|size| *size > whole_up_to);
 
     if !store_path.exists() {
         push(
@@ -193,6 +213,7 @@ pub fn run_store_health_checks(store_path: &Path) -> Health {
             ok: false,
             store_path: rendered,
             findings,
+            messages_unread,
         };
     }
 
@@ -215,6 +236,7 @@ pub fn run_store_health_checks(store_path: &Path) -> Health {
                 ok: false,
                 store_path: rendered,
                 findings,
+                messages_unread,
             };
         }
     };
@@ -222,7 +244,16 @@ pub fn run_store_health_checks(store_path: &Path) -> Health {
 
     // 1) Physical integrity. A non-database file raises here — that IS the
     //    finding, and nothing else is worth checking on a corrupt file.
-    match integrity_rows(&conn) {
+    let tables = if messages_unread.is_some() {
+        all_but_messages(&conn)
+    } else {
+        Ok(vec![String::new()])
+    };
+    match tables
+        .as_deref()
+        .map_err(ToString::to_string)
+        .and_then(|tables| integrity_rows(&conn, tables).map_err(|error| error.to_string()))
+    {
         Ok(rows) => {
             for row in rows {
                 if row != "ok" {
@@ -240,12 +271,13 @@ pub fn run_store_health_checks(store_path: &Path) -> Health {
                 ok: false,
                 store_path: rendered,
                 findings,
+                messages_unread,
             };
         }
     }
 
     // 2) Declared foreign keys.
-    match foreign_key_rows(&conn) {
+    match foreign_key_rows(&conn, &tables.unwrap_or_default()) {
         Ok(rows) => {
             for (table, rowid, referred) in rows {
                 let where_ = match rowid {
@@ -336,6 +368,7 @@ pub fn run_store_health_checks(store_path: &Path) -> Health {
         ok: findings.is_empty(),
         store_path: rendered,
         findings,
+        messages_unread,
     }
 }
 
@@ -347,28 +380,53 @@ fn push(findings: &mut Vec<Finding>, check: &str, message: String) {
     });
 }
 
-fn integrity_rows(conn: &Connection) -> rusqlite::Result<Vec<String>> {
-    let mut stmt = conn.prepare("PRAGMA integrity_check")?;
-    stmt.query_map([], |row| row.get::<_, String>(0))?.collect()
+/// Every table but those of the messages, as the argument of a check.
+fn all_but_messages(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    conn.prepare(
+        "SELECT '(\"' || replace(name, '\"', '\"\"') || '\")' FROM sqlite_master \
+         WHERE type = 'table' AND name NOT LIKE 'messages\\_%' ESCAPE '\\' ORDER BY name",
+    )?
+    .query_map([], |row| row.get(0))?
+    .collect()
+}
+
+/// `tables`: what follows the name of the check, `("projects")`, or nothing for
+/// the whole store.
+fn integrity_rows(conn: &Connection, tables: &[String]) -> rusqlite::Result<Vec<String>> {
+    let mut rows = Vec::new();
+    for table in tables {
+        let mut stmt = conn.prepare(&format!("PRAGMA integrity_check{table}"))?;
+        for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
+            rows.push(row?);
+        }
+    }
+    Ok(rows)
 }
 
 type ForeignKeyRow = (String, Option<i64>, String);
 
-fn foreign_key_rows(conn: &Connection) -> rusqlite::Result<Vec<ForeignKeyRow>> {
-    let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
-    stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Option<i64>>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    })?
-    .collect()
+fn foreign_key_rows(conn: &Connection, tables: &[String]) -> rusqlite::Result<Vec<ForeignKeyRow>> {
+    let mut rows = Vec::new();
+    for table in tables {
+        let mut stmt = conn.prepare(&format!("PRAGMA foreign_key_check{table}"))?;
+        let found = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in found {
+            rows.push(row?);
+        }
+    }
+    Ok(rows)
 }
 
 fn watermark_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, i64)>> {
-    let mut stmt = conn.prepare("SELECT mart_name, last_event_id FROM mart_watermark")?;
-    stmt.query_map([], |row| {
+    let mut stmt =
+        conn.prepare("SELECT mart_name, last_event_id FROM mart_watermark WHERE mart_name != ?")?;
+    stmt.query_map([stax_etl::marts::dims::COUNTED_BY], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
     })?
     .collect()
@@ -729,6 +787,13 @@ pub fn render_doctor_text(health: &Health, delivery: &Delivery) -> String {
             out.push('\n');
         }
     }
+    if let Some(size) = health.messages_unread {
+        out.push_str(&format!(
+            "The store has {}. Its messages weren't read for damage, which takes minutes: \
+             `stax doctor --full`\n",
+            gigabytes(size)
+        ));
+    }
     out.push('\n');
     out.push_str("delivery (disk sessions → base messages → usage events → marts):\n");
     out.push_str(&format!(
@@ -764,13 +829,21 @@ pub fn render_doctor_text(health: &Health, delivery: &Delivery) -> String {
 /// `json.dumps({...}, indent=2)` — the four top-level keys, in `cli.py`'s order.
 #[must_use]
 pub fn render_doctor_json(health: &Health, delivery: &Delivery) -> String {
-    let payload = Value::Object(vec![
+    let mut payload = vec![
         ("ok".into(), Value::Bool(health.ok)),
         ("findings".into(), health.to_value()),
         ("store_path".into(), Value::from(&health.store_path)),
         ("delivery".into(), delivery.to_value()),
-    ]);
-    format!("{}\n", pyjson::dumps_indent2(&payload))
+    ];
+    if health.messages_unread.is_some() {
+        payload.push(("messages_checked".into(), Value::Bool(false)));
+    }
+    format!("{}\n", pyjson::dumps_indent2(&Value::Object(payload)))
+}
+
+fn gigabytes(bytes: u64) -> String {
+    let tenths = bytes / 100_000_000;
+    format!("{}.{} GB", tenths / 10, tenths % 10)
 }
 
 /// Run `doctor`.
@@ -780,8 +853,19 @@ pub fn render_doctor_json(health: &Health, delivery: &Delivery) -> String {
 /// reaches the same table through a module-level import, so a broken table is a
 /// hard failure there too.
 pub fn run_doctor(args: &DoctorArgs) -> Result<Output> {
+    if args.install {
+        return crate::doctor_install::run_install_checks();
+    }
     let store_path = doctor_store_path();
-    let health = run_store_health_checks(&store_path);
+    if args.full
+        && std::io::stderr().is_terminal()
+        && let Ok(file) = std::fs::metadata(&store_path)
+        && file.len() > WHOLE_UP_TO
+    {
+        eprintln!("Reading all {} of the store...", gigabytes(file.len()));
+    }
+    let whole_up_to = if args.full { u64::MAX } else { WHOLE_UP_TO };
+    let health = run_store_health_checks(&store_path, whole_up_to);
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let exe = std::env::current_exe().ok();
@@ -834,6 +918,7 @@ mod tests {
             ok: true,
             store_path: "/h/store.db".into(),
             findings: Vec::new(),
+            messages_unread: None,
         }
     }
 
@@ -901,6 +986,7 @@ mod tests {
                         .into(),
                 },
             ],
+            messages_unread: None,
         };
         let delivery = Delivery {
             ok: true,
@@ -928,6 +1014,7 @@ mod tests {
                 check: "store".into(),
                 message: "store not found at /h/store.db — run `stax start` to create it".into(),
             }],
+            messages_unread: None,
         };
         let delivery = Delivery {
             ok: true,
@@ -1034,7 +1121,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let store = dir.join("nope.db");
         let _ = std::fs::remove_file(&store);
-        let health = run_store_health_checks(&store);
+        let health = run_store_health_checks(&store, WHOLE_UP_TO);
         assert!(!health.ok);
         assert_eq!(health.findings.len(), 1);
         assert_eq!(health.findings[0].check, "store");
@@ -1057,22 +1144,78 @@ mod tests {
         let store = dir.join("store.db");
         let junk = b"definitely not a sqlite database".repeat(64);
         std::fs::write(&store, &junk).expect("writing the junk file");
-        let health = run_store_health_checks(&store);
-        assert!(!health.ok);
-        assert_eq!(
-            health
-                .findings
-                .iter()
-                .map(|f| f.check.as_str())
-                .collect::<Vec<_>>(),
-            ["integrity"],
-            "the corrupt file short-circuits every later check"
-        );
+        for whole_up_to in [WHOLE_UP_TO, 0] {
+            let health = run_store_health_checks(&store, whole_up_to);
+            assert!(!health.ok);
+            assert_eq!(
+                health
+                    .findings
+                    .iter()
+                    .map(|f| f.check.as_str())
+                    .collect::<Vec<_>>(),
+                ["integrity"],
+                "the corrupt file short-circuits every later check"
+            );
+        }
         assert_eq!(
             std::fs::read(&store).expect("re-reading"),
             junk,
             "the garbage file is untouched"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_summary_cannot_be_ahead_of_the_events() {
+        let dir = std::env::temp_dir().join(format!("stax-doctor-w-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = dir.join("store.db");
+        let conn = Connection::open(&store).expect("a store");
+        stax_core::schema::apply(&conn).expect("schema");
+        // How the messages were counted is kept there too, as a number of its own.
+        conn.execute(
+            "INSERT INTO mart_watermark VALUES (?, 3, ''), ('daily', 9, '')",
+            [stax_etl::marts::dims::COUNTED_BY],
+        )
+        .expect("watermarks");
+        drop(conn);
+        let findings = run_store_health_checks(&store, WHOLE_UP_TO).findings;
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].message.contains("'daily'"), "{findings:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_large_store_is_checked_without_its_messages() {
+        let dir = std::env::temp_dir().join(format!("stax-doctor-l-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = dir.join("store.db");
+        let conn = Connection::open(&store).expect("a store");
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             CREATE TABLE sessions (id INTEGER PRIMARY KEY);
+             CREATE TABLE messages_202612 (id INTEGER PRIMARY KEY, s INTEGER REFERENCES sessions(id));
+             CREATE TABLE usage_events (id INTEGER PRIMARY KEY, s INTEGER REFERENCES sessions(id));
+             INSERT INTO messages_202612 VALUES (1, 7);
+             INSERT INTO usage_events VALUES (1, 7);",
+        )
+        .expect("rows without their session");
+        drop(conn);
+        let found = |whole_up_to| {
+            let health = run_store_health_checks(&store, whole_up_to);
+            let text = render_doctor_text(
+                &health,
+                &Delivery {
+                    ok: true,
+                    providers: Vec::new(),
+                    gaps: Vec::new(),
+                    billable_scan_error: false,
+                },
+            );
+            (health.findings.len(), text.contains("`stax doctor --full`"))
+        };
+        assert_eq!(found(u64::MAX), (2, false));
+        assert_eq!(found(0), (1, true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

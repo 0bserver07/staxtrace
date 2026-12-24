@@ -206,8 +206,7 @@ async fn get_sync_overview(
 
     // `_apply_currency(payload, currency)` returns immediately at rate 1.0,
     // which is the only rate the port resolves (DIV-052) — nothing to scale.
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
     payload.insert("scope".to_owned(), Value::from("all-devices"));
     payload.insert("merged".to_owned(), Value::Bool(true));
     // A literal `True`, not the computed flag: this branch is only reachable

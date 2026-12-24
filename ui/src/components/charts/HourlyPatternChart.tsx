@@ -15,7 +15,9 @@ import { formatTokens } from '../../services/format'
 import { ChartCard, EmptyChartCard, useChartTheme, CHART_HEIGHT } from './chartTheme'
 
 interface HourlyPatternChartProps {
-  hourlyPattern: HourlyPattern
+  hourlyPattern: HourlyPattern | undefined
+  /** Said in place of the chart while there is nothing to draw. */
+  emptyMessage?: string
 }
 
 // #34: include cache tokens. The hourly aggregate carries cache_creation /
@@ -34,7 +36,7 @@ const tooltipFormatter = (value: number, name: string) =>
   [value.toLocaleString(), TOOLTIP_LABELS[name] ?? name] as [string, string]
 const legendFormatter = (value: string) => TOOLTIP_LABELS[value] ?? value
 
-function HourlyPatternChart({ hourlyPattern }: HourlyPatternChartProps) {
+function HourlyPatternChart({ hourlyPattern, emptyMessage }: HourlyPatternChartProps) {
   const palette = useChartTheme()
 
   const data = useMemo(() => {
@@ -54,7 +56,7 @@ function HourlyPatternChart({ hourlyPattern }: HourlyPatternChartProps) {
     })
   }, [hourlyPattern])
 
-  if (data.length === 0) return <EmptyChartCard title="Hourly Token Pattern" />
+  if (data.length === 0) return <EmptyChartCard title="Hourly Token Pattern" message={emptyMessage} />
 
   return (
     <ChartCard title="Hourly Token Pattern">

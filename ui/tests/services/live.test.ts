@@ -213,7 +213,7 @@ test('connectLiveStream dispatches onReady on the seed event', () => {
     const src = MockEventSource.instances[0]!
     src.emit('ready', {
       watermarks: { event_id: 0, tool_call_id: 0 },
-      watcher: { running: 'unknown' },
+      watcher: { running: false },
       burn_interval_seconds: 5,
     })
     assert.ok(readyPayload, 'onReady should have fired')

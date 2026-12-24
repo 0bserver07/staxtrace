@@ -343,9 +343,8 @@ impl SourceAdapter for CopilotAdapter {
 /// (`_infer_model_from_tool_calls`).
 ///
 /// `toolu_…` and `toolu_bdrk_…` are Anthropic (bare and Bedrock); `call_…` is
-/// OpenAI. The names are vendor-prefixed so `CopilotPricer.canonicalize` can
-/// route on its `claude-` / `gpt-` heuristic. An unrecognised id does not stop
-/// the scan — the next tool call gets a turn.
+/// OpenAI. An unrecognised id does not stop the scan — the next tool call gets a
+/// turn.
 #[must_use]
 pub fn infer_model_from_tool_calls(tool_calls: Option<&Value>) -> Option<String> {
     let items = tool_calls?.as_array()?;

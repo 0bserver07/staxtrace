@@ -41,7 +41,7 @@ impl MartBuilder for DailyMartBuilder {
                 SUM(output_tokens),
                 SUM(cache_read_tokens),
                 SUM(cache_create_tokens),
-                COUNT(*),
+                SUM(calls),
                 COUNT(DISTINCT session_id),
                 SUM(cost_usd)
             FROM usage_events

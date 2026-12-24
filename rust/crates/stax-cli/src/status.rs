@@ -26,38 +26,20 @@
 //! `stax-cli` are peers that both consume it. The functions are the same
 //! functions; only the address changed.
 //!
-//! # Pricing: the manifest, never the price book
+//! # Prices
 //!
-//! `server.py`'s lifespan calls `use_price_book_store` + `prime_price_book_cache`
-//! before serving; **`cli.py` does not**. So a CLI process prices from
-//! `data/models.toml` and a server process prices from the `price_book` table
-//! (the RS-3-082 seam). [`engine_for_cli`] therefore builds the manifest engine
-//! directly rather than reusing `stax_reports::pricing::engine`, which reads the
-//! table. On the maintainer's store this is unreachable — `usage_events` is
-//! populated, so `build_report` takes the mart path and never prices anything —
-//! but "unreachable today" is how a 2% mispricing gets shipped (law 2 /
-//! DIV-056), so it is wired correctly rather than left to the default.
+//! [`engine_for_cli`] reads the same price table and aliases as the server.
 //!
-//! # What is NOT ported: the ingest pass
-//!
-//! `_maybe_refresh_store` → `cli_helpers.ingest.ensure_fresh` runs
-//! `run_ingest` + `backfill(force=False)` when the store is stale or `--ingest`
-//! is given. The *decision* is ported here, exactly ([`ensure_fresh_decision`]);
-//! the *pass* is not — `stax_etl` has `run_ingest` but no equivalent of
-//! `etl.backfill.backfill`, and half a refresh is worse than none. When the
-//! decision says "run", the port fails loudly with the item id rather than
-//! silently skipping, because a skipped refresh is a *changed answer*, not a
-//! missing feature (DIV-238). Every parity row passes `--no-auto-ingest`, which
-//! is the branch that is proven.
+//! `status` reads new sessions first, as the other reports do: see
+//! [`crate::reports::guard_refresh`].
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::Args;
 use rusqlite::Connection;
 use stax_core::queries::pytime;
-use stax_core::store::Store;
-use stax_etl::pricing::costs::PricingEngine;
+use stax_etl::pricing::PricingEngine;
 use stax_reports::aggregate::{Report, build_report};
 use stax_reports::scope::{Instant, parse_period};
 
@@ -73,74 +55,27 @@ pub struct StatusArgs {
     #[arg(long = "format", value_name = "FMT", default_value = "text",
           value_parser = ["text", "json"])]
     pub format: String,
-    /// Force a fresh ingest+backfill pass before running the command. Useful
-    /// when 'stax start' is not active.
-    #[arg(long = "ingest", action = clap::ArgAction::SetTrue)]
-    pub do_ingest: bool,
-    /// Refresh the store automatically when its newest event is older than the
-    /// staleness threshold. Default on. Disable with --no-auto-ingest.
-    #[arg(long = "auto-ingest", action = clap::ArgAction::SetTrue,
-          overrides_with = "no_auto_ingest")]
-    pub auto_ingest: bool,
-    /// The `--no-auto-ingest` half of Click's `--auto-ingest/--no-auto-ingest`.
-    #[arg(long = "no-auto-ingest", action = clap::ArgAction::SetTrue,
-          overrides_with = "auto_ingest")]
-    pub no_auto_ingest: bool,
-}
-
-impl StatusArgs {
-    /// The effective `auto_ingest`, honouring Click's last-wins semantics.
-    ///
-    /// Click keeps the last occurrence of a repeated option; clap's mutual
-    /// `overrides_with` gives the same answer, resetting whichever flag lost.
-    #[must_use]
-    pub const fn auto(&self) -> bool {
-        !self.no_auto_ingest
-    }
+    /// `--ingest` / `--auto-ingest`.
+    #[command(flatten)]
+    pub ingest: crate::reports::IngestFlags,
 }
 
 /// Run `status`.
 ///
 /// # Errors
-/// When the store cannot be opened, a query fails, or the refresh decision
-/// says a pass must run (DIV-238).
+/// When the store cannot be opened or a query fails.
 pub fn run_status(args: &StatusArgs) -> Result<Output> {
-    let path = stax_core::settings::store_path();
-    if !path.exists() {
-        // Python's `_open_store` calls `db.connect`, which CREATES the store
-        // and applies the schema; this port does not write data files it was
-        // not handed (DIV-239). The output would have been the all-zero
-        // report; fabricating it would hide the state divergence.
-        bail!(
-            "no store at {} — the port does not create one (Python's `_open_store` would). \
-             Run `stax init` or point $STAXTRACE_HOME at an existing store.",
-            path.display()
-        );
-    }
-    let store = Store::open_read_only(&path)?;
-    let conn = store.conn();
-    if ensure_fresh_decision(conn, args.do_ingest, args.auto(), pytime::now_micros())? {
-        bail!(
-            "`status` wants an ingest+backfill pass (the store is stale, or --ingest was given) \
-             and that pass is not ported yet — RS-8-104 / RS-8-089. Re-run with \
-             --no-auto-ingest to read the store as it stands."
-        );
-    }
-    let engine = engine_for_cli(package_dir().as_deref())?;
+    let conn = &crate::reports::open_store()?;
+    crate::reports::guard_refresh(conn, &args.ingest)?;
     let now = Instant::now_utc();
-    let today = report_for(conn, "today", now, &engine)?;
-    let month = report_for(conn, "month", now, &engine)?;
+    let today = report_for(conn, "today", now)?;
+    let month = report_for(conn, "month", now)?;
     Ok(render(&today, &month, &args.format))
 }
 
-fn report_for(
-    conn: &Connection,
-    spec: &str,
-    now: Instant,
-    engine: &PricingEngine,
-) -> Result<Report> {
+fn report_for(conn: &Connection, spec: &str, now: Instant) -> Result<Report> {
     let scope = parse_period(spec, now).map_err(|message| anyhow::anyhow!(message))?;
-    build_report(conn, &scope, None, None, engine).with_context(|| format!("build_report({spec})"))
+    build_report(conn, &scope, None, None).with_context(|| format!("build_report({spec})"))
 }
 
 /// The two output formats.
@@ -169,20 +104,12 @@ pub fn status_line(today: &Report, month: &Report) -> String {
 
 // ── the refresh decision (`cli_helpers/ingest.py`) ───────────────────────────
 
-/// `ensure_fresh(conn, force=…, auto=…)` — **the decision only**.
-///
-/// Returns `true` when Python would have run the pass. The two early returns
-/// are in the reference's order, which matters: `--ingest` skips the staleness
-/// probe entirely, so a `--ingest` run does not even open `usage_events`.
+/// Whether to read new sessions before answering. `--ingest` says so without a
+/// look at the store.
 ///
 /// # Errors
-/// A SQLite failure on the `MAX(ts)` probe — Python would raise there too.
-pub fn ensure_fresh_decision(
-    conn: &Connection,
-    force: bool,
-    auto: bool,
-    now_micros: i64,
-) -> Result<bool> {
+/// A SQLite failure on the `MAX(ts)` probe.
+pub fn needs_refresh(conn: &Connection, force: bool, auto: bool, now_micros: i64) -> Result<bool> {
     if !force && !auto {
         return Ok(false);
     }
@@ -192,23 +119,18 @@ pub fn ensure_fresh_decision(
     Ok(is_stale(conn, now_micros)?)
 }
 
-/// `is_stale(conn)` — the newest `usage_events.ts` older than the threshold.
-///
-/// Three "no" answers are reproduced exactly: an empty store (a fresh install
-/// must not walk every adapter root on its first CLI call), a `NULL`/empty
-/// stamp, and an unparseable one.
+/// Whether the newest event is older than the threshold, or there is none: the
+/// first report on a new install should not say that nothing happened.
 ///
 /// # Errors
-/// Any SQLite error. `usage_events` missing is one — the reference raises there
-/// as well, uncaught.
+/// Any SQLite error.
 pub fn is_stale(conn: &Connection, now_micros: i64) -> rusqlite::Result<bool> {
     let max_ts: Option<String> =
         conn.query_row("SELECT MAX(ts) AS max_ts FROM usage_events", [], |row| {
             row.get(0)
         })?;
-    // `if not max_ts_raw` — Python truthiness, so `""` is as absent as `None`.
     let Some(raw) = max_ts.filter(|text| !text.is_empty()) else {
-        return Ok(false);
+        return Ok(true);
     };
     let Some(stamp) = pytime::parse_iso(&raw) else {
         return Ok(false);
@@ -223,34 +145,13 @@ pub fn is_stale(conn: &Connection, now_micros: i64) -> rusqlite::Result<bool> {
 
 // ── pricing + the package directory ──────────────────────────────────────────
 
-/// The CLI's pricing engine: `data/models.toml` from disk when a package
-/// directory is known, the embedded copy when none is.
-///
-/// `None` is the installed-binary case — no `$STACKUNDERFLOW_PACKAGE_DIR`, no
-/// checkout above the cwd or the executable. Before this fell back to
-/// [`stax_etl::pricing::EMBEDDED_MANIFEST`], it guessed `<cwd>/stackunderflow`
-/// and hard-errored on the guess, which made `status` / `today` / `month` fail
-/// on every machine without the Python tree — the exact case wave 10's
-/// packaging pass embedded the manifest for (PACKAGING-STANDALONE.md: "disk
-/// first, binary when there is no file"). The embedded copy is drift-tested
-/// against the checked-in file, so this is not the two-truths hazard the old
-/// walk-up comment warned about.
+/// The price table of the package directory, or the compiled-in one, with the
+/// user's model aliases.
 ///
 /// # Errors
-/// When a NAMED package dir's manifest is missing or unparseable — an explicit
-/// override or a found checkout stays a hard failure, exactly as before; only
-/// the absence of any package dir stops being one.
+/// When the package directory has a table that cannot be used.
 pub fn engine_for_cli(package_dir: Option<&Path>) -> Result<PricingEngine> {
-    let Some(package_dir) = package_dir else {
-        let manifest = stax_etl::pricing::embedded_manifest()
-            .map_err(|error| anyhow::anyhow!("{error}"))
-            .context("parsing the embedded models.toml (a build-time bug)")?;
-        return Ok(PricingEngine::from_manifest(manifest));
-    };
-    let path = package_dir.join("data").join("models.toml");
-    PricingEngine::from_manifest_path(&path)
-        .map_err(|error| anyhow::anyhow!("{error}"))
-        .with_context(|| format!("loading {}", path.display()))
+    stax_reports::pricing::engine_in(package_dir, Some(&stax_core::settings::app_dir()))
 }
 
 /// `deps.BASE_DIR` — the installed package directory, when one exists.
@@ -259,8 +160,7 @@ pub fn engine_for_cli(package_dir: Option<&Path>) -> Result<PricingEngine> {
 /// working directory, then from the executable, looking for a checkout that
 /// carries the manifest. `$STACKUNDERFLOW_PACKAGE_DIR` wins when set, which is
 /// how a packaged install points at its own copy. `None` means "no disk copy
-/// anywhere" — the caller prices from the embedded manifest rather than from a
-/// guessed path that cannot exist.
+/// anywhere".
 #[must_use]
 pub fn package_dir() -> Option<PathBuf> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -373,12 +273,12 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         // No `usage_events` table at all: `--no-auto-ingest` must still answer
         // "no", because the reference returns before the probe.
-        assert!(!ensure_fresh_decision(&conn, false, false, 0).unwrap());
+        assert!(!needs_refresh(&conn, false, false, 0).unwrap());
         // …and `--ingest` must answer "yes" without probing either.
-        assert!(ensure_fresh_decision(&conn, true, false, 0).unwrap());
-        assert!(ensure_fresh_decision(&conn, true, true, 0).unwrap());
+        assert!(needs_refresh(&conn, true, false, 0).unwrap());
+        assert!(needs_refresh(&conn, true, true, 0).unwrap());
         // Only the auto path needs the table.
-        assert!(ensure_fresh_decision(&conn, false, true, 0).is_err());
+        assert!(needs_refresh(&conn, false, true, 0).is_err());
     }
 
     #[test]
@@ -386,8 +286,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute("CREATE TABLE usage_events (ts TEXT)", [])
             .unwrap();
-        // Empty store → not stale, deliberately.
-        assert!(!is_stale(&conn, 0).unwrap());
+        assert!(is_stale(&conn, 0).unwrap(), "nothing has been read yet");
 
         conn.execute(
             "INSERT INTO usage_events (ts) VALUES ('2026-07-31T00:00:00+00:00')",
@@ -407,14 +306,10 @@ mod tests {
     }
 
     #[test]
-    fn an_unparseable_or_empty_stamp_is_not_stale() {
+    fn an_unparseable_stamp_is_not_stale() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute("CREATE TABLE usage_events (ts TEXT)", [])
             .unwrap();
-        conn.execute("INSERT INTO usage_events (ts) VALUES ('')", [])
-            .unwrap();
-        assert!(!is_stale(&conn, i64::MAX / 2).unwrap());
-        conn.execute("DELETE FROM usage_events", []).unwrap();
         conn.execute("INSERT INTO usage_events (ts) VALUES ('not a date')", [])
             .unwrap();
         assert!(!is_stale(&conn, i64::MAX / 2).unwrap());
@@ -473,9 +368,7 @@ mod tests {
 
     #[test]
     fn no_package_dir_prices_from_the_embedded_manifest() {
-        // The installed-binary case: no env, no checkout. This used to be the
-        // hard error `loading <cwd>/stackunderflow/data/models.toml`, which
-        // broke status/today/month on every machine without the Python tree.
+        // An installed binary: no variable, no checkout.
         engine_for_cli(None).expect("the embedded manifest builds an engine");
     }
 
@@ -490,10 +383,13 @@ mod tests {
         }
 
         let on = Wrapper::try_parse_from(["x", "--no-auto-ingest", "--auto-ingest"]).unwrap();
-        assert!(on.args.auto(), "the last flag wins, as Click's parser does");
+        assert!(
+            on.args.ingest.auto(),
+            "the last flag wins, as Click's parser does"
+        );
         let off = Wrapper::try_parse_from(["x", "--auto-ingest", "--no-auto-ingest"]).unwrap();
-        assert!(!off.args.auto());
+        assert!(!off.args.ingest.auto());
         let default = Wrapper::try_parse_from(["x"]).unwrap();
-        assert!(default.args.auto(), "the pair defaults to on");
+        assert!(default.args.ingest.auto(), "the pair defaults to on");
     }
 }

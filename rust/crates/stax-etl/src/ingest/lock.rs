@@ -1,192 +1,234 @@
-//! Port of `python-legacy: etl/lock.py` — the single-watcher invariant.
+//! One process at a time reads the agents' logs into a store.
 //!
-//! Two `stax start` invocations against one store would run two watchers,
-//! racing on ingest and mart refresh. The fence is the reference's: an
-//! OS-level advisory lock on `<app_dir>/server.lock`, exclusive and
-//! non-blocking, held for the watcher's lifetime and released by the kernel
-//! on fd close (process exit covers the abnormal case).
+//! Two watchers on one store would race on ingest and mart refresh. The fence is
+//! an advisory lock on `<data dir>/server.lock`, held as long as its process
+//! reads or watches and released by the system when that process ends, however
+//! it does.
 //!
-//! `fcntl.flock(LOCK_EX | LOCK_NB)` is [`File::try_lock`] here — stable std
-//! since 1.89, no new dependency, no `unsafe`. On Linux both are flock(2) on
-//! the same inode, so a Python holder fences a Rust contender and vice versa:
-//! that cross-implementation fencing is exactly what the flip's rollback path
-//! (Python resumes on the same store) depends on, and the reason this module
-//! exists rather than an in-process mutex.
-//!
-//! The file's content (`<pid>\n<start_ts>\n`) is informational only — read by
-//! `stax_reports::etl_status::read_lock_holder` for the status route's
-//! `lock_held_by`. The flock is the actual gate; the metadata is never
-//! trusted as one. Stale-detect mirrors the reference: a recorded PID that no
-//! longer maps to a live process is truncated so the *display* stays honest,
-//! while the kernel keeps the final answer either way.
+//! The file says who holds it and what it is doing, for the dashboard and the
+//! commands to show: `<pid>`, the time it began, and while there is something to
+//! wait for a third line, `reading <files done> <files>` or `correcting`. Only
+//! the lock itself says that somebody runs; what a process that is gone left in
+//! the file is not looked at.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Seek as _, SeekFrom, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::time::Duration;
 
 use stax_core::queries::pytime;
 
-/// A held watcher lock. Keep it referenced for the watcher's lifetime.
-///
-/// Dropping releases the OS lock (the fd closes) and removes the metadata
-/// file — the reference's `release_watcher_lock`, which it registers with
-/// `atexit`; Rust's drop-at-scope-end is the same hook with better coverage.
+/// The name of the lock file in the data directory.
+pub const FILE_NAME: &str = "server.lock";
+
+/// What the process that holds the lock is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Doing {
+    /// Reading what was written while nothing watched.
+    Reading {
+        /// Logs looked at so far.
+        done: usize,
+        /// Logs there are.
+        files: usize,
+    },
+    /// Putting right what an earlier version stored.
+    Correcting,
+    /// Waiting for a log to grow.
+    Watching,
+}
+
+/// The process that keeps a store current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reader {
+    /// Its process id; `None` for the instant in which it writes the file.
+    pub pid: Option<u32>,
+    /// What it is doing.
+    pub doing: Doing,
+}
+
+/// The held lock. Dropping it lets the next process read.
+#[derive(Debug)]
 pub struct LockHandle {
-    file: Option<File>,
-    path: PathBuf,
+    file: File,
+    since: String,
+}
+
+impl LockHandle {
+    /// Say in the file what this process is doing.
+    pub fn say(&mut self, doing: Doing) {
+        let what = match doing {
+            Doing::Reading { done, files } => format!("reading {done} {files}\n"),
+            Doing::Correcting => "correcting\n".to_owned(),
+            Doing::Watching => String::new(),
+        };
+        self.write(&format!("{}\n{}\n{what}", std::process::id(), self.since));
+    }
+
+    /// Over what is there and only then cut to length, so that whoever reads the
+    /// file meanwhile finds something. Not being able to write is no reason to
+    /// give up the lock.
+    fn write(&mut self, text: &str) {
+        let _ = self
+            .file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| self.file.write_all(text.as_bytes()))
+            .and_then(|()| self.file.set_len(text.len() as u64));
+    }
 }
 
 impl Drop for LockHandle {
+    /// The file stays: removing it could take away the one the next process has
+    /// just locked.
     fn drop(&mut self) {
-        drop(self.file.take());
-        let _ = std::fs::remove_file(&self.path);
+        self.write("");
     }
 }
 
-/// Try to acquire the watcher singleton lock at `path`.
+/// Take the lock at `path`, or `None` while another process has it.
 ///
-/// `Some` on success. `None` when another live process already holds it — the
-/// caller serves HTTP without spawning a watcher — and on any filesystem
-/// failure, each with the reference's warning (to stderr, where its logging
-/// goes). Failure to *write the metadata* keeps the lock, as the reference
-/// does: a blank `lock_held_by` is better than two watchers.
+/// A file that cannot be made or locked counts as taken, with the reason on
+/// stderr: rather nobody reads than two.
 #[must_use]
-pub fn acquire_watcher_lock(path: &Path) -> Option<LockHandle> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && let Err(err) = std::fs::create_dir_all(parent)
+pub fn acquire(path: &Path) -> Option<LockHandle> {
+    let failed =
+        |err: std::io::Error| eprintln!("  watcher: cannot lock {}: {err}", path.display());
+    if let Some(dir) = path.parent()
+        && let Err(err) = std::fs::create_dir_all(dir)
     {
-        eprintln!(
-            "etl.lock: could not create {} parent: {err}",
-            path.display()
-        );
+        failed(err);
         return None;
     }
-
-    // Stale-detect, informational only (see module docs).
-    if let Some(pid) = recorded_pid(path)
-        && !pid_alive(pid)
-    {
-        let _ = std::fs::write(path, "");
-    }
-
-    let file = match OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(path)
-    {
-        Ok(file) => file,
-        Err(err) => {
-            eprintln!("etl.lock: could not open {}: {err}", path.display());
-            return None;
-        }
-    };
-
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return None,
-        Err(TryLockError::Error(err)) => {
-            eprintln!("etl.lock: could not lock {}: {err}", path.display());
-            return None;
-        }
-    }
-
-    let mut handle = LockHandle {
-        file: Some(file),
-        path: path.to_path_buf(),
-    };
-    if let Some(file) = handle.file.as_mut() {
-        let metadata = format!(
-            "{}\n{}\n",
-            std::process::id(),
-            pytime::isoformat_utc(pytime::now_micros())
-        );
-        let written = file
-            .set_len(0)
-            .and_then(|()| file.seek(SeekFrom::Start(0)).map(drop))
-            .and_then(|()| file.write_all(metadata.as_bytes()))
-            .and_then(|()| file.flush());
-        if let Err(err) = written {
-            eprintln!(
-                "etl.lock: could not write metadata to {}: {err}",
-                path.display()
-            );
+        .map_err(failed)
+        .ok()?;
+    // Whoever asks for the reader has the lock for an instant.
+    for _ in 0..5 {
+        match file.try_lock() {
+            Ok(()) => {
+                let since = pytime::isoformat_utc(pytime::now_micros());
+                let mut lock = LockHandle { file, since };
+                lock.say(Doing::Watching);
+                return Some(lock);
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            Err(TryLockError::Error(err)) => {
+                failed(err);
+                return None;
+            }
         }
     }
-    Some(handle)
+    None
 }
 
-/// First line of the lock file as a PID, `None` on every failure — the local
-/// twin of `stax_reports::etl_status::read_lock_holder`, re-derived here
-/// because the dependency points the other way.
-fn recorded_pid(path: &Path) -> Option<u32> {
-    let text = std::fs::read_to_string(path).ok()?;
-    text.lines().next()?.trim().parse().ok()
-}
-
-/// `os.kill(pid, 0)` without a syscall the workspace forbids: on Linux —
-/// the deployment — `/proc/<pid>` existing is process liveness. Elsewhere the
-/// stale-detect is skipped (`true` = never truncate) and the flock still
-/// answers correctly; only the informational display can go stale.
-fn pid_alive(pid: u32) -> bool {
-    if cfg!(target_os = "linux") {
-        Path::new(&format!("/proc/{pid}")).exists()
-    } else {
-        true
+/// The process that reads new sessions into the store of this lock file, if any.
+#[must_use]
+pub fn reader(path: &Path) -> Option<Reader> {
+    let file = File::open(path).ok()?;
+    if !matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)) {
+        return None;
     }
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let line = |n| text.lines().nth(n).unwrap_or_default();
+    let doing = match line(2).split(' ').collect::<Vec<_>>()[..] {
+        ["correcting"] => Doing::Correcting,
+        ["reading", done, files] => Doing::Reading {
+            done: done.parse().unwrap_or(0),
+            files: files.parse().unwrap_or(0),
+        },
+        _ => Doing::Watching,
+    };
+    Some(Reader {
+        pid: line(0).parse().ok(),
+        doing,
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
-    fn scratch(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("stax-lock-{}-{name}", std::process::id()))
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Self {
+            Self(std::env::temp_dir().join(format!("stax-lock-{}-{name}", std::process::id())))
+        }
+
+        fn lock(&self) -> PathBuf {
+            self.0.join(FILE_NAME)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
-    fn second_acquire_fails_while_held() {
-        let path = scratch("contend").join("server.lock");
-        let first = acquire_watcher_lock(&path).expect("first acquire");
-        // flock is per open-file-description: a second fd in the same process
-        // contends exactly as a second process would.
-        assert!(
-            acquire_watcher_lock(&path).is_none(),
-            "the singleton invariant"
-        );
+    fn one_process_has_the_lock_at_a_time() {
+        let dir = Dir::new("contend");
+        // A lock belongs to the open file, so a second one in this process
+        // stands in for a second process.
+        let first = acquire(&dir.lock()).expect("nobody has it");
+        assert!(acquire(&dir.lock()).is_none());
         drop(first);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert!(acquire(&dir.lock()).is_some());
     }
 
     #[test]
-    fn drop_releases_and_clears_metadata() {
-        let path = scratch("release").join("server.lock");
-        let handle = acquire_watcher_lock(&path).expect("acquire");
-        assert_eq!(
-            recorded_pid(&path),
-            Some(std::process::id()),
-            "metadata records the holder"
-        );
-        drop(handle);
-        assert!(!path.exists(), "release removes the metadata file");
-        let second = acquire_watcher_lock(&path).expect("reacquire after release");
-        drop(second);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    fn the_reader_says_what_it_is_doing() {
+        let dir = Dir::new("doing");
+        let path = dir.lock();
+        assert_eq!(reader(&path), None, "no file");
+        let mut lock = acquire(&path).expect("nobody has it");
+        let pid = Some(std::process::id());
+        for doing in [
+            Doing::Watching,
+            Doing::Reading {
+                done: 12,
+                files: 9368,
+            },
+            Doing::Correcting,
+            Doing::Watching,
+        ] {
+            lock.say(doing);
+            assert_eq!(reader(&path), Some(Reader { pid, doing }));
+        }
+        drop(lock);
+        assert_eq!(reader(&path), None);
     }
 
     #[test]
-    fn a_stale_pid_is_cleared_not_trusted() {
-        let dir = scratch("stale");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("server.lock");
-        // No live process has PID 0's successor space up at u32::MAX on Linux
-        // (pid_max caps far below); the file exists, the flock does not.
-        std::fs::write(&path, format!("{}\nleftover\n", u32::MAX)).unwrap();
-        let handle = acquire_watcher_lock(&path).expect("stale lock is reclaimable");
-        assert_eq!(recorded_pid(&path), Some(std::process::id()));
-        drop(handle);
-        let _ = std::fs::remove_dir_all(&dir);
+    fn what_a_killed_process_left_is_not_believed() {
+        let dir = Dir::new("stale");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::write(dir.lock(), "4242\n2026-12-01T00:00:00+00:00\nreading 1 2\n").unwrap();
+        assert_eq!(reader(&dir.lock()), None);
+        let _lock = acquire(&dir.lock()).expect("nobody has it");
+        let pid = Some(std::process::id());
+        let doing = Doing::Watching;
+        assert_eq!(reader(&dir.lock()), Some(Reader { pid, doing }));
+    }
+
+    #[test]
+    fn asking_does_not_get_in_the_way_of_taking() {
+        let dir = Dir::new("ask");
+        drop(acquire(&dir.lock()));
+        let asked = File::open(dir.lock()).unwrap();
+        asked.try_lock_shared().unwrap();
+        std::thread::scope(|scope| {
+            let taken = scope.spawn(|| acquire(&dir.lock()).is_some());
+            std::thread::sleep(Duration::from_millis(15));
+            drop(asked);
+            assert!(taken.join().unwrap());
+        });
     }
 }

@@ -141,10 +141,11 @@ pub(crate) mod testdb {
     pub const SCHEMA: &str = r"
         CREATE TABLE projects (
             id INTEGER PRIMARY KEY, provider TEXT NOT NULL, slug TEXT NOT NULL,
-            display_name TEXT NOT NULL, UNIQUE (provider, slug));
+            path TEXT, display_name TEXT NOT NULL, UNIQUE (provider, slug));
         CREATE TABLE sessions (
             id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, session_id TEXT NOT NULL,
-            message_count INTEGER NOT NULL DEFAULT 0);
+            first_ts TEXT, last_ts TEXT, message_count INTEGER NOT NULL DEFAULT 0,
+            agent_role TEXT, spawned_by_session_id TEXT);
         CREATE TABLE messages (
             id INTEGER PRIMARY KEY, session_fk INTEGER NOT NULL, seq INTEGER NOT NULL,
             timestamp TEXT, role TEXT, content_text TEXT, tools_json TEXT, raw_json TEXT);
@@ -156,7 +157,8 @@ pub(crate) mod testdb {
             input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
             cache_read_tokens INTEGER NOT NULL DEFAULT 0,
             cache_create_tokens INTEGER NOT NULL DEFAULT 0,
-            cost_usd REAL NOT NULL DEFAULT 0.0);
+            cost_usd REAL NOT NULL DEFAULT 0.0, reply_id TEXT, agent TEXT,
+            calls INTEGER NOT NULL DEFAULT 1);
         CREATE UNIQUE INDEX uniq_events_msg ON usage_events(source_message_fk);
         CREATE TABLE daily_mart (
             day TEXT NOT NULL, project_id INTEGER NOT NULL, provider TEXT NOT NULL,
@@ -215,12 +217,6 @@ pub(crate) mod testdb {
             calls_total INTEGER NOT NULL DEFAULT 0, cache_read INTEGER NOT NULL DEFAULT 0,
             cache_create INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (day, project_id, provider, tool_name));
-        CREATE TABLE command_mart (
-            day TEXT NOT NULL, project_id INTEGER NOT NULL, command_name TEXT NOT NULL,
-            event_count INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0.0,
-            tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
-            session_count INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (day, project_id, command_name));
         CREATE TABLE command_day_mart (
             day TEXT NOT NULL, project_id INTEGER NOT NULL,
             command_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, project_id));
@@ -228,7 +224,8 @@ pub(crate) mod testdb {
             id INTEGER PRIMARY KEY, message_id INTEGER NOT NULL, project_id INTEGER NOT NULL,
             session_id TEXT NOT NULL, ts TEXT NOT NULL, day TEXT NOT NULL,
             tool_name TEXT NOT NULL, file_path TEXT, byte_count INTEGER,
-            call_index INTEGER NOT NULL, UNIQUE (message_id, tool_name, call_index));
+            call_index INTEGER NOT NULL, command TEXT,
+            UNIQUE (message_id, tool_name, call_index));
         CREATE TABLE mart_watermark (
             mart_name TEXT PRIMARY KEY, last_event_id INTEGER NOT NULL DEFAULT 0,
             last_refresh_ts TEXT NOT NULL);
@@ -284,6 +281,12 @@ pub(crate) mod testdb {
                 tools_json,
                 raw_json
             ],
+        )
+        .unwrap();
+        // As the writer does.
+        c.execute(
+            "UPDATE sessions SET last_ts = MAX(COALESCE(last_ts, ''), ?) WHERE id = ?",
+            rusqlite::params![ts, session_fk],
         )
         .unwrap();
     }
@@ -405,7 +408,6 @@ mod tests {
             "provider_day_mart",
             "model_day_mart",
             "tool_mart",
-            "command_mart",
             "command_day_mart",
             "message_tool_mart",
         ] {

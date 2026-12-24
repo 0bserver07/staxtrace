@@ -1,70 +1,84 @@
-# Contributing to StackUnderflow
+# Contributing to staxtrace
 
-## Getting Started
+Bug reports, fixes and new agents are welcome. For a larger change, open an issue
+first so we can agree on the shape.
 
-```bash
-git clone https://github.com/0bserver07/StackUnderflow.git
-cd StackUnderflow
-pip install -e ".[dev]"
-```
+## Build it
 
-The `[dev]` extra pulls in pytest, ruff, mypy, and the build tooling. To work
-on the React frontend:
+You need [rustup](https://rustup.rs). The toolchain is pinned in
+`rust/rust-toolchain.toml`, and rustup installs it on the first build.
 
 ```bash
-cd stackunderflow-ui
-npm install
-npm run dev    # dev server with hot reload
-npm run build  # production build → stackunderflow/static/react/
+git clone https://github.com/0bserver07/staxtrace.git
+cd staxtrace/rust
+cargo build
+target/debug/stax --version
 ```
 
-## Running Tests
+This builds three programs: `stax`, `stax-server` and `stax-hooks`. They find each
+other by being in the same folder.
+
+To try a build without touching your own data, give it another data folder:
 
 ```bash
-pytest tests/ -q                                       # fast suite; slow tests are deselected by default
-pytest -m slow tests/stackunderflow/integration -q     # slow e2e + perf-regression suite
+target/debug/stax start --data-dir /tmp/stax-dev --port 8099
 ```
 
-Frontend tests use the Node built-in test runner (no vitest dependency):
+It still reads the session logs of the agents on your machine. It never writes
+to them.
+
+## The dashboard
+
+The dashboard is a React app in `ui/`. The built files are committed under
+`rust/assets/static/react` and compiled into `stax-server`, so you only need Node
+to change them.
 
 ```bash
-cd stackunderflow-ui && node --test tests/services/*.test.ts
+cd ui
+npm ci
+npm run dev      # http://localhost:5175, with the API from a stax start on port 8081
+npm run build    # writes rust/assets/static/react; commit the result
+node --test tests/services/*.test.ts
 ```
 
-## Linting
+## Before you open a pull request
 
 ```bash
-bash lint.sh        # ruff check + ruff format --check + mypy
+cd rust
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
-## Pull Requests
+- Branch from `main`.
+- Add a test for what you fixed or added.
+- Describe a change users will notice under `## [Unreleased]` in `CHANGELOG.md`.
+- Leave version numbers alone. The maintainer sets them at release time.
+- Use invented sessions in tests and examples. Never commit a real transcript:
+  they hold paths, names and keys.
 
-1. Fork the repo and create a branch from `main`
-2. Make your changes
-3. Add tests if you added functionality
-4. Run the test suite and linter
-5. Open a PR with a clear description of what changed and why
+## Adding an agent
 
-## Adding a New Source Adapter
+[docs/adapters.md](docs/adapters.md) explains what an adapter does and lists every
+file it touches.
 
-See [docs/adapters.md](docs/adapters.md) for the contract (`SessionRef`, `Record`, the `SourceAdapter` protocol), the `enumerate()` / `read()` semantics, the `ProviderPricer` extension point, and the beta-flag wiring pattern. Working references: `stackunderflow/adapters/claude.py` (file-mode), `stackunderflow/adapters/cursor.py` (database-mode).
+## Where things are
 
-## Project Structure
+| Folder | What it holds |
+|---|---|
+| `rust/crates/stax-cli` | the `stax` command |
+| `rust/crates/stax-server` | the dashboard's API, and the dashboard itself |
+| `rust/crates/stax-hooks` | what Claude Code runs before edits and at the end of a session |
+| `rust/crates/stax-adapters` | one reader per agent |
+| `rust/crates/stax-etl` | token counts, prices, daily summaries, and the background watcher |
+| `rust/crates/stax-core` | the store: its tables and the questions asked of it |
+| `rust/crates/stax-memory` | search over past sessions |
+| `rust/crates/stax-reports` | cost reports, waste checks, exports |
+| `rust/crates/stax-audit` | `stax audit` |
+| `rust/crates/stax-sync` | sync between your own machines |
+| `rust/crates/stax-wasm` | the read-only questions, for a browser |
+| `ui` | the dashboard's source |
+| `docs-site` | the documentation site |
 
-- `stackunderflow/adapters/` — per-provider source-file parsers
-- `stackunderflow/etl/` — the normalize → marts pipeline, the filesystem watcher, backfill
-- `stackunderflow/store/` — SQLite store, schema, migrations, query helpers
-- `stackunderflow/routes/` — FastAPI route modules
-- `stackunderflow/services/` — search, Q&A, tags, bookmarks, discovery, recommenders
-- `stackunderflow/infra/` — cache, costs, currency, provider pricers
-- `stackunderflow/mcp/` — the MCP server
-- `stackunderflow-ui/` — React frontend
-
-`docs/HANDOFF.md` has the full package map and the design rationale.
-
-## Code Style
-
-- Python: follow ruff defaults, 120 char line length
-- TypeScript: follow the existing patterns in `stackunderflow-ui/`
-- No docstrings needed for obvious functions
-- Comments only where the logic isn't self-evident
+Many comments compare the code with "the reference" or quote Python. staxtrace
+began as a Python tool, and those notes record behaviour that was kept on purpose.

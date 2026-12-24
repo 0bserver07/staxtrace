@@ -57,20 +57,15 @@ pub struct InitArgs {
     /// Clear the disk cache first.
     #[arg(long = "clear-cache")]
     pub clear_cache: bool,
-    /// Copy every shipped Claude Code skill (discovered from the packaged
-    /// skills/ tree) into the skills destination (default ~/.claude/skills/)
-    /// before starting the dashboard. Idempotent: byte-identical files are
-    /// skipped silently.
+    /// First install the skills that come with staxtrace, as `stax skills
+    /// install` does.
     #[arg(long = "install-skills")]
     pub install_skills: bool,
-    /// Destination directory for --install-skills. Defaults to
-    /// ~/.claude/skills/. Useful for testing and advanced setups where Claude
-    /// Code reads skills from a non-standard location.
+    /// Where --install-skills puts them. Default: ~/.claude/skills/.
     #[arg(long = "skills-dest", value_name = "DIRECTORY")]
     pub skills_dest: Option<PathBuf>,
-    /// With --install-skills, overwrite destination SKILL.md files that differ
-    /// from the shipped copy. Default behaviour preserves local edits — a
-    /// modified destination is skipped with a warning.
+    /// With --install-skills, also replace a SKILL.md that was changed after it
+    /// was installed.
     #[arg(long = "skills-force")]
     pub skills_force: bool,
 }
@@ -173,8 +168,9 @@ pub fn shipped_skills_source_dir() -> PathBuf {
 /// machine's checkout path: on a release or Homebrew binary that path is the CI
 /// runner's and does not exist, so nothing installed; where it did exist and
 /// another account could write to it, whatever sat there was installed as a
-/// skill. Kept in step with `rust/assets/skills/` by a test.
-const SHIPPED_SKILLS: [(&str, &str); 4] = [
+/// skill. Kept in step with `rust/assets/skills/` by a test; the last one is
+/// the skill of the plugins, which have their own folder.
+const SHIPPED_SKILLS: &[(&str, &str)] = &[
     (
         "check-prior-work",
         include_str!("../../../assets/skills/check-prior-work/SKILL.md"),
@@ -190,6 +186,10 @@ const SHIPPED_SKILLS: [(&str, &str); 4] = [
     (
         "resume-agent-sessions",
         include_str!("../../../assets/skills/resume-agent-sessions/SKILL.md"),
+    ),
+    (
+        "staxtrace-memory",
+        include_str!("../../../../skills/staxtrace-memory/SKILL.md"),
     ),
 ];
 
@@ -334,13 +334,15 @@ mod tests {
             .iter()
             .map(|(name, _)| (*name).to_owned())
             .collect();
+        let (memory, others) = embedded.split_last().expect("skills");
+        assert_eq!(memory, "staxtrace-memory");
         assert_eq!(
-            on_disk, embedded,
+            on_disk, others,
             "add or remove the skill in SHIPPED_SKILLS too"
         );
-        for (name, body) in SHIPPED_SKILLS {
+        for (name, body) in &SHIPPED_SKILLS[..others.len()] {
             let file = std::fs::read_to_string(src.join(name).join("SKILL.md")).expect("read");
-            assert_eq!(file, body, "{name}");
+            assert_eq!(&file, body, "{name}");
         }
 
         let scratch = Scratch::new("embedded");

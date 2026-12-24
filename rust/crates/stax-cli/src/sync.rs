@@ -57,17 +57,16 @@ pub enum SyncVerb {
 /// `sync init`'s flags.
 #[derive(Debug, Args)]
 pub struct SyncInitArgs {
-    /// Sync destination: s3://my-bucket[/prefix] for any S3-compatible store,
-    /// or ssh://[user@]host[:port]/abs/path to sync between machines you own
-    /// with no bucket at all
+    /// Where to sync: ssh://[user@]host[:port]/abs/path, a folder on a machine
+    /// you can reach
     #[arg(long = "bucket", value_name = "BUCKET_URL")]
     pub bucket_url: String,
     /// Custom object-store endpoint URL (set it for non-default storage
     /// providers)
     #[arg(long = "endpoint", value_name = "ENDPOINT_URL")]
     pub endpoint_url: Option<String>,
-    /// Replace an existing sync key on this device (destroys access to data
-    /// encrypted under the old key — back it up first)
+    /// Replace this machine's key. What was encrypted with the old one can't be
+    /// read without it, so save that first.
     #[arg(long, default_value_t = false)]
     pub force: bool,
 }
@@ -168,7 +167,7 @@ fn run_status(store_path: &std::path::Path, as_json: bool) -> Result<()> {
 
     if !state.enabled {
         println!("  Sync: off (no key on this device).");
-        println!("  Enable with: stax sync init --bucket s3://your-bucket");
+        println!("  Enable with: stax sync init --bucket ssh://you@host/abs/path");
         return Ok(());
     }
 
@@ -210,7 +209,7 @@ fn show(value: Option<&str>) -> &str {
 }
 
 const NOT_CONFIGURED: &str =
-    "  Sync is not configured. Run: stax sync init --bucket s3://your-bucket";
+    "  Sync is not configured. Run: stax sync init --bucket ssh://you@host/abs/path";
 
 fn run_push(store_path: &std::path::Path, state_dir: &std::path::Path) -> Result<()> {
     let conn = runner::open_store(store_path)?;
@@ -315,15 +314,12 @@ fn run_init(
 
     // Validate the destination HERE so a typo fails at `init` rather than at
     // the first `push`, by which point a key has been generated and shown.
-    let scheme = bucket::scheme_of(&args.bucket_url);
-    if !bucket::SUPPORTED_SCHEMES.contains(&scheme.as_str()) {
+    if bucket::scheme_of(&args.bucket_url) != "ssh" {
         println!("  Unsupported sync destination: {}", args.bucket_url);
-        println!("  Expected s3://bucket[/prefix] or ssh://[user@]host[:port]/abs/path");
+        println!("  Expected ssh://[user@]host[:port]/abs/path");
         exit_1();
     }
-    if scheme == "ssh"
-        && let Err(message) = ssh_store::parse_ssh_url(&args.bucket_url)
-    {
+    if let Err(message) = ssh_store::parse_ssh_url(&args.bucket_url) {
         println!("  Invalid ssh destination: {message}");
         exit_1();
     }

@@ -66,14 +66,13 @@ pub enum RemoteVerb {
 /// `remote add`'s two positionals, plus the binary override.
 #[derive(Debug, Args)]
 pub struct RemoteAddArgs {
-    /// Short name (the "area code"), e.g. user-hq.
+    /// The name to give it, such as `box`.
     pub name: String,
-    /// ssh://[user@]host[:port]/ABS_DATA_DIR — the machine's
-    /// STAXTRACE_HOME / --data-dir path.
+    /// ssh://[user@]host[:port]/path, with the path of the data folder there,
+    /// such as /home/anna/.staxtrace.
     pub url: String,
-    /// Absolute path of the remote's `stax` binary, for machines whose
-    /// non-interactive shell PATH does not carry it (measured: a zsh remote
-    /// answers `command not found` before ~/.zshrc ever runs).
+    /// Where `stax` is on that machine, if ssh doesn't find it: a command run
+    /// over ssh doesn't see a PATH that is set in ~/.zshrc.
     #[arg(long = "stax-bin", value_name = "PATH")]
     pub stax_bin: Option<String>,
 }

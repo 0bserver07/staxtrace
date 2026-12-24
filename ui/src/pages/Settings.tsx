@@ -5,7 +5,6 @@ import {
   IconArrowLeft,
   IconMoon,
   IconSun,
-  IconCurrencyDollar,
   IconArrowRight,
   IconTrash,
   IconPlus,
@@ -16,13 +15,11 @@ import {
 } from '@tabler/icons-react'
 import { useTheme } from '../hooks/useTheme'
 import { useBetaFeatures, type TabVisibility } from '../hooks/useBetaFeatures'
-import { useCurrency } from '../services/currency'
+import { useEtlStatus } from '../hooks/useEtlStatus'
 import {
-  getCurrencies,
   getModelAliases,
   setModelAlias,
   deleteModelAlias,
-  getEtlStatus,
   triggerEtlBackfill,
   EtlPipelineNotReadyError,
   EtlBackfillInProgressError,
@@ -34,140 +31,6 @@ import ContextBudgetCard from '../components/settings/ContextBudgetCard'
 // dashboard actually renders. Standalone module — importing it does not pull in
 // the ProjectDashboard route bundle.
 import { TABS } from '../config/dashboardTabs'
-
-// Common currencies always shown in the dropdown. Anything else can be
-// typed into the "Other" input. Mirrors the backend's _COMMON_CURRENCIES
-// in routes/cfg.py — keep them aligned when editing.
-const COMMON_CURRENCIES: string[] = [
-  'USD', 'EUR', 'GBP', 'JPY', 'CHF', 'CAD', 'AUD', 'CNY', 'INR',
-  'KRW', 'MXN', 'BRL', 'SEK', 'NOK', 'DKK', 'PLN', 'RUB', 'TRY',
-  'ZAR', 'AED', 'SAR', 'SGD', 'HKD', 'NZD',
-]
-
-function CurrencySection() {
-  const { currency, isLoading, setCurrencyCode } = useCurrency()
-  const { data: catalogs } = useQuery({
-    queryKey: ['currencies'],
-    queryFn: getCurrencies,
-    staleTime: 60 * 60_000, // FX list is stable enough to cache for an hour
-  })
-  const [otherCode, setOtherCode] = useState('')
-  // Reveals the free-text ISO-code input when the user picks "Other…" from the
-  // dropdown. Without this, selecting "Other" was a dead-end: handleSelect just
-  // returned and the input only appeared when the *active* currency was already
-  // a non-common one.
-  const [showOther, setShowOther] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const [pending, setPending] = useState(false)
-
-  const current = currency?.code ?? 'USD'
-  const isOther = !COMMON_CURRENCIES.includes(current)
-
-  const handleSelect = async (code: string) => {
-    setError(null)
-    if (code === 'OTHER') {
-      setShowOther(true)
-      return
-    }
-    setShowOther(false)
-    setPending(true)
-    try {
-      await setCurrencyCode(code)
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to set currency')
-    } finally {
-      setPending(false)
-    }
-  }
-
-  const handleOtherSubmit = async () => {
-    setError(null)
-    const code = otherCode.trim().toUpperCase()
-    if (!/^[A-Z]{3}$/.test(code)) {
-      setError('Enter a 3-letter ISO 4217 code (e.g. EUR, GBP, JPY).')
-      return
-    }
-    setPending(true)
-    try {
-      await setCurrencyCode(code)
-      setOtherCode('')
-      setShowOther(false)
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to set currency')
-    } finally {
-      setPending(false)
-    }
-  }
-
-  return (
-    <section className="bg-white dark:bg-gray-900 rounded-lg border border-gray-200 dark:border-gray-800 p-5">
-      <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">Currency</h2>
-      <p className="text-xs text-gray-500 mt-1">
-        Costs are computed in USD using model rate cards, then converted on the fly via Frankfurter
-        (ECB) rates. Cached for 24h; falls back to USD if the network is unavailable.
-      </p>
-
-      <div className="mt-4 flex items-center gap-3">
-        <IconCurrencyDollar size={18} className="text-gray-600 dark:text-gray-400 flex-shrink-0" />
-        <div className="flex-1 min-w-0">
-          <div className="text-sm font-medium text-gray-900 dark:text-gray-100">
-            Active: <span className="font-mono">{current}</span>{' '}
-            <span className="text-gray-500">({currency?.symbol ?? '$'})</span>
-          </div>
-          <div className="text-xs text-gray-500">
-            {isLoading
-              ? 'Loading…'
-              : currency?.rate_from_usd === 1
-                ? 'No conversion (USD-equivalent)'
-                : `1 USD ≈ ${currency?.rate_from_usd?.toFixed(4) ?? '—'} ${current}`}
-          </div>
-        </div>
-        <select
-          value={isOther || showOther ? 'OTHER' : current}
-          onChange={e => handleSelect(e.target.value)}
-          disabled={pending}
-          className="bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-700 rounded px-2 py-1.5 text-sm text-gray-700 dark:text-gray-300 focus:outline-none focus:border-indigo-500 disabled:opacity-50"
-          aria-label="Active currency"
-        >
-          {COMMON_CURRENCIES.map(code => (
-            <option key={code} value={code}>{code}</option>
-          ))}
-          <option value="OTHER">Other (any 3-letter ISO)…</option>
-        </select>
-      </div>
-
-      {(isOther || showOther) && (
-        <div className="mt-3 flex items-center gap-2">
-          <input
-            type="text"
-            value={otherCode}
-            onChange={e => setOtherCode(e.target.value.toUpperCase())}
-            placeholder={isOther ? current : 'e.g. CZK'}
-            maxLength={3}
-            autoFocus
-            className="bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-700 rounded px-2 py-1.5 text-sm text-gray-700 dark:text-gray-300 placeholder-gray-500 focus:outline-none focus:border-indigo-500 font-mono w-24"
-            aria-label="Custom ISO 4217 currency code"
-          />
-          <button
-            type="button"
-            onClick={handleOtherSubmit}
-            disabled={pending || otherCode.length !== 3}
-            className="px-3 py-1.5 text-sm rounded border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-200 hover:border-gray-400 dark:hover:border-gray-600 disabled:opacity-50"
-          >
-            Apply
-          </button>
-          <span className="text-[11px] text-gray-500">
-            {catalogs?.supported.length
-              ? `Supported: ${catalogs.supported.length} codes (cached)`
-              : 'Frankfurter cache empty — fetched on first conversion.'}
-          </span>
-        </div>
-      )}
-
-      {error && <div className="mt-3 text-xs text-red-600 dark:text-red-400">{error}</div>}
-    </section>
-  )
-}
 
 function ModelAliasSection() {
   const queryClient = useQueryClient()
@@ -307,26 +170,10 @@ function ModelAliasSection() {
   )
 }
 
-// ---------------------------------------------------------------------------
-// Wave 4F — ETL pipeline section.
-//
-// Read-only summary (event counts + per-mart row counts) plus a "Backfill now"
-// button that POSTs `/api/etl/backfill`. If the route is missing (Wave 4B has
-// not exposed it yet) the button surfaces the equivalent CLI command. A
-// confirmation dialog warns about the runtime before triggering.
-// ---------------------------------------------------------------------------
-
+// Whether new sessions are read, what the summaries hold, and a check of them.
 function EtlPipelineSection() {
   const queryClient = useQueryClient()
-  const { data, error, isLoading } = useQuery({
-    queryKey: ['etl-status'],
-    queryFn: getEtlStatus,
-    // Match the badge's 10s refresh — they share a key so the popover and
-    // settings stay consistent.
-    refetchInterval: 10_000,
-    staleTime: 5_000,
-    retry: (count, err) => (err instanceof EtlPipelineNotReadyError ? false : count < 2),
-  })
+  const { data, error, isLoading } = useEtlStatus()
   const [confirming, setConfirming] = useState(false)
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'warn' | 'error'; message: string } | null>(
     null,
@@ -359,7 +206,7 @@ function EtlPipelineSection() {
     seenJobIdRef.current = lastJob.job_id
     if (lastJob.status === 'complete') {
       setCompletionToast(
-        `✓ Backfill complete (job ${lastJob.job_id.slice(0, 8)}…)`,
+        'Stored totals checked',
       )
       const t = window.setTimeout(() => setCompletionToast(null), 4000)
       return () => window.clearTimeout(t)
@@ -369,13 +216,10 @@ function EtlPipelineSection() {
 
   const backfillMutation = useMutation({
     mutationFn: () => triggerEtlBackfill(false),
-    onSuccess: (res) => {
-      // 202 Accepted: the orchestrator is running on the server. The
-      // dashboard polls /api/etl/status every 10s; the badge + this
-      // section will reflect the in-progress state on the next tick.
+    onSuccess: () => {
       setFeedback({
         kind: 'ok',
-        message: `Backfill started (job ${res.job_id.slice(0, 8)}…). The dashboard will refresh as it progresses.`,
+        message: 'Checking the stored totals…',
       })
       queryClient.invalidateQueries({ queryKey: ['etl-status'] })
     },
@@ -385,7 +229,7 @@ function EtlPipelineSection() {
         // tell whether this is "their" backfill from a prior session.
         setFeedback({
           kind: 'warn',
-          message: `A backfill is already running (job ${err.jobId.slice(0, 8)}…). Wait for it to finish before triggering another.`,
+          message: `A check is already running (job ${err.jobId.slice(0, 8)}…).`,
         })
         // Refresh the status query so the in-progress state surfaces
         // in the table + badge without waiting for the next 10s tick.
@@ -423,11 +267,10 @@ function EtlPipelineSection() {
 
   return (
     <section className="bg-white dark:bg-gray-900 rounded-lg border border-gray-200 dark:border-gray-800 p-5">
-      <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">ETL pipeline</h2>
+      <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">Stored totals</h2>
       <p className="text-xs text-gray-500 mt-1">
-        Watcher status + mart watermarks + a manual backfill trigger. The watcher refreshes
-        marts incrementally as new messages land; the backfill rebuilds them from scratch
-        (can take minutes on large stores).
+        staxtrace reads sessions as your agents write them and keeps summaries of what they
+        cost. A check puts them right if they are off.
       </p>
 
       {/* Status summary */}
@@ -447,11 +290,9 @@ function EtlPipelineSection() {
             notReady
               ? '—'
               : data
-                ? data.watcher.enabled
-                  ? data.watcher.running
-                    ? 'running'
-                    : 'idle'
-                  : 'disabled'
+                ? data.watcher.running
+                  ? 'running'
+                  : 'not running'
                 : isLoading
                   ? '…'
                   : '—'
@@ -465,8 +306,8 @@ function EtlPipelineSection() {
           <table className="w-full text-sm">
             <thead className="bg-gray-50 dark:bg-gray-800/60 text-[10px] uppercase tracking-wider text-gray-500">
               <tr>
-                <th className="text-left px-3 py-2">Mart</th>
-                <th className="text-right px-3 py-2">Watermark</th>
+                <th className="text-left px-3 py-2">Summary</th>
+                <th className="text-right px-3 py-2">Replies counted</th>
                 <th className="text-right px-3 py-2">Rows</th>
               </tr>
             </thead>
@@ -492,7 +333,7 @@ function EtlPipelineSection() {
       {notReady && (
         <div className="mt-4 px-3 py-2 rounded border border-gray-300 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/40 text-xs text-gray-600 dark:text-gray-400">
           The <span className="font-mono">/api/etl/status</span> route is not available on this build.
-          Run the CLI to manage the ETL pipeline:
+          Run this instead:
           <pre className="mt-1.5 px-2 py-1.5 rounded bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 font-mono text-[11px] text-gray-800 dark:text-gray-200">
             stax etl backfill
           </pre>
@@ -505,10 +346,9 @@ function EtlPipelineSection() {
         <div className="mt-4 px-3 py-2 rounded border border-blue-300 dark:border-blue-800 bg-blue-50 dark:bg-blue-900/20 text-xs text-blue-800 dark:text-blue-300 flex items-center gap-2">
           <IconRefresh size={12} className="animate-spin" />
           <span>
-            Backfill <span className="font-mono">{data.current_job.job_id.slice(0, 8)}…</span> is
-            running
-            {data.current_job.force ? ' (force rebuild)' : ''}. Started{' '}
-            {data.current_job.started_at}.
+            Checking the stored totals since{' '}
+            {new Date(data.current_job.started_at).toLocaleTimeString()}
+            {data.current_job.force ? ', counting everything from the start' : ''}.
           </span>
         </div>
       )}
@@ -527,7 +367,7 @@ function EtlPipelineSection() {
           <IconCircleX size={14} className="mt-0.5 shrink-0" />
           <div className="flex-1 min-w-0">
             <div className="font-medium text-red-800 dark:text-red-300">
-              Backfill failed (job{' '}
+              The check failed (job{' '}
               <span className="font-mono">{data.last_job.job_id.slice(0, 8)}…</span>)
             </div>
             {data.last_job.error && (
@@ -559,8 +399,8 @@ function EtlPipelineSection() {
       {/* Backfill action */}
       <div className="mt-4 flex items-center justify-between gap-3">
         <div className="text-xs text-gray-500">
-          Force a full rebuild of every mart from <span className="font-mono">usage_events</span>.
-          Use this if the dashboard looks out of sync.
+          Adds replies that have no cost yet, applies the current prices to all of them and
+          counts the summaries again if they do not agree.
         </div>
         <button
           type="button"
@@ -569,7 +409,7 @@ function EtlPipelineSection() {
           className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-200 hover:border-gray-400 dark:hover:border-gray-600 disabled:opacity-50 shrink-0"
         >
           <IconRefresh size={12} className={isJobRunning ? 'animate-spin' : ''} />
-          {isJobRunning ? 'Backfilling…' : 'Backfill now'}
+          {isJobRunning ? 'Checking…' : 'Check now'}
         </button>
       </div>
 
@@ -580,12 +420,10 @@ function EtlPipelineSection() {
             <IconAlertTriangle size={14} className="text-yellow-700 dark:text-yellow-400 mt-0.5 shrink-0" />
             <div className="flex-1">
               <div className="font-medium text-yellow-800 dark:text-yellow-300">
-                Run a full backfill?
+                Check every stored total?
               </div>
               <div className="text-yellow-700 dark:text-yellow-400 mt-1">
-                Rebuilds every mart from scratch. On large stores this can take minutes
-                while the watcher is paused. Existing dashboard queries continue to work
-                throughout.
+                On a large store this takes minutes. The pages keep working meanwhile.
               </div>
               <div className="mt-2 flex items-center gap-2">
                 <button
@@ -593,7 +431,7 @@ function EtlPipelineSection() {
                   onClick={handleConfirm}
                   className="px-2.5 py-1 rounded border border-yellow-500 dark:border-yellow-700 bg-yellow-500 dark:bg-yellow-700 text-white text-xs hover:bg-yellow-600 dark:hover:bg-yellow-600"
                 >
-                  Yes, backfill
+                  Yes, check
                 </button>
                 <button
                   type="button"
@@ -679,7 +517,7 @@ export default function Settings() {
       <div>
         <h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100">Settings</h1>
         <p className="text-sm text-gray-500 mt-1">
-          Customize appearance, currency, model aliases, and which dashboard tabs are visible.
+          Customize appearance, model aliases, and which dashboard tabs are visible.
         </p>
       </div>
 
@@ -708,13 +546,10 @@ export default function Settings() {
         </div>
       </section>
 
-      {/* 2. Currency ----------------------------------------------------- */}
-      <CurrencySection />
-
-      {/* 3. Model aliases ------------------------------------------------ */}
+      {/* 2. Model aliases ------------------------------------------------ */}
       <ModelAliasSection />
 
-      {/* 4. Beta features ------------------------------------------------ */}
+      {/* 3. Beta features ------------------------------------------------ */}
       <section className="bg-white dark:bg-gray-900 rounded-lg border border-gray-200 dark:border-gray-800 p-5">
         <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">Beta features</h2>
         <p className="text-xs text-gray-500 mt-1">
@@ -742,7 +577,7 @@ export default function Settings() {
         </label>
       </section>
 
-      {/* 5. Tab visibility ----------------------------------------------- */}
+      {/* 4. Tab visibility ----------------------------------------------- */}
       <section className="bg-white dark:bg-gray-900 rounded-lg border border-gray-200 dark:border-gray-800 p-5">
         <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">Tab visibility</h2>
         <p className="text-xs text-gray-500 mt-1">
@@ -779,13 +614,13 @@ export default function Settings() {
         </div>
       </section>
 
-      {/* 6. Context budget (v0.6.0) ------------------------------------- */}
+      {/* 5. Context budget (v0.6.0) ------------------------------------- */}
       <ContextBudgetCard />
 
-      {/* 7. ETL pipeline (Wave 4F) -------------------------------------- */}
+      {/* 6. Stored totals ----------------------------------------------- */}
       <EtlPipelineSection />
 
-      {/* 8. Danger zone / reset ------------------------------------------ */}
+      {/* 7. Danger zone / reset ------------------------------------------ */}
       <section className="bg-white dark:bg-gray-900 rounded-lg border border-red-200 dark:border-red-900/50 p-5">
         <h2 className="text-base font-semibold text-red-700 dark:text-red-400">Danger zone</h2>
         <p className="text-xs text-gray-500 mt-1">

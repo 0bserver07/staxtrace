@@ -40,7 +40,7 @@ impl MartBuilder for ModelDayMartBuilder {
                 SUM(output_tokens),
                 SUM(cache_read_tokens),
                 SUM(cache_create_tokens),
-                COUNT(*),
+                SUM(calls),
                 COUNT(DISTINCT session_id)
             FROM usage_events
             WHERE (day, model, speed) IN (

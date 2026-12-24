@@ -102,8 +102,7 @@ async fn get_worktrees(State(state): State<AppState>, RawQuery(raw): RawQuery) -
     // what that hoist can and cannot change (nothing on the wire; only which
     // 500 wins when a non-USD currency is configured AND the store will not
     // open, and the non-USD leg is DIV-052's already).
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
     // `if rate != 1.0:` then a walk over every `cost_usd` and the summary total.
     // DIV-052 makes `active_currency_payload` USD-only, so the branch cannot
     // fire; it lives in the shared assembler, which is where the reference has

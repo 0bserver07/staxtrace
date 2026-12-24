@@ -101,7 +101,7 @@ async fn get_yield(State(state): State<AppState>, RawQuery(raw): RawQuery) -> Ha
     // `compute_yield`; pinning the instant here also means the two SQL bounds
     // and the git window come from one reading rather than several.
     let now = Instant::now_utc();
-    let cap = max_sessions_per_project(&|key| std::env::var(key).ok());
+    let cap = max_sessions_per_project(&stax_core::settings::env_named);
 
     let worker = state.clone();
     let period_for_worker = period.clone();
@@ -117,8 +117,7 @@ async fn get_yield(State(state): State<AppState>, RawQuery(raw): RawQuery) -> Ha
     .await
     .map_err(|err| join_failure(&err))??;
 
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
     // `if rate != 1.0:` then a walk over `_ENTRY_COST_FIELDS` and
     // `_SUMMARY_COST_FIELDS`. DIV-052 makes `active_currency_payload` USD-only,
     // so the branch cannot fire; recorded rather than ported blind, exactly as
@@ -144,14 +143,8 @@ fn compute(
     now: Instant,
 ) -> Result<(Value, Vec<Value>), HttpError> {
     let conn = state.connect().map_err(|err| any_500(&err))?;
-    // LAW 2: the engine is injected from the store's `price_book`, never
-    // `default_engine()`. It only reaches the empty-mart fallback path, but that
-    // is the path that re-prices `messages` — the one DIV-056 mispriced by 2%.
-    let engine = crate::pricing::engine(&conn, state.package_dir()).map_err(|err| any_500(&err))?;
-
-    let entries =
-        yield_tracker::compute_yield(&conn, period, project_filter, cap, now, &SystemGit, &engine)
-            .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let entries = yield_tracker::compute_yield(&conn, period, project_filter, cap, now, &SystemGit)
+        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
 
     // `sorted(entries, key=lambda e: e.cost_usd, reverse=True)` — a COPY, so
     // `entries` (and therefore the summary below) keeps start-time order.

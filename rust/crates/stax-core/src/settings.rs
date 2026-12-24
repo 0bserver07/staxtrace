@@ -164,6 +164,17 @@ pub fn env_var(suffix: &str) -> Option<String> {
         .or_else(|| env::var(format!("STACKUNDERFLOW_{suffix}")).ok())
 }
 
+/// [`env_var`] for a caller that holds the whole name, such as a settings
+/// table: a `STAXTRACE_…` name is also found under its old spelling, and any
+/// other name is read as it is.
+#[must_use]
+pub fn env_named(name: &str) -> Option<String> {
+    match name.strip_prefix("STAXTRACE_") {
+        Some(suffix) => env_var(suffix),
+        None => env::var(name).ok(),
+    }
+}
+
 /// The [`env_var`] shim over `OsString`, for the two callers that need it.
 #[must_use]
 pub fn env_var_os(suffix: &str) -> Option<std::ffi::OsString> {

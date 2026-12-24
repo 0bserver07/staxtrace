@@ -3,6 +3,7 @@ import { useParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { IconRefresh } from '@tabler/icons-react'
 import { setProjectByDir, getDashboardData, refreshData } from '../services/api'
+import { formatDateRange } from '../services/format'
 import { formatProjectName, getNameMode } from '../services/nameMode'
 import {
   NAV_EVENT,
@@ -284,7 +285,7 @@ export default function ProjectDashboard() {
           <h1 className="text-lg font-bold text-gray-900 dark:text-gray-100">{displayName}</h1>
           {stats?.overview?.date_range && (
             <p className="text-xs text-gray-500">
-              {stats.overview.date_range.start} — {stats.overview.date_range.end}
+              {formatDateRange(stats.overview.date_range.start, stats.overview.date_range.end)}
             </p>
           )}
         </div>
@@ -319,10 +320,10 @@ export default function ProjectDashboard() {
         </div>
       </div>
 
-      {/* Tab Bar — tabs scroll horizontally; the Export button stays
-          pinned to the right so it's reachable from any tab. */}
-      <div className="border-b border-gray-200 dark:border-gray-800 flex items-center justify-between gap-3">
-        <nav className="flex gap-0 -mb-px overflow-x-auto flex-1 min-w-0" data-testid="dashboard-tabs">
+      {/* Tab Bar — the tabs wrap, so none is out of sight; the Export button
+          stays to the right so it's reachable from any tab. */}
+      <div className="border-b border-gray-200 dark:border-gray-800 flex items-end justify-between gap-3">
+        <nav className="flex flex-wrap -mb-px flex-1 min-w-0" data-testid="dashboard-tabs">
           {visibleTabs.map(tab => {
             const Icon = tab.icon
             return (
@@ -330,7 +331,7 @@ export default function ProjectDashboard() {
                 key={tab.id}
                 onClick={() => handleTabChange(tab.id)}
                 data-tab={tab.id}
-                className={`flex items-center gap-1.5 px-4 py-2 text-sm font-medium whitespace-nowrap border-b-2 ${
+                className={`flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium whitespace-nowrap border-b-2 ${
                   activeTab === tab.id
                     ? 'text-indigo-400 border-indigo-400'
                     : 'text-gray-600 dark:text-gray-400 border-transparent hover:text-gray-800 dark:hover:text-gray-200 hover:border-gray-400 dark:hover:border-gray-600'
@@ -351,9 +352,10 @@ export default function ProjectDashboard() {
       {/* FilterBar — provider/model multi-select. Sits between the tab
           strip and the tab content so the user always sees what they've
           scoped to. State is URL-synced via FiltersProvider, so a refresh
-          or shared link restores filter state. The bar self-hides when
-          there's only one provider in the store and no filters active. */}
+          or shared link restores filter state. The bar self-hides when the
+          project has nothing to choose from. */}
       <FilterBar
+        providers={dashboardData.providers}
         modelOptions={extractModelOptions(stats?.models)}
       />
 
@@ -385,22 +387,30 @@ export default function ProjectDashboard() {
       >
         <ErrorBoundary key={activeTab}>
           <Suspense fallback={<LoadingSpinner size="md" message="Loading..." />}>
-            {activeTab === 'overview' && <OverviewTab stats={stats} projectSlug={name} />}
+            {activeTab === 'overview' &&
+              (dashboardData.filtered ? (
+                <EmptyState
+                  title="Not with the chosen agent"
+                  description="This project has sessions of other agents only. Clear the agent filter to see them."
+                />
+              ) : (
+                <OverviewTab stats={stats} projectSlug={name} />
+              ))}
             {activeTab === 'cost' && <CostTab stats={stats} />}
             {activeTab === 'budgets' && <BudgetsTab />}
-            {activeTab === 'compare' && <CompareTab />}
-            {activeTab === 'yield' && <YieldTab />}
+            {activeTab === 'compare' && <CompareTab projectName={name!} />}
+            {activeTab === 'yield' && <YieldTab projectName={name!} />}
             {activeTab === 'forks' && <ForksTab projectName={name!} />}
             {activeTab === 'health' && <CodingHealthTab projectName={name!} />}
             {activeTab === 'worktrees' && <WorktreesTab projectName={name!} />}
             {activeTab === 'devices' && <DevicesTab projectName={name!} />}
-            {activeTab === 'commands' && <CommandsTab data={dashboardData} />}
-            {activeTab === 'messages' && <MessagesTab data={dashboardData} projectName={name!} />}
+            {activeTab === 'commands' && <CommandsTab projectName={name!} />}
+            {activeTab === 'messages' && <MessagesTab projectName={name!} providers={dashboardData.providers} />}
             {activeTab === 'search' && <SearchTab projectName={name!} initialQuery={initialSearchQuery} />}
             {activeTab === 'qa' && <QATab projectName={name!} />}
             {activeTab === 'bookmarks' && <BookmarksTab />}
             {activeTab === 'tags' && <TagsTab />}
-            {activeTab === 'sessions' && <SessionsTab projectName={name!} sessionEfficiency={stats.session_efficiency} />}
+            {activeTab === 'sessions' && <SessionsTab projectName={name!} />}
             {activeTab === 'agents' && <AgentsTab projectName={name!} />}
             {activeTab === 'playback' && <PlaybackTab projectName={name!} />}
             {activeTab === 'contextreplay' && <ContextReplayTab projectName={name!} />}

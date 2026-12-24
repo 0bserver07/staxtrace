@@ -142,7 +142,7 @@ export default function CacheRoiCard({
   )
   const trend = useMemo(() => computeRoiTrend(dailyStats), [dailyStats])
 
-  if (!cache || cache.total_created === 0) {
+  if (!cache || (!cache.total_created && !cache.total_read)) {
     return (
       <div
         className="bg-gradient-to-br from-indigo-900/30 to-gray-50/50 dark:to-gray-900/30 rounded-lg p-6 border border-indigo-900/40"
@@ -160,6 +160,9 @@ export default function CacheRoiCard({
   const tokensSaved = cache.tokens_saved ?? 0
   const tokensCreated = cache.total_created ?? 0
   const roiPct = tokensCreated > 0 ? (tokensSaved / tokensCreated) * 100 : 0
+  // OpenAI, Google and others fill the cache for nothing and don't log it, so
+  // there is no return to speak of: only what was read from it.
+  const paidWrites = tokensCreated > 0
   const breakEven = cache.break_even_achieved === true
   // #40: below break-even (more tokens written to cache than read back) the
   // backend's modeled dollar figure can still come out positive while
@@ -180,7 +183,7 @@ export default function CacheRoiCard({
         <IconDatabase size={18} className="text-indigo-400" />
         <span className="text-xs text-gray-600 dark:text-gray-400 uppercase tracking-wider">Cache ROI</span>
         <div className="flex-1" />
-        {breakEven ? (
+        {!paidWrites ? null : breakEven ? (
           <span className="inline-flex items-center gap-1 text-[10px] text-green-800 dark:text-green-300 bg-green-100 dark:bg-green-900/40 border border-green-300 dark:border-green-800 rounded-full px-2 py-0.5">
             <IconCircleCheck size={10} /> break-even
           </span>
@@ -194,10 +197,12 @@ export default function CacheRoiCard({
       <div className="flex items-end gap-5">
         <div className="flex-1 min-w-0">
           <div className="text-5xl font-bold text-indigo-700 dark:text-indigo-300 leading-none">
-            {roiPct.toFixed(0)}
+            {(paidWrites ? roiPct : hitRate).toFixed(0)}
             <span className="text-2xl text-indigo-600/80 dark:text-indigo-400/80 align-top ml-1">%</span>
           </div>
-          <div className="text-xs text-gray-500 mt-1">return on cache writes</div>
+          <div className="text-xs text-gray-500 mt-1">
+            {paidWrites ? 'return on cache writes' : 'of the tokens sent came from the cache'}
+          </div>
         </div>
         {trend ? (
           <div

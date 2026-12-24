@@ -36,7 +36,7 @@ staxtrace’s backend is a Python service structured as a classic data-warehousi
 To keep the dashboard fast (rendering in under 50ms), staxtrace runs a local ETL builder. It aggregates data from the `usage_events` table into high-performance reporting tables ("marts"):
 * **`daily_mart`:** Rolled up token consumption and costs per calendar day.
 * **`session_mart`:** Total duration, costs, and statuses for each unique coding run.
-* **`tool_mart` & `command_mart`:** Execution counts and costs for specific terminal commands (e.g., `grep`, `git`, `npm run build`).
+* **`tool_mart`:** Calls and costs per tool.
 * **`yield_mart`:** Cross-references session runtimes with your local `git log` to measure how many runs actually resulted in a commit (productive vs. abandoned runs).
 
 ---

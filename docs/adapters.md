@@ -1,203 +1,108 @@
-# Writing a source adapter
+# Adding a coding agent
 
-This is the canonical guide for adding a new source adapter to staxtrace. It supersedes `docs/codex-adapter-spec.md`, which is preserved as historical design context for the Codex work.
+A source adapter reads the sessions that one coding agent keeps on disk. It lists them, and turns what they say into records. staxtrace stores the records. Everything after that (costs, search, the dashboard) works on what is stored and does not know which agent it came from.
 
-A source adapter turns one tool's on-disk session format into a stream of normalized `Record`s. The ingest layer drives adapters; route handlers and the React UI only ever see store rows downstream.
+An adapter only reads. It never changes an agent's files, and it never uses the network.
 
-## The adapter contract
+## The files
 
-The contract is a `typing.Protocol` declared in `python-legacy: adapters/base.py`:
+A new adapter touches these files and no others:
 
-```python
-@dataclass(frozen=True, slots=True)
-class SessionRef:
-    provider: str
-    project_slug: str
-    session_id: str
-    file_path: Path
-    file_mtime: float
-    file_size: int
-    source_kind: Literal["file", "database"] = "file"
-    source_hint: dict[str, Any] | None = field(default=None)
+| File | What goes in |
+|---|---|
+| `rust/crates/stax-adapters/src/<agent>.rs` | The adapter |
+| `rust/crates/stax-adapters/src/lib.rs` | `pub mod <agent>;` |
+| `rust/crates/stax-adapters/src/registry.rs` | A line in `registered()`, and the name at the same place in `PYTHON_WALK_ORDER` |
+| `rust/assets/adapters/capabilities.json` | What the adapter reads and how exactly |
+| `rust/crates/stax-adapters/tests/wave2b_contract.rs` | The contract test, on a log you make up |
+| `rust/crates/stax-etl/src/normalize/<agent>.rs` | How a record becomes a request with a price |
+| `rust/crates/stax-etl/src/normalize/mod.rs` | `pub mod`, a `static`, and a line in `REGISTRY` |
+| `rust/assets/data/models.toml` | Prices of the agent's models that are not listed yet |
+| `README.md`, `docs/multi-provider.md`, `CHANGELOG.md` | The agent in the tables, and a line under `[Unreleased]` |
 
+`ui/src/services/providerStyle.tsx` can give the agent's chip a colour. Without an entry it gets one from its name.
 
-@dataclass(frozen=True, slots=True)
-class Record:
-    provider: str
-    session_id: str
-    seq: int
-    timestamp: str
-    role: str
-    model: str | None
-    input_tokens: int
-    output_tokens: int
-    cache_create_tokens: int
-    cache_read_tokens: int
-    content_text: str
-    tools: tuple[str, ...]
-    cwd: str | None
-    is_sidechain: bool
-    uuid: str
-    parent_uuid: str | None
-    raw: dict
-    speed: Literal["standard", "fast"] = "standard"
+[`pi.rs`](../rust/crates/stax-adapters/src/pi.rs) and [its normalizer](../rust/crates/stax-etl/src/normalize/pi.rs) are the smallest complete example. Read them next to this page.
 
+## The adapter
 
-class SourceAdapter(Protocol):
-    name: str
-    def enumerate(self) -> Iterable[SessionRef]: ...
-    def read(self, ref: SessionRef, *, since_offset: int = 0) -> Iterable[Record]: ...
-    def watch_paths(self) -> list[Path]: ...
-```
+The trait is `SourceAdapter` in [`base.rs`](../rust/crates/stax-adapters/src/base.rs). Three methods are required:
 
-`enumerate()` lists every session the adapter can see on disk. It must not parse message bodies — the writer uses it to decide which sessions changed. `read(ref, since_offset=N)` yields records from `ref` strictly past offset `N`. `since_offset == 0` means a fresh read; the writer passes the last seen `seq` value otherwise so resume picks up exactly one record after the previous tail.
+| Method | What it does |
+|---|---|
+| `name()` | The agent's key: lowercase, and the same one everywhere |
+| `enumerate()` | Every session on disk, as a list of `SessionRef` |
+| `read_into(session, since_offset, sink)` | Hands each record of a session past `since_offset` to `sink` |
 
-`Record.seq` is the resume cursor. Its units depend on `source_kind`. For `file` adapters it is the byte offset of the line start; for `database` adapters it is the SQLite rowid (or any monotonically increasing per-session integer the adapter chooses).
+The others have a default:
 
-`watch_paths()` returns the on-disk roots the ETL watcher follows for incremental re-ingest — the parent directory for JSONL adapters, the database file for vscdb-style adapters. Return `[]` to opt out and let periodic ingest handle the provider. The watcher treats a missing method as `[]`, so it is optional in practice.
+| Method | Override it when |
+|---|---|
+| `watch_paths()` | Nearly always. These folders are watched, so that new messages show up as they are written. The default watches nothing |
+| `sessions_in(files)` | A path alone tells which session a file belongs to. The default lists every session, each time a log grows |
+| `source_roots()` | `stax backup create` should copy something else than the watched folders |
+| `is_unfinished(session)` | Reading can leave something for later although the file may never change again |
 
-`Record.speed` is `"standard"` or `"fast"`. It flags Anthropic's priority tier, which bills Opus at roughly 6× standard rates. `ClaudeAdapter` derives it from `message.usage.service_tier`; every other adapter leaves the default, and only the Anthropic pricer reads the field.
+### Listing sessions
 
-## Choosing source_kind
+`enumerate()` cannot fail. When the agent is not installed, return an empty list. Do not read whole sessions here: this runs at every start, for every file. The first line is usually enough for the session's id and folder.
 
-`"file"` fits one-session-per-file formats with byte-resumable reads. The Claude adapter (`python-legacy: adapters/claude.py`) streams each JSONL file through the shared `_streaming.iter_jsonl_lines` helper, which opens the file in binary mode, seeks to `since_offset`, and yields `(line_offset, raw_line)` pairs; the byte offset of the line start becomes the record's `seq`.
+For each session, fill in:
 
-`"database"` fits row-shaped sources where many sessions share one storage file. The Cursor adapter (`python-legacy: adapters/cursor.py`) opens `state.vscdb` in read-only mode and selects rows from `cursorDiskKV` with `rowid > since_offset`; the rowid is the record's `seq`.
+- **`project_slug`**: use `pyval::slug_for(folder, cwd)`. All agents that ran in a folder have to agree on its name, or it shows up as two projects.
+- **`file_mtime` and `file_size`**: use `stat_ref_fields`. A file is skipped while both are what they were.
+- **`source_kind`**: `File` for one file per session, `Database` when many sessions share a SQLite file.
 
-Hybrid case: Cline reads files but uses event indexes instead of byte offsets (see the module docstring in `python-legacy: adapters/cline.py`). It declares `source_kind="file"` and treats `since_offset` as "skip first N events." The contract test (below) only requires monotonic `seq` and that resume yields strictly fewer records, so the hybrid is fine.
+### Reading a session
 
-## Implementing enumerate()
+Every record has a `seq`, and it must grow within a session. For a file it is the byte at which the line starts. For a database it is the row id. The highest `seq` is remembered, and the next reading gets it as `since_offset`: return only what lies *past* it. `0` means everything.
 
-The discovery path lives at the top of the adapter. Two real patterns:
+Hand over records one by one as you parse, and don't collect them: a session can have hundreds of megabytes. `JsonlLines` reads a file line by line from a given byte. Skip what you don't understand and never panic: one broken line must not hide the rest.
 
-```python
-# python-legacy: adapters/claude.py:62-73 — directory walk
-def enumerate(self) -> Iterable[SessionRef]:
-    root = Path.home() / ".claude" / "projects"
-    if not root.is_dir():
-        return
-    for project_dir in root.iterdir():
-        if not project_dir.is_dir():
-            continue
-        jsonl_files = sorted(project_dir.glob("*.jsonl"))
-        if jsonl_files:
-            yield from self._refs_from_jsonl(project_dir, jsonl_files)
-```
+What the fields mean:
 
-```python
-# python-legacy: adapters/cursor.py:119-176 — SQL group-by-conversation
-def enumerate(self) -> Iterator[SessionRef]:
-    path = self._db_path
-    if not path.is_file():
-        return
-    conn = self._open_readonly(path)
-    seen: set[str] = set()
-    cur = conn.execute(
-        "SELECT key, value FROM cursorDiskKV "
-        "WHERE key LIKE 'bubbleId:%' OR key LIKE 'agentKv:blob:%'"
-    )
-    # ...build seen{} of conversation_ids, then yield one SessionRef per id
-```
+- **`role`**: `user` for what the person typed, `assistant` for the model. A tool's result is a `user` record without `content_text`, as Claude Code logs it. Without `user` records a project has no prompts.
+- **`input_tokens`**: only input that did not come from the cache. Agents that report a total need the cached part taken out.
+- **`output_tokens`**: with reasoning.
+- **`tools`**: the names of the tools the message calls.
+- **`raw`**: the line as it was logged. Playback, file history and tool inputs come from here, so they work best in Claude Code's shape: `message.content` with `tool_use` and `tool_result` blocks. [`codex.rs`](../rust/crates/stax-adapters/src/codex.rs) converts its log to that shape.
+- **`is_sidechain`**: set for the work of a sub-agent. A file that starts with such a record, whose `session_id` is another session's, is stored as that session's sub-agent.
 
-Two rules: never raise on a missing source path (return early — the tool is not installed), and yield exactly one `SessionRef` per logical session. `file_mtime` and `file_size` are used by the writer to skip unchanged sessions; for database-mode adapters set them to the database file's stat.
+## The normalizer
 
-## Implementing read()
+It gets a stored message and returns the requests to charge: usually one for an `assistant` message with tokens, and none for anything else. Pass the tokens and the model to `build_event`, which looks up the price. Two things to know:
 
-The body of `read` is where you parse. Two contracts the writer relies on:
+- When the agent logs one reply on several lines, give each event the reply's id with `.reply(id)`. The reply is counted once then.
+- `ctx.price_source(&model)` says whether the price is known. If the agent does not log tokens and you estimate them, say `CostSource::Estimated`.
 
-1. `seq` is monotonically increasing within one session. Records yielded later have larger `seq` than records yielded earlier.
-2. `read(ref, since_offset=N)` yields strictly past `N`. A record at `seq == N` was already seen by the caller.
+Prices are in `rust/assets/data/models.toml`, by vendor, with the dates they were valid. Add a model with the price from its vendor's own page, and no other source.
 
-For file mode, stream lines through the shared helper. `_streaming.iter_jsonl_lines` opens the file in binary mode, applies the 128 MB size cap, seeks to `since_offset`, and yields `(line_offset, raw_line)` pairs:
+## What it can do
 
-```python
-# python-legacy: adapters/claude.py:142-159 — _read_jsonl
-for line_offset, raw_line in iter_jsonl_lines(
-    ref.file_path, since_offset=since_offset,
-):
-    if since_offset > 0 and line_offset <= since_offset:
-        continue
-    # ... parse raw_line and yield Record(seq=line_offset, ...)
-```
-
-For database mode, push the floor into SQL:
-
-```python
-# python-legacy: adapters/cursor.py:227-232
-cur = conn.execute(
-    "SELECT rowid, key, value FROM cursorDiskKV "
-    "WHERE (key LIKE 'bubbleId:%' OR key LIKE 'agentKv:blob:%') "
-    "AND rowid > ? ORDER BY rowid",
-    (since_offset,),
-)
-```
-
-## Adding a ProviderPricer
-
-If your provider needs distinct cost calculation, subclass `ProviderPricer` from `python-legacy: infra/providers/base.py`. The four required methods are `canonicalize(model_id)`, `normalize_tokens(raw)`, `rates_for(canonical)`, and `supports_per_message_tokens()`.
-
-When a provider runs other vendors' models behind the scenes, wrap an existing pricer instead of copying its rate table. `CursorPricer` (`python-legacy: infra/providers/cursor.py`) is the reference: its `rates_for` checks a small Cursor-specific override table first, then delegates by id prefix — `claude-*` to `AnthropicPricer`, `gpt-*` / `codex*` to `OpenAIPricer`, `gemini-*` to `GeminiPricer`. For an id no delegate recognizes it returns a Sonnet-tier estimate rather than `None`, so a Cursor record with real token counts never prices at $0.
-
-A pricer with no internal fallback may return `None` from `rates_for` for an unknown id. `ProviderPricer._apply_overlay_rates` then produces an all-zero cost breakdown — surfacing a missing rate as $0 rather than mispricing the record.
-
-When you do own a rate table outright, follow `AnthropicPricer` or `OpenAIPricer` (in the same package) — both store rates as `tuple[float, float, float, float]` representing `(input, output, cache_write, cache_read)` in dollars per million tokens.
-
-`supports_per_message_tokens()` returning `False` tells the aggregator to skip per-message cost on records from this provider. Cursor returns `False` because the vscdb only stores estimated counts at the bubble level; the dashboard then relies on session-level totals.
-
-## Registration (self-discovering)
-
-You don't wire anything by hand. `python-legacy: adapters/__init__.py` walks the package at import time and registers every public class that satisfies the adapter shape — a non-empty `name` plus callable `enumerate` / `read`. Dropping `stackunderflow/adapters/<name>.py` into the package is the whole registration step:
-
-- No `register()` call in the adapter file, and no import list in `__init__.py` to extend.
-- No opt-in flag — every adapter is always on. One whose source directory is absent just yields nothing from `enumerate()`.
-- A module that fails to import raises immediately; a broken adapter is loud, never silently absent.
-
-Curated per-adapter fidelity (status, whether the source can emit billable events, per-field detail) lives next to the code in `stackunderflow/adapters/capabilities.json`, loaded by `python-legacy: services/support_matrix.py`. A `beta` status there means *pending broad validation*, not opt-in. The matching normalizer (`stackunderflow/etl/normalize/`) and pricer (`stackunderflow/infra/providers/`) are discovered the same way — keyed on the class `provider_name` (plus `provider_aliases`) — so agent names are data, not code.
+The entry in `capabilities.json` is what `stax docs show support-matrix` prints. Set `status` to `beta` until the adapter has read the sessions of several people, and `partial` when the agent hides something, such as encrypted messages. Each of the seven `fields` says how exact the data is. Be honest here: it is the first place people look when a number seems wrong.
 
 ## Tests
 
-Inherit `AdapterContract` from `tests/python-legacy: adapters/contract.py` for the resume-aware contract tests. The mixin runs:
+Write a small log by hand. Never commit a real one: it has private text in it. Then run the contract on it:
 
-- `test_has_name` — `adapter.name` is a non-empty string.
-- `test_enumerate_yields_session_refs` — every yielded value is a `SessionRef` with `provider == adapter.name`.
-- `test_read_yields_records_with_monotonic_seq` — `seq` increases across records yielded from one ref.
-- `test_read_records_have_non_negative_tokens` — token counts are not negative.
-- `test_read_records_have_iso_timestamps` — every `record.timestamp` parses as ISO 8601.
-- `test_read_since_offset_is_storage_aware` — calling `read(ref, since_offset=midpoint_seq)` drops everything at-or-before that offset.
-
-Subclass it in your test module and set `self.adapter` in setUp:
-
-```python
-class TestMyAdapter(unittest.TestCase, AdapterContract):
-    def setUp(self):
-        self.adapter = MyAdapter(root=self._fixture_dir)
+```rust
+let adapter = PiAdapter::with_roots(vec![(folder, "pi".to_string())]);
+assert_contract_with_evidence(&adapter, 3);
 ```
 
-Beyond the contract, write at minimum one fixture-based test for `enumerate()` (it returns the right number of refs against a known-shape fixture) and one for `read()` round-trip + resume (full read followed by a partial read past `seq[len/2]` returns strictly fewer records). `tests/python-legacy: adapters/test_cursor.py` builds a synthetic SQLite vscdb in `tmp_path`; `tests/python-legacy: adapters/test_cline.py` builds a synthetic task tree. Both are good templates.
+It checks that the name is set, every session names the adapter, `seq` grows, tokens are not negative, times are ISO 8601, and a resumed reading returns only what is new. Add tests for what is special about the agent's log.
 
-## Call order
-
-```mermaid
-sequenceDiagram
-    participant ingest as run_ingest
-    participant adapter as YourAdapter
-    participant store as SQLite store
-
-    ingest->>adapter: enumerate()
-    adapter-->>ingest: SessionRef
-    ingest->>store: lookup last seq for ref
-    store-->>ingest: last_seq (or 0)
-    ingest->>adapter: read(ref, since_offset=last_seq)
-    adapter-->>ingest: Record stream
-    ingest->>store: write records (one txn per session)
+```sh
+cd rust
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
-## Opening the PR
+Then try it on your own sessions, with a store of its own:
 
-Before you push:
+```sh
+STAXTRACE_HOME=/tmp/stax-try cargo run --release -p stax-cli -- start --port 8099
+```
 
-- Tests pass: `python -m pytest tests/ -q`.
-- Lint clean: `ruff check stackunderflow/`.
-- New adapter auto-registers (self-discovering registry) — confirm it shows up in `registered()` and add its fidelity row to `stackunderflow/adapters/capabilities.json`.
-- CHANGELOG entry under `## [Unreleased] / ### Added`.
-- README provider count/table reflects the new adapter (there's no beta-graduation step — every adapter ships on).
+`stax doctor` compares the sessions on disk with what was stored, agent by agent. A project of the new agent should open in the dashboard with its prompts, tool calls and costs.

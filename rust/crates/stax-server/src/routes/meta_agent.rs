@@ -1,67 +1,84 @@
-//! `routes/meta_agent.py` — 2 endpoints, wave 5 (batch D).
+//! The chat sidebar's two endpoints.
 //!
-//! | Item | Method | FastAPI path | axum path | State |
-//! |---|---|---|---|---|
-//! | `RS-5-077` | `GET ` | `/api/meta-agent/tools` | `/api/meta-agent/tools` | ported |
-//! | `RS-5-078` | `POST` | `/api/meta-agent/chat ` | `/api/meta-agent/chat`  | **open** — DIV-138 |
+//! * `GET /api/meta-agent/tools`: the tools the model may use.
+//! * `POST /api/meta-agent/chat`: one question. The answer is a stream of JSON
+//!   objects, one per line; [`crate::services::meta_agent`] makes them.
 //!
-//! # The catalogue is the wire contract, so it is transcribed as data
-//!
-//! `GET /api/meta-agent/tools` returns `services/meta_agent.TOOL_CATALOG`
-//! verbatim — 15 OpenAI-shaped tool schemas, a 533-line dict literal in the
-//! reference — plus the names and the hop cap. There is nothing to compute: the
-//! endpoint is a constant, and the only way to be byte-parity on a constant is
-//! to hold the same constant.
-//!
-//! So [`TOOL_CATALOG_JSON`] is that literal, extracted once with
-//! `ast.literal_eval` + `json.dumps` (never re-typed by hand) and parsed here
-//! with `preserve_order` on, which keeps every key in the Python dict's
-//! insertion order. Round-tripping data is the safe direction; paraphrasing a
-//! 15 KB schema would not be.
-//!
-//! The risk this carries is honest and it is guarded: an upstream edit to the
-//! catalogue would leave this copy stale. `MA-tools` is a deterministic,
-//! read-only case row, so the differ reports that on the very next run — which
-//! is a better tripwire than a comment asking someone to remember.
-//!
-//! # `POST /api/meta-agent/chat` — DIV-138, deferred whole
-//!
-//! It is not a JSON endpoint. It opens an `application/x-ndjson` stream, drives
-//! a tool-call loop against a *live LLM* (`embeddings._resolve_endpoints()` —
-//! cloud when configured, local Ollama otherwise), and executes store-reading
-//! tools between hops through `services/meta_agent.py`'s 1,410-line executor.
-//! Every one of those is out of an endpoint batch's scope on its own:
-//!
-//! * the body is a function of a model's sampling, so no two runs agree even
-//!   against one server, let alone two;
-//! * the loop is a network call the differ must not make (the `/ollama-api`
-//!   precedent, DIV-066);
-//! * and the executor is the largest unported service behind any route here.
-//!
-//! Its three 400 legs (bad JSON, empty `messages`, empty `model`) *are*
-//! deterministic and would have been cheap rows — but half-porting a handler so
-//! that three inputs answer and the rest 404 is worse than an honestly dark
-//! surface, which is the ruling `!A-*` / DIV-082 already set for
-//! `routes/agent_teams.py`. The path stays unmounted and `!MA-chat-*` reports
-//! the gap every run. Both rows are safe to execute: Rust 404s without reading
-//! anything, and Python rejects on validation before it opens a socket.
+//! The list of tools is what the model reads to choose one, so it is kept as
+//! the JSON that is sent ([`TOOL_CATALOG_JSON`]).
 
 use axum::Router;
-use axum::routing::get;
-use serde_json::{Map, Value};
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse as _, Response};
+use axum::routing::{get, post};
+use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
 
 use crate::json::JsonBody;
+use crate::routes::live::FrameStream;
+use crate::services::meta_agent::{self, MAX_ROUNDS, Question};
 use crate::state::AppState;
 
-/// `MAX_TOOL_HOPS`.
-const MAX_TOOL_HOPS: i64 = 5;
-
 /// Mount this module's endpoints onto `router`.
-///
-/// `/api/meta-agent/chat` is deliberately absent — see the module docs
-/// (DIV-138).
 pub fn register(router: Router<AppState>) -> Router<AppState> {
-    router.route("/api/meta-agent/tools", get(list_meta_agent_tools))
+    router
+        .route("/api/meta-agent/tools", get(list_meta_agent_tools))
+        .route("/api/meta-agent/chat", post(chat))
+}
+
+// ── POST /api/meta-agent/chat ────────────────────────────────────────────────
+
+async fn chat(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
+    let question = match read_question(&body) {
+        Ok(question) => question,
+        Err(why) => {
+            return JsonBody::with_status(StatusCode::BAD_REQUEST, json!({"error": why}))
+                .into_response();
+        }
+    };
+    let (out, rx) = mpsc::channel(16);
+    tokio::spawn(meta_agent::answer(
+        state,
+        meta_agent::endpoint(),
+        tool_catalog(),
+        question,
+        out,
+    ));
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/x-ndjson"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+        ],
+        Body::from_stream(FrameStream { rx }),
+    )
+        .into_response()
+}
+
+/// The request body, or what is wrong with it.
+fn read_question(body: &[u8]) -> Result<Question, &'static str> {
+    let body: Value = serde_json::from_slice(body).map_err(|_| "invalid JSON body")?;
+    let messages = body["messages"]
+        .as_array()
+        .filter(|messages| !messages.is_empty())
+        .ok_or("'messages' must be a non-empty list")?;
+    let model = body["model"]
+        .as_str()
+        .filter(|model| !model.trim().is_empty())
+        .ok_or("'model' must be a non-empty string")?;
+    Ok(Question {
+        messages: messages.clone(),
+        model: model.to_owned(),
+        tools: body["tools_enabled"].as_bool().unwrap_or(true),
+        project: body["project_slug"]
+            .as_str()
+            .filter(|slug| !slug.is_empty())
+            .map(str::to_owned),
+    })
 }
 
 // ── GET /api/meta-agent/tools ────────────────────────────────────────────────
@@ -83,12 +100,12 @@ async fn list_meta_agent_tools() -> JsonBody {
     let mut payload = Map::new();
     payload.insert("tools".to_owned(), Value::Array(catalog.clone()));
     payload.insert("names".to_owned(), Value::Array(names));
-    payload.insert("max_hops".to_owned(), Value::from(MAX_TOOL_HOPS));
+    payload.insert("max_hops".to_owned(), Value::from(MAX_ROUNDS));
     JsonBody::ok(Value::Object(payload))
 }
 
 /// The parsed catalogue, built once.
-fn tool_catalog() -> &'static Vec<Value> {
+pub(crate) fn tool_catalog() -> &'static Vec<Value> {
     static CATALOG: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
     CATALOG.get_or_init(|| {
         // `preserve_order` is on (wave-0 decision, spec §6), so the parse keeps
@@ -102,7 +119,7 @@ fn tool_catalog() -> &'static Vec<Value> {
     })
 }
 
-/// `services/meta_agent.TOOL_CATALOG`, extracted mechanically — see the module docs.
+/// OpenAI-shaped tool schemas, which is what Ollama reads.
 const TOOL_CATALOG_JSON: &str = r#"
     [
         {
@@ -142,7 +159,7 @@ const TOOL_CATALOG_JSON: &str = r#"
             "type": "function",
             "function": {
                 "name": "find_sessions_in_path",
-                "description": "List the user's staxtrace sessions whose project filesystem path is ``path`` or any ancestor of it. Useful for 'show me what happened in this repo' / 'recent activity in this directory' questions.",
+                "description": "List the user's staxtrace sessions of the project that ``path`` is in: the innermost folder with sessions. Useful for 'show me what happened in this repo' / 'recent activity in this directory' questions.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -525,51 +542,32 @@ const TOOL_CATALOG_JSON: &str = r#"
 mod tests {
     use super::*;
 
-    /// The names, read out of `services/meta_agent.py` itself.
-    ///
-    /// Not a second copy of the list: the source of truth is scanned for the
-    /// `"name": "…"` entries inside `TOOL_CATALOG`, so an upstream rename fails
-    /// here as well as in the differ.
-    fn declared_names() -> Vec<String> {
-        let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../python-legacy: services/meta_agent.py");
-        // The Python reference lives on the python-legacy branch since the
-        // split (2026-08-06); this cross-check runs where a reference checkout
-        // exists and skips (empty) elsewhere.
-        let Ok(text) = std::fs::read_to_string(source) else {
-            return Vec::new();
-        };
-        let body = text
-            .split_once("TOOL_CATALOG: list[dict[str, Any]] = [")
-            .expect("the catalogue exists")
-            .1;
-        let body = body.split_once("\ndef ").map_or(body, |(head, _)| head);
-        body.lines()
-            .filter_map(|line| {
-                let line = line.trim();
-                // The tool name sits on a `"name": "x",` line directly under
-                // `"function": {`; parameter properties never use that key at
-                // this indentation, so the leading-quote test is enough.
-                let rest = line.strip_prefix("\"name\": \"")?;
-                rest.split_once('"').map(|(name, _)| name.to_owned())
-            })
-            .collect()
-    }
-
     #[test]
-    fn the_embedded_catalogue_is_the_pythons_catalogue() {
-        let catalog = tool_catalog();
-        assert_eq!(catalog.len(), 15, "the catalogue lost or gained a tool");
-        let ported: Vec<String> = catalog
-            .iter()
-            .map(|tool| tool["function"]["name"].as_str().unwrap_or("").to_owned())
-            .collect();
-        let declared = declared_names();
-        if declared.is_empty() {
-            eprintln!("SKIP catalogue cross-check — python reference absent (python-legacy)");
-            return;
+    fn a_question_is_read_and_a_bad_one_is_told_why() {
+        let good = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "model": "m",
+            "project_slug": "-code-shop",
+        });
+        let question = read_question(good.to_string().as_bytes()).expect("good");
+        assert!(question.tools, "the tools are on unless the caller says no");
+        assert_eq!(question.project.as_deref(), Some("-code-shop"));
+        assert_eq!(question.messages.len(), 1);
+
+        for (body, why) in [
+            ("{", "invalid JSON body"),
+            ("[]", "'messages' must be a non-empty list"),
+            (
+                r#"{"messages": [], "model": "m"}"#,
+                "'messages' must be a non-empty list",
+            ),
+            (
+                r#"{"messages": [{}], "model": " "}"#,
+                "'model' must be a non-empty string",
+            ),
+        ] {
+            assert_eq!(read_question(body.as_bytes()).err(), Some(why), "{body}");
         }
-        assert_eq!(ported, declared);
     }
 
     #[test]

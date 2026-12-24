@@ -7,12 +7,12 @@
 //!
 //! # The shape of the sweep
 //!
-//! One SQL statement loads **every** scoped `messages` row (383 580 on the
-//! harness store), prices each assistant row that names a model, and then walks
-//! the conversation DAG twice per session: once to count fork points, once to
-//! find the branches that were started and dropped. There is no mart — a DAG is
-//! not aggregate grain — so the cost is inherent, and the route pays for it with
-//! a process-wide memo (`routes/forks.rs`), not with a shortcut here.
+//! It reads one session at a time, every scoped `messages` row of it with the
+//! tokens and dollars of its event, and walks the session's conversation DAG
+//! twice: once to count fork points, once to find the branches that were started
+//! and dropped. There is no mart — a DAG is not aggregate grain — so the cost is
+//! inherent, and the route pays for it with a process-wide memo
+//! (`routes/forks.rs`), not with a shortcut here.
 //!
 //! # What a careless port gets wrong
 //!
@@ -41,20 +41,12 @@
 //!   one that is genuinely later. The string max can therefore name a message
 //!   that is not the latest instant, while `gap_seconds` beside it is measured
 //!   against the one that is. Inherited, not fixed.
-//! * **`_table_exists` here is the WIDE guard** (`type IN ('table','view')`) —
-//!   the store's `messages` is a partitioned routing VIEW, so a `type='table'`
-//!   check would read a full store as empty. LAW 7 / DIV-148.
-//! * **Pricing goes through the injected engine** (LAW 2). A `default_engine()`
-//!   prices from the in-code manifest while the running server prices from the
-//!   primed `price_book`, and the two disagree by ~2% (DIV-056) — on the one
-//!   module whose whole job is attributing dollars to sidechains.
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::Connection;
+use rusqlite::types::Value as Param;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Map, Value};
-use stax_etl::pricing::RawTokens;
-use stax_etl::pricing::costs::PricingEngine;
 use stax_etl::stats::aggregator::{Neumaier, PyNum, jf, ji, round_py};
 
 use crate::scope::Scope;
@@ -72,16 +64,12 @@ pub const MIN_BRANCH_COST_USD: f64 = 0.01;
 /// `@dataclass(frozen=True, slots=True) class _Msg`, narrowed to the fields the
 /// DAG walk reads.
 ///
-/// `provider`, `role`, `model` and `speed` are consumed during the load — they
-/// decide the per-row price and nothing else — so they are not carried.
-///
 /// `uuid` / `parent_uuid` are `Option`, and an EMPTY string is normalised to
 /// `None` at load: every use in Python is `if m.uuid:` / `if pu:` truthiness,
 /// which treats `""` and `None` identically, and no falsy value is ever used as
 /// a key.
 #[derive(Debug, Clone)]
 struct Msg {
-    session_id: String,
     uuid: Option<String>,
     parent_uuid: Option<String>,
     is_sidechain: bool,
@@ -144,178 +132,99 @@ impl AbandonedBranch {
 
 // ── data sourcing ────────────────────────────────────────────────────────────
 
-/// `_table_exists` — `type IN ('table', 'view')`, the WIDE guard.
+/// Hand over the messages of each session that has any in scope, in the order of
+/// the session ids. Nothing when they are unavailable.
 ///
-/// NOT `services::mart_queries::table_exists`, which is `type='table'` on
-/// purpose. `store/mart_queries.py::_table_exists` and
-/// `reports/forks.py::_table_exists` are genuinely different guards and must not
-/// be deduped into one — the same split `DIV-c-optimize.md` recorded for
-/// `reports/prescribe.py`. FLAGGED FOR THE INTEGRATOR'S DEDUP LIST: this is now
-/// the *third* file-local copy of the wide guard (`routes/projects.rs`,
-/// `services/prescribe.rs`, here).
-///
-/// `except sqlite3.Error: return False` — an unreadable catalogue reads empty.
-fn table_or_view_exists(conn: &Connection, name: &str) -> bool {
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ? LIMIT 1",
-    ) else {
-        return false;
-    };
-    let Ok(mut rows) = stmt.query([name]) else {
-        return false;
-    };
-    matches!(rows.next(), Ok(Some(_)))
-}
-
-/// `_load_messages` — scoped rows with a per-row cost, or `[]` when unavailable.
-///
-/// Cost is charged only for assistant messages that name a model, exactly the
-/// rule the by-provider rollup uses, so user turns and tool results contribute
-/// tokens and structure but never dollars they did not incur.
-fn load_messages(
+/// Tokens and dollars are those of the row's own event, so a reply that was
+/// logged on several lines counts once, on the first; a user turn has no event
+/// and is structure only.
+fn each_session(
     conn: &Connection,
     scope: Option<&Scope>,
     project_ids: Option<&[i64]>,
-    engine: &PricingEngine,
-) -> Vec<Msg> {
-    if !(table_or_view_exists(conn, "messages") && table_or_view_exists(conn, "sessions")) {
-        return Vec::new();
-    }
+    mut visit: impl FnMut(&str, &[Msg]),
+) -> rusqlite::Result<()> {
     // `project_ids=None` means "no project filter" (whole store); an *empty*
     // list means "a filter was requested but matched no project" — that must
     // scope to nothing, not silently widen to the whole store.
-    if project_ids.is_some_and(<[i64]>::is_empty) {
-        return Vec::new();
+    let mut filter = "1 = 1".to_owned();
+    let mut params: Vec<Param> = Vec::new();
+    if let Some(ids) = project_ids {
+        filter = format!("project_id IN ({})", vec!["?"; ids.len()].join(","));
+        params.extend(ids.iter().map(|id| Param::from(*id)));
     }
-    // Without `projects` there is no provider column, so everything prices as
-    // anthropic (compute_cost's default) rather than returning nothing.
-    let have_projects = table_or_view_exists(conn, "projects");
-    let provider_select = if have_projects {
-        "projects.provider AS provider"
-    } else {
-        "'anthropic' AS provider"
-    };
-    let provider_join = if have_projects {
-        "JOIN projects ON projects.id = sessions.project_id"
-    } else {
-        ""
-    };
-
-    let mut sql = format!(
-        "SELECT sessions.session_id AS session_id, \
-                {provider_select}, \
-                messages.uuid AS uuid, \
-                messages.parent_uuid AS parent_uuid, \
-                messages.role AS role, \
-                COALESCE(messages.model, '') AS model, \
-                COALESCE(messages.speed, 'standard') AS speed, \
-                COALESCE(messages.is_sidechain, 0) AS is_sidechain, \
-                messages.timestamp AS timestamp, \
-                COALESCE(messages.input_tokens, 0) AS input_tokens, \
-                COALESCE(messages.output_tokens, 0) AS output_tokens, \
-                COALESCE(messages.cache_create_tokens, 0) AS cache_create_tokens, \
-                COALESCE(messages.cache_read_tokens, 0) AS cache_read_tokens \
-         FROM messages \
-         JOIN sessions ON sessions.id = messages.session_fk \
-         {provider_join} \
-         WHERE 1=1 "
-    );
-    let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-    // `if project_ids:` — truthiness, so an empty list adds no clause (and is
-    // already unreachable: the guard above returned).
-    if let Some(ids) = project_ids.filter(|ids| !ids.is_empty()) {
-        // On `messages`' own column, so each monthly table is searched by it.
-        sql.push_str(&format!(
-            "AND messages.session_fk IN (SELECT id FROM sessions WHERE project_id IN ({})) ",
-            vec!["?"; ids.len()].join(",")
-        ));
-        for id in ids {
-            params.push(Box::new(*id));
-        }
-    }
+    // A session that ended before the scope begins has nothing in it.
     if let Some(since) = scope.and_then(|scope| scope.since.as_ref()) {
-        sql.push_str("AND messages.timestamp >= ? ");
-        params.push(Box::new(since.clone()));
+        filter.push_str(" AND last_ts >= ?");
+        params.push(since.clone().into());
+    }
+    let found: Vec<(i64, String)> = conn
+        .prepare(&format!(
+            "SELECT id, session_id FROM sessions WHERE {filter} ORDER BY session_id, id"
+        ))?
+        .query_map(rusqlite::params_from_iter(params), |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    // The `+` leaves the choice of index to the session: it has few messages, a
+    // month has many.
+    let mut sql = "SELECT seq, id, uuid, parent_uuid, COALESCE(is_sidechain, 0), timestamp \
+                   FROM messages WHERE session_fk = ?"
+        .to_owned();
+    let mut bounds: Vec<Param> = Vec::new();
+    if let Some(since) = scope.and_then(|scope| scope.since.as_ref()) {
+        sql.push_str(" AND +timestamp >= ?");
+        bounds.push(since.clone().into());
     }
     if let Some(until) = scope.and_then(|scope| scope.until.as_ref()) {
-        sql.push_str("AND messages.timestamp <= ? ");
-        params.push(Box::new(until.clone()));
+        sql.push_str(" AND +timestamp <= ?");
+        bounds.push(until.clone().into());
     }
-    // Deterministic order so subtree "last activity" and fork child ordering are
-    // stable; (session, seq) matches the ingest order the DAG was built in.
-    sql.push_str("ORDER BY sessions.session_id, messages.seq ");
+    sql.push_str(" ORDER BY seq");
+    let mut messages = conn.prepare(&sql)?;
+    let mut used = conn.prepare(
+        "SELECT cost_usd, input_tokens + output_tokens + cache_create_tokens + cache_read_tokens \
+         FROM usage_events WHERE source_message_fk = ?",
+    )?;
 
-    // `except sqlite3.Error: return []` — the whole statement, prepare included.
-    let Ok(mut stmt) = conn.prepare(&sql) else {
-        return Vec::new();
-    };
-    let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(std::convert::AsRef::as_ref).collect();
-    let Ok(mut rows) = stmt.query(refs.as_slice()) else {
-        return Vec::new();
-    };
-
-    let mut out: Vec<Msg> = Vec::new();
-    loop {
-        match rows.next() {
-            Ok(Some(row)) => match row_to_msg(row, engine) {
-                Ok(msg) => out.push(msg),
-                Err(_) => return Vec::new(),
-            },
-            Ok(None) => break,
-            Err(_) => return Vec::new(),
+    // Two projects can have a session of the same id; it is one conversation.
+    for same in found.chunk_by(|a, b| a.1 == b.1) {
+        let mut rows: Vec<(i64, Msg)> = Vec::new();
+        for (session_fk, _) in same {
+            let params = std::iter::once(Param::from(*session_fk)).chain(bounds.iter().cloned());
+            let mut found = messages.query(rusqlite::params_from_iter(params))?;
+            while let Some(row) = found.next()? {
+                let id: i64 = row.get(1)?;
+                let event = used
+                    .query_row([id], |event| Ok((event.get(0)?, event.get(1)?)))
+                    .optional()?;
+                rows.push((row.get(0)?, row_to_msg(row, event.unwrap_or_default())?));
+            }
+        }
+        if same.len() > 1 {
+            rows.sort_by_key(|(seq, _)| *seq);
+        }
+        if !rows.is_empty() {
+            let msgs: Vec<Msg> = rows.into_iter().map(|(_, msg)| msg).collect();
+            visit(&same[0].1, &msgs);
         }
     }
-    out
+    Ok(())
 }
 
-/// One `_load_messages` row → a priced [`Msg`].
-fn row_to_msg(row: &rusqlite::Row<'_>, engine: &PricingEngine) -> rusqlite::Result<Msg> {
-    let session_id: String = row.get::<_, Option<String>>(0)?.unwrap_or_default();
-    let provider: Option<String> = row.get(1)?;
-    let uuid: Option<String> = row.get(2)?;
-    let parent_uuid: Option<String> = row.get(3)?;
-    let role: Option<String> = row.get(4)?;
-    let model: String = row.get::<_, Option<String>>(5)?.unwrap_or_default();
-    let speed: Option<String> = row.get(6)?;
-    let is_sidechain: Option<i64> = row.get(7)?;
-    let timestamp: Option<String> = row.get(8)?;
-    let input_t: i64 = row.get::<_, Option<i64>>(9)?.unwrap_or(0);
-    let output_t: i64 = row.get::<_, Option<i64>>(10)?.unwrap_or(0);
-    let cc: i64 = row.get::<_, Option<i64>>(11)?.unwrap_or(0);
-    let cr: i64 = row.get::<_, Option<i64>>(12)?.unwrap_or(0);
-
-    let token_total = input_t + output_t + cc + cr;
-    // `provider = r["provider"] or "anthropic"` — truthiness, so `""` too.
-    let provider = provider
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "anthropic".to_owned());
-    let speed_value = speed
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "standard".to_owned());
-
-    let mut cost = 0.0_f64;
-    if role.as_deref() == Some("assistant") && !model.is_empty() {
-        // Python wraps this in `except Exception: cost = 0.0` so a pricing
-        // failure never sinks the report; the Rust engine's `compute_cost` is
-        // infallible, so that leg is unreachable here and is not written.
-        cost = engine
-            .compute_cost(
-                &RawTokens::canonical(input_t, output_t, cc, cr),
-                &model,
-                &provider,
-                &speed_value,
-                None,
-            )
-            .total_cost;
-    }
-
+/// One row of [`each_session`]'s and what its event used → a [`Msg`].
+fn row_to_msg(
+    row: &rusqlite::Row<'_>,
+    (cost_usd, token_total): (f64, i64),
+) -> rusqlite::Result<Msg> {
+    let text = |index| row.get::<_, Option<String>>(index);
     Ok(Msg {
-        session_id,
-        uuid: uuid.filter(|value| !value.is_empty()),
-        parent_uuid: parent_uuid.filter(|value| !value.is_empty()),
-        is_sidechain: is_sidechain.is_some_and(|value| value != 0),
-        timestamp: timestamp.unwrap_or_default(),
-        cost_usd: cost,
+        uuid: text(2)?.filter(|value| !value.is_empty()),
+        parent_uuid: text(3)?.filter(|value| !value.is_empty()),
+        is_sidechain: row.get::<_, i64>(4)? != 0,
+        timestamp: text(5)?.unwrap_or_default(),
+        cost_usd,
         token_total,
     })
 }
@@ -682,7 +591,7 @@ fn grouped_2f(value: f64) -> String {
 /// whose subtree reaches the latest is "live"; every other child heads an
 /// abandoned branch, reported only when its subtree stops strictly before the
 /// session's own last activity and it sank at least [`MIN_BRANCH_COST_USD`].
-fn abandoned_branches_for_session(msgs: &[Msg]) -> Vec<AbandonedBranch> {
+fn abandoned_branches_for_session(session_id: &str, msgs: &[Msg]) -> Vec<AbandonedBranch> {
     if msgs.is_empty() {
         return Vec::new();
     }
@@ -759,7 +668,7 @@ fn abandoned_branches_for_session(msgs: &[Msg]) -> Vec<AbandonedBranch> {
             };
             let head = &msgs[head_idx];
             out.push(AbandonedBranch {
-                session_id: head.session_id.clone(),
+                session_id: session_id.to_owned(),
                 fork_uuid: (*parent_uuid).to_owned(),
                 // `head.uuid or ""` — truthy by construction here.
                 branch_head_uuid: head.uuid.clone().unwrap_or_default(),
@@ -869,7 +778,7 @@ fn report_value(
     Value::Object(obj)
 }
 
-/// `analyze_forks(conn, scope=…, project_ids=…, top_n=…, compute_cost=…)`.
+/// `analyze_forks(conn, scope=…, project_ids=…, top_n=…)`.
 ///
 /// Advisory and total: a missing `messages` relation, a store with no DAG
 /// links, or any arithmetic edge returns an empty-but-well-formed report.
@@ -882,29 +791,36 @@ pub fn analyze_forks(
     scope: Option<&Scope>,
     project_ids: Option<&[i64]>,
     top_n: i64,
-    engine: &PricingEngine,
 ) -> Value {
-    let msgs = load_messages(conn, scope, project_ids, engine);
-    if msgs.is_empty() {
-        return empty_report();
-    }
-
-    // ── sidechain economics ─────────────────────────────────────────────────
     // Five `+=` chains. NOT `sum()`, so NOT compensated.
+    let mut total_count: i64 = 0;
     let mut total_cost = 0.0_f64;
     let mut total_tokens: i64 = 0;
     let mut side_cost = 0.0_f64;
     let mut side_tokens: i64 = 0;
     let mut side_count: i64 = 0;
-    for m in &msgs {
-        total_cost += m.cost_usd;
-        total_tokens += m.token_total;
-        if m.is_sidechain {
-            side_count += 1;
-            side_cost += m.cost_usd;
-            side_tokens += m.token_total;
+    let mut fork_point_count: i64 = 0;
+    // In session order, which decides the tie-break of the stable sort below.
+    let mut abandoned: Vec<AbandonedBranch> = Vec::new();
+    let read = each_session(conn, scope, project_ids, |session_id, msgs| {
+        for m in msgs {
+            total_count += 1;
+            total_cost += m.cost_usd;
+            total_tokens += m.token_total;
+            if m.is_sidechain {
+                side_count += 1;
+                side_cost += m.cost_usd;
+                side_tokens += m.token_total;
+            }
         }
+        fork_point_count += count_fork_points(msgs);
+        abandoned.extend(abandoned_branches_for_session(session_id, msgs));
+    });
+    // `except sqlite3.Error: return []`, and nothing to analyse, answer alike.
+    if read.is_err() || total_count == 0 {
+        return empty_report();
     }
+
     let cost_share = if total_cost > 0.0 {
         side_cost / total_cost
     } else {
@@ -919,35 +835,6 @@ pub fn analyze_forks(
     } else {
         0.0
     };
-
-    // ── branch / abandonment economics (per session) ────────────────────────
-    // `by_session.setdefault(...)` — insertion-ordered by first appearance,
-    // which `ORDER BY sessions.session_id` makes session-id order. That order
-    // decides the tie-break of the stable sort below.
-    let mut session_order: Vec<&str> = Vec::new();
-    let mut by_session: HashMap<&str, Vec<Msg>> = HashMap::new();
-    for m in &msgs {
-        by_session
-            .entry(m.session_id.as_str())
-            .or_insert_with(|| {
-                session_order.push(m.session_id.as_str());
-                Vec::new()
-            })
-            .push(m.clone());
-    }
-
-    let mut fork_point_count: i64 = 0;
-    for session_id in &session_order {
-        fork_point_count += count_fork_points(&by_session[session_id]);
-    }
-
-    let mut abandoned: Vec<AbandonedBranch> = Vec::new();
-    for session_id in &session_order {
-        // Python wraps each session in `except Exception: continue` so one bad
-        // session cannot sink the report. Nothing in the Rust walk can fail, so
-        // the handler is recorded rather than written.
-        abandoned.extend(abandoned_branches_for_session(&by_session[session_id]));
-    }
 
     // `sort(key=lambda b: b.cost_usd, reverse=True)` — on the ROUNDED cost, and
     // stable, so ties keep session order.
@@ -982,7 +869,7 @@ pub fn analyze_forks(
         side_tokens,
         round_py(total_cost, 4),
         total_tokens,
-        i64::try_from(msgs.len()).unwrap_or(i64::MAX),
+        total_count,
         round_py(cost_share, 4),
         round_py(token_share, 4),
         fork_point_count,
@@ -994,20 +881,11 @@ pub fn analyze_forks(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
-
-    fn engine() -> PricingEngine {
-        let package = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
-        PricingEngine::from_manifest_path(&crate::pricing::manifest_path(&package))
-            .expect("the shipped manifest")
-    }
 
     /// A free message — the DAG shape is what most of these pin.
     fn msg(uuid: &str, parent: Option<&str>, ts: &str) -> Msg {
         Msg {
-            session_id: "s1".to_owned(),
             uuid: (!uuid.is_empty()).then(|| uuid.to_owned()),
             parent_uuid: parent.map(str::to_owned),
             is_sidechain: false,
@@ -1071,7 +949,7 @@ mod tests {
             msg("c", Some("b"), &iso(1, 2)),
         ];
         assert_eq!(count_fork_points(&msgs), 0);
-        assert!(abandoned_branches_for_session(&msgs).is_empty());
+        assert!(abandoned_branches_for_session("s1", &msgs).is_empty());
     }
 
     #[test]
@@ -1084,7 +962,7 @@ mod tests {
             priced("d", Some("c"), &iso(1, 5), 3.0, 300),
         ];
         assert_eq!(count_fork_points(&msgs), 1);
-        let out = abandoned_branches_for_session(&msgs);
+        let out = abandoned_branches_for_session("s1", &msgs);
         assert_eq!(out.len(), 1, "only the loser is reported");
         let branch = &out[0];
         assert_eq!(branch.fork_uuid, "a");
@@ -1115,7 +993,7 @@ mod tests {
         ];
         assert_eq!(count_fork_points(&msgs), 1);
         assert!(
-            abandoned_branches_for_session(&msgs).is_empty(),
+            abandoned_branches_for_session("s1", &msgs).is_empty(),
             "0.0099 < MIN_BRANCH_COST_USD"
         );
         // …and exactly at the floor it IS reported (`cost < MIN` is strict).
@@ -1124,7 +1002,7 @@ mod tests {
             priced("b", Some("a"), &iso(1, 1), MIN_BRANCH_COST_USD, 10),
             priced("c", Some("a"), &iso(1, 5), 1.0, 10),
         ];
-        assert_eq!(abandoned_branches_for_session(&msgs).len(), 1);
+        assert_eq!(abandoned_branches_for_session("s1", &msgs).len(), 1);
     }
 
     #[test]
@@ -1137,7 +1015,7 @@ mod tests {
             priced("c", Some("a"), &iso(1, 5), 5.0, 10),
         ];
         assert_eq!(count_fork_points(&msgs), 1);
-        assert!(abandoned_branches_for_session(&msgs).is_empty());
+        assert!(abandoned_branches_for_session("s1", &msgs).is_empty());
     }
 
     #[test]
@@ -1152,7 +1030,7 @@ mod tests {
             // The malformed edge: e is also the parent of b.
             priced("b", Some("e"), &iso(1, 1), 1.0, 10),
         ];
-        let out = abandoned_branches_for_session(&msgs);
+        let out = abandoned_branches_for_session("s1", &msgs);
         assert_eq!(out.len(), 1);
         // {b, e} — two distinct uuids, each visited once, despite the loop.
         assert_eq!(out[0].message_count, 2);
@@ -1170,7 +1048,7 @@ mod tests {
             priced("c", Some("c"), &iso(1, 2), 0.5, 5),
             priced("d", Some("a"), &iso(1, 9), 0.5, 5),
         ];
-        let out = abandoned_branches_for_session(&msgs);
+        let out = abandoned_branches_for_session("s1", &msgs);
         // Two losers (b and c) against the live branch d.
         assert_eq!(out.len(), 2);
         for branch in &out {
@@ -1187,7 +1065,7 @@ mod tests {
             priced("c", Some("ghost"), &iso(1, 9), 1.0, 10),
         ];
         assert_eq!(count_fork_points(&msgs), 1);
-        let out = abandoned_branches_for_session(&msgs);
+        let out = abandoned_branches_for_session("s1", &msgs);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].fork_uuid, "ghost");
         assert_eq!(out[0].branch_head_uuid, "b");
@@ -1205,7 +1083,7 @@ mod tests {
             msg("r2", None, &iso(1, 10)),
             msg("z", Some("r2"), &iso(1, 20)),
         ];
-        let out = abandoned_branches_for_session(&msgs);
+        let out = abandoned_branches_for_session("s1", &msgs);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].branch_head_uuid, "x");
         assert_eq!(
@@ -1226,7 +1104,7 @@ mod tests {
             side,
             priced("c", Some("a"), &iso(3, 0), 1.0, 10),
         ];
-        let out = abandoned_branches_for_session(&msgs);
+        let out = abandoned_branches_for_session("s1", &msgs);
         assert_eq!(out.len(), 1);
         assert!(out[0].sidechain);
         // 2026-07-03T00:00 − 2026-07-01T01:00 = 47 h = 1.958…d, `:.1f` → 2.0.
@@ -1246,7 +1124,7 @@ mod tests {
             priced("b", Some("a"), &iso(1, 2), 2.0, 20),
             priced("c", Some("a"), &iso(1, 9), 1.0, 10),
         ];
-        let out = abandoned_branches_for_session(&msgs);
+        let out = abandoned_branches_for_session("s1", &msgs);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].branch_head_uuid, "b");
         assert!(
@@ -1267,7 +1145,7 @@ mod tests {
             second,
             priced("c", Some("a"), &iso(1, 9), 1.0, 10),
         ];
-        let out = abandoned_branches_for_session(&msgs);
+        let out = abandoned_branches_for_session("s1", &msgs);
         assert_eq!(out.len(), 1);
         assert!(out[0].sidechain, "the LAST duplicate wins the dict value");
         assert_eq!(count_fork_points(&msgs), 1, "{{b, c}}, not {{b, b, c}}");
@@ -1313,7 +1191,7 @@ mod tests {
     #[test]
     fn an_empty_store_is_the_dataclass_defaults_with_float_zeros() {
         let conn = Connection::open_in_memory().expect("in-memory");
-        let report = analyze_forks(&conn, None, None, TOP_N, &engine());
+        let report = analyze_forks(&conn, None, None, TOP_N);
         assert_eq!(
             stax_memory::pyjson::dumps_http(&report),
             r#"{"sidechain_message_count":0,"sidechain_cost_usd":0.0,"sidechain_token_total":0,"total_cost_usd":0.0,"total_token_total":0,"total_message_count":0,"sidechain_cost_share":0.0,"sidechain_token_share":0.0,"fork_point_count":0,"abandoned_branch_count":0,"abandoned_cost_usd":0.0,"abandoned_branches":[]}"#
@@ -1329,28 +1207,35 @@ mod tests {
                                     session_id TEXT, last_ts TEXT, message_count INTEGER);
              CREATE TABLE messages_raw (
                  id INTEGER PRIMARY KEY, session_fk INTEGER, seq INTEGER, timestamp TEXT,
-                 role TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER,
-                 cache_create_tokens INTEGER, cache_read_tokens INTEGER,
-                 is_sidechain INTEGER, uuid TEXT, parent_uuid TEXT, speed TEXT);
+                 is_sidechain INTEGER, uuid TEXT, parent_uuid TEXT);
              CREATE VIEW messages AS SELECT * FROM messages_raw;
+             CREATE TABLE usage_events (
+                 id INTEGER PRIMARY KEY, source_message_fk INTEGER UNIQUE, cost_usd REAL,
+                 input_tokens INTEGER, output_tokens INTEGER,
+                 cache_create_tokens INTEGER, cache_read_tokens INTEGER);
              INSERT INTO projects VALUES (1, 'proj', 'anthropic');
              INSERT INTO sessions VALUES (7, 1, 'sess-a', '2026-07-01T09:00:00+00:00', 3);
              INSERT INTO messages_raw VALUES
-                 (1, 7, 1, '2026-07-01T00:00:00+00:00', 'user', NULL, 0,0,0,0, 0, 'a', NULL, NULL),
-                 (2, 7, 2, '2026-07-01T01:00:00+00:00', 'user', NULL, 0,0,0,0, 1, 'b', 'a',  NULL),
-                 (3, 7, 3, '2026-07-01T09:00:00+00:00', 'user', NULL, 0,0,0,0, 0, 'c', 'a',  NULL);",
+                 (1, 7, 1, '2026-07-01T00:00:00+00:00', 0, 'a', NULL),
+                 (2, 7, 2, '2026-07-01T01:00:00+00:00', 1, 'b', 'a'),
+                 (3, 7, 3, '2026-07-01T09:00:00+00:00', 0, 'c', 'a');",
         )
         .expect("schema");
         conn
     }
 
     #[test]
-    fn the_messages_view_is_found_by_the_wide_guard() {
+    fn a_line_costs_what_its_event_does_and_one_without_an_event_nothing() {
         let conn = fixture_store();
-        // LAW 7 / DIV-148: `messages` here is a VIEW, and the narrow
-        // `type='table'` guard would read this populated store as empty.
-        assert!(table_or_view_exists(&conn, "messages"));
-        assert!(!crate::mart_queries::table_exists(&conn, "messages").expect("query"));
+        conn.execute_batch(
+            "INSERT INTO usage_events VALUES (1, 2, 1.5, 10, 20, 30, 40), (2, 3, 0.5, 1, 1, 0, 0);",
+        )
+        .expect("events");
+        let report = analyze_forks(&conn, None, None, TOP_N);
+        assert_eq!(report["total_cost_usd"], Value::from(2.0));
+        assert_eq!(report["total_token_total"], Value::from(102));
+        assert_eq!(report["sidechain_cost_usd"], Value::from(1.5));
+        assert_eq!(report["abandoned_cost_usd"], Value::from(1.5));
     }
 
     #[test]
@@ -1359,7 +1244,7 @@ mod tests {
         // floor and `abandoned` is empty — `sum([])` is `int` 0 and the wire
         // shows `0`, while the neighbouring cost fields stay floats.
         let conn = fixture_store();
-        let report = analyze_forks(&conn, None, None, TOP_N, &engine());
+        let report = analyze_forks(&conn, None, None, TOP_N);
         let rendered = stax_memory::pyjson::dumps_http(&report);
         assert!(
             rendered.contains(r#""abandoned_cost_usd":0,"#),
@@ -1376,16 +1261,15 @@ mod tests {
     #[test]
     fn an_empty_project_id_slice_scopes_to_nothing_and_none_scopes_to_all() {
         let conn = fixture_store();
-        let engine = engine();
-        let none = analyze_forks(&conn, None, None, TOP_N, &engine);
+        let none = analyze_forks(&conn, None, None, TOP_N);
         assert_eq!(none["total_message_count"], Value::from(3));
-        let empty = analyze_forks(&conn, None, Some(&[]), TOP_N, &engine);
+        let empty = analyze_forks(&conn, None, Some(&[]), TOP_N);
         assert_eq!(empty["total_message_count"], Value::from(0));
         // …and the empty-slice answer is the DEFAULTS report, floats and all.
         assert_eq!(empty["abandoned_cost_usd"], Value::from(0.0));
-        let matched = analyze_forks(&conn, None, Some(&[1]), TOP_N, &engine);
+        let matched = analyze_forks(&conn, None, Some(&[1]), TOP_N);
         assert_eq!(matched["total_message_count"], Value::from(3));
-        let unmatched = analyze_forks(&conn, None, Some(&[99]), TOP_N, &engine);
+        let unmatched = analyze_forks(&conn, None, Some(&[99]), TOP_N);
         assert_eq!(unmatched["total_message_count"], Value::from(0));
     }
 
@@ -1397,7 +1281,7 @@ mod tests {
             Some("2026-07-01T02:00:00+00:00".to_owned()),
             "window",
         );
-        let report = analyze_forks(&conn, Some(&scope), None, TOP_N, &engine());
+        let report = analyze_forks(&conn, Some(&scope), None, TOP_N);
         assert_eq!(report["total_message_count"], Value::from(1));
         assert_eq!(report["sidechain_message_count"], Value::from(1));
         // One message in window means no fork point survives the filter.
@@ -1417,7 +1301,7 @@ mod tests {
             ));
         }
         msgs.push(priced("live", Some("root"), &iso(2, 0), 0.5, 5));
-        let branches = abandoned_branches_for_session(&msgs);
+        let branches = abandoned_branches_for_session("s1", &msgs);
         assert_eq!(branches.len(), 12, "the count is of the FULL list");
         // The cap itself is `analyze_forks`'s slice; check the arithmetic here.
         let capped = usize::try_from(TOP_N.max(0)).expect("positive");
@@ -1438,7 +1322,7 @@ mod tests {
             // …and half a second EARLIER, spelled `Z`, which wins the STRING max.
             msg("d", Some("c"), "2026-07-01T09:00:00Z"),
         ];
-        let out = abandoned_branches_for_session(&msgs);
+        let out = abandoned_branches_for_session("s1", &msgs);
         assert_eq!(out.len(), 1);
         assert_eq!(
             out[0].session_last_ts.as_deref(),

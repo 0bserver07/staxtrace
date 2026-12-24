@@ -36,7 +36,6 @@ export interface Project {
   first_seen: number
   total_size_mb: number
   file_count: number
-  in_cache: boolean
   url_slug: string
   stats?: ProjectStats | null
   // Multi-provider polish (spec.md §6 Step 5). The backend currently merges
@@ -45,6 +44,11 @@ export interface Project {
   // `"claude,codex"`) when a slug appears under multiple providers. Renders
   // as the "unknown" chip when missing.
   provider?: string
+  // Git worktrees of this project have no row of their own. What was spent in
+  // them is not part of `stats`.
+  worktree_count?: number
+  worktree_sessions?: number
+  worktree_cost?: number
 }
 
 export interface ProjectStats {
@@ -53,9 +57,7 @@ export interface ProjectStats {
   total_cache_read: number
   total_cache_write: number
   total_commands: number
-  avg_tokens_per_command: number
   avg_steps_per_command: number
-  compact_summary_count: number
   first_message_date: string | null
   last_message_date: string | null
   total_cost: number
@@ -69,10 +71,6 @@ export interface ProjectsResponse {
   limit?: number
   offset?: number
   has_more: boolean
-  cache_status: {
-    cached_count: number
-    total_projects: number
-  }
 }
 
 export interface SetProjectResponse {
@@ -89,14 +87,15 @@ export interface JsonlFile {
   modified: number
   size: number
   messages?: number
-  user_messages?: number
-  assistant_messages?: number
+  /** What the user typed. */
+  prompts?: number
+  /** Replies of the model, those of sub-agents too. */
+  replies?: number
   input_tokens?: number
   output_tokens?: number
   model?: string | null
   title?: string | null
   tool_calls?: number
-  is_subagent?: boolean
   estimated_cost?: number
   // Multi-provider polish (spec.md §6 Step 5). Source provider — `claude`,
   // `codex`, `cursor`, `cline`, etc. Optional during rollout: when missing,
@@ -110,16 +109,11 @@ export interface JsonlFile {
 }
 
 /**
- * Top-level currency block stamped onto every monetary API response since
- * v0.6.0 (multi-currency PR). The UI reads `code` for labels, `symbol` for
- * inline rendering via `formatCost(usd, currency)`, and `rate_from_usd`
- * for any client-side conversions (rare — backend pre-converts).
+ * The currency block of every response that carries a cost. Costs are in US
+ * dollars, so `rate_from_usd` is 1.
  *
- * `warning` is non-null when the backend had to fall back past the live
- * Frankfurter feed (e.g. 403, offline, or rate-limited). The dashboard
- * surfaces it as a banner so non-USD users aren't shown numbers labelled
- * with the wrong currency without explanation. It self-clears the next
- * time a successful fetch produces a warning-free payload.
+ * `warning` is set when the settings still name another currency. The dashboard
+ * shows it as a banner.
  */
 export interface CurrencyInfo {
   code: string
@@ -141,8 +135,6 @@ export interface JsonlFilesResponse {
 export interface JsonlContentResponse {
   lines: Record<string, unknown>[]
   total_lines: number
-  user_count: number
-  assistant_count: number
   metadata: {
     session_id: string
     file_size: number
@@ -156,7 +148,7 @@ export interface JsonlContentResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Message (from /api/messages and messages_page in /api/dashboard-data)
+// Message (from /api/messages)
 // ---------------------------------------------------------------------------
 
 export interface MessageTokens {
@@ -191,7 +183,7 @@ export interface Message {
 }
 
 // ---------------------------------------------------------------------------
-// Paginated messages returned inside DashboardData
+// Paginated messages (GET /api/messages)
 // ---------------------------------------------------------------------------
 
 export interface MessagesPage {
@@ -210,8 +202,10 @@ export interface MessagesPage {
 
 export interface DashboardData {
   statistics: DashboardStats
-  messages_page: MessagesPage
-  message_count: number
+  /** None of the project's agents is among the chosen ones; no statistics then. */
+  filtered?: boolean
+  /** The agents that worked in the project, whatever the filter. */
+  providers: string[]
   is_reindexing: boolean
   config: {
     messages_initial_load: number
@@ -227,26 +221,27 @@ export interface DashboardData {
 // statistics sub-objects
 // ---------------------------------------------------------------------------
 
+/** What the stored summaries know of a project, so it comes at once. */
 export interface DashboardStats {
   overview: OverviewStats
   tools: ToolStats
   sessions: SessionStats
   daily_stats: Record<string, DailyData>
-  hourly_pattern: HourlyPattern
   errors: ErrorStats
   models: Record<string, ModelData>
   user_interactions: UserInteractionStats
   cache: CacheStats
-  // Analytics expansion — optional during rollout (spec §1)
-  session_costs?: SessionCost[]
-  command_costs?: CommandCost[]
-  tool_costs?: Record<string, ToolCost>
-  token_composition?: TokenComposition
-  outliers?: Outliers
-  retry_signals?: RetrySignal[]
-  session_efficiency?: SessionEfficiency[]
-  error_cost?: ErrorCost
-  trends?: Trends
+}
+
+/**
+ * What only a reading of the project's messages tells (GET /api/stats). On a
+ * large project it takes seconds the first time.
+ */
+export interface ProjectStats {
+  daily_stats: Record<string, FullDailyData>
+  hourly_pattern: HourlyPattern
+  user_interactions: UserInteractionStats & ToolUseStats
+  trends: Trends
 }
 
 export interface OverviewStats {
@@ -258,7 +253,7 @@ export interface OverviewStats {
     start: string
     end: string
   }
-  sessions: number
+  total_sessions: number
   message_types: Record<string, number>
   total_tokens: {
     input: number
@@ -271,15 +266,10 @@ export interface OverviewStats {
 
 export interface ToolStats {
   usage_counts: Record<string, number>
-  error_counts: Record<string, number>
-  error_rates: Record<string, number>
 }
 
 export interface SessionStats {
   count: number
-  average_duration_seconds: number
-  average_messages: number
-  sessions_with_errors: number
 }
 
 export interface DailyModelCost {
@@ -303,6 +293,9 @@ export interface DailyData {
     total: number
     by_model: Record<string, DailyModelCost>
   }
+}
+
+export interface FullDailyData extends DailyData {
   user_commands: number
   interrupted_commands: number
   interruption_rate: number
@@ -323,11 +316,9 @@ export interface HourlyPattern {
 
 export interface ErrorStats {
   total: number
+  /** Share of all messages, 0..1. */
   rate: number
-  by_type: Record<string, number>
   by_category: Record<string, number>
-  error_details: unknown[]
-  assistant_details: unknown[]
 }
 
 export interface ModelData {
@@ -338,38 +329,43 @@ export interface ModelData {
   cache_read_tokens: number
 }
 
-export interface CommandDetail {
-  user_message: string
-  user_message_truncated: string
-  timestamp: string
-  session_id: string
-  tools_used: number
-  tool_names: string[]
-  has_tools: boolean
-  assistant_steps: number
-  model: string
-  is_interruption: boolean
-  followed_by_interruption: boolean
-  estimated_tokens: number
-  search_tools_used: number
-}
-
 export interface UserInteractionStats {
-  real_user_messages: number
   user_commands_analyzed: number
-  commands_requiring_tools: number
-  commands_without_tools: number
-  percentage_requiring_tools: number
+  commands_followed_by_interruption: number
+  /** 0..100 */
+  interruption_rate: number
   total_tools_used: number
-  total_search_tools: number
-  search_tool_percentage: number
   total_assistant_steps: number
   avg_tools_per_command: number
-  avg_tools_when_used: number
   avg_steps_per_command: number
-  avg_tokens_per_command: number
-  percentage_steps_with_tools: number
-  command_details: CommandDetail[]
+}
+
+export interface ToolUseStats {
+  commands_requiring_tools: number
+  /** 0..100 */
+  percentage_requiring_tools: number
+}
+
+/** One prompt and what was done for it (GET /api/commands). */
+export interface CommandRow {
+  interaction_id: string
+  session_id: string
+  timestamp: string
+  /** The first 200 characters. */
+  prompt_preview: string
+  cost: number
+  tokens: Partial<MessageTokens>
+  tools_used: number
+  steps: number
+  models_used: string[]
+  had_error: boolean
+}
+
+export interface CommandsPage {
+  commands: CommandRow[]
+  total: number
+  offset: number
+  limit: number
 }
 
 // §D2: shape of /api/tool-distribution — split off /api/dashboard-data so the
@@ -381,9 +377,7 @@ export interface ToolDistributionResponse {
 export interface CacheStats {
   total_created: number
   total_read: number
-  messages_with_cache_read: number
-  messages_with_cache_created: number
-  assistant_messages: number
+  /** Share of the tokens sent that came from the cache, 0..100. */
   hit_rate: number
   efficiency: number
   tokens_saved: number
@@ -521,35 +515,14 @@ export interface BookmarkListResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Pricing types
-// ---------------------------------------------------------------------------
-
-export interface PricingData {
-  pricing: Record<string, ModelPricing>
-  source: string
-  timestamp: string
-  is_stale: boolean
-}
-
-export interface ModelPricing {
-  input_cost_per_token: number
-  output_cost_per_token: number
-  cache_read_cost_per_token?: number
-  cache_creation_cost_per_token?: number
-}
-
-// ---------------------------------------------------------------------------
 // v0.6.0 follow-up surfaces — Compare, Yield, Plan, Optimize, Context-budget.
-// These shapes mirror the Python dataclasses returned by the matching routes
-// (`stackunderflow/routes/{compare,yield_route,plan,optimize,context_budget}.py`).
 // Keep them in lockstep with the route response bodies; missing/optional
 // fields are noted inline.
 // ---------------------------------------------------------------------------
 
 /**
- * Per-model row from `GET /api/compare`.
- * Source: `services/compare.py::ModelStats` (frozen dataclass, all fields
- * required). `total_cost` is the column the API sorts by, descending.
+ * Per-model row from `GET /api/compare`, sorted by `total_cost` descending.
+ * `one_shot_pct` and `cache_hit_rate` are fractions, 0..1.
  */
 export interface ModelStats {
   model: string
@@ -557,7 +530,9 @@ export interface ModelStats {
   sessions: number
   calls: number
   one_shot_pct: number
-  retry_rate: number
+  /** Replies in the sessions this was the main model of, per session. */
+  calls_per_session: number
+  /** Share of the tokens sent that came from the cache. */
   cache_hit_rate: number
   cost_per_call: number
   cost_per_session: number
@@ -973,29 +948,27 @@ export interface ContextBudget {
 }
 
 // ---------------------------------------------------------------------------
-// Wave 4F — ETL pipeline status (powering the dashboard header badge + the
-// Settings backfill section). Mirrors the response body of `GET /api/etl/status`
-// shipped by Wave 4C.
+// GET /api/etl/status: is everything read, and is somebody reading?
 //
-// Health states:
-//   - live    → caught up; dashboard data reflects the latest events
-//   - syncing → watcher is actively chewing through a backlog
-//   - stale   → no refresh in a while (likely watcher down or no events)
-//   - error   → ETL is in a failure state; user must investigate
-//
-// The badge polls this endpoint every 10s. When the route is missing (Wave 4C
-// hasn't merged), the fetcher surfaces a 404 and the badge renders a disabled
-// "ETL pipeline not ready" state rather than crashing the dashboard.
+//   - live    → every session is in, and new ones are read as they are written
+//   - syncing → sessions are being read, or totals corrected
+//   - stale   → nobody reads new sessions
+//   - error   → the last backfill failed
 // ---------------------------------------------------------------------------
 
 export type EtlHealth = 'live' | 'syncing' | 'stale' | 'error'
 
 export interface EtlWatcherStatus {
-  enabled: boolean
   running: boolean
+  doing: 'reading' | 'correcting' | 'watching' | null
+  // How many of the logs have been looked at, while `doing` is 'reading'.
+  files_read: number | null
+  files: number | null
+  // When the summaries last gained something.
   last_refresh_ts: string | null
   seconds_since_refresh: number | null
-  events_in_last_cycle: number | null
+  // The process that reads.
+  lock_held_by: number | null
 }
 
 export interface EtlMartStatus {
@@ -1011,9 +984,7 @@ export interface EtlEventsStatus {
   by_cost_source: Record<string, number>
 }
 
-// Live backfill job — populated by the route module's process-local
-// slot from `stackunderflow.etl.backfill_jobs` while a POST /api/etl/backfill
-// run is in flight, and `null` otherwise.
+// The run that a POST /api/etl/backfill started, while it is under way.
 export interface EtlBackfillJob {
   job_id: string
   started_at: string
@@ -1056,7 +1027,8 @@ export interface EtlStatusResponse {
   marts: Record<string, EtlMartStatus>
   events: EtlEventsStatus
   coverage?: EtlCoverageStatus
-  lag_seconds: number
+  // Events some summary doesn't have yet.
+  events_behind: number
   health: EtlHealth
   current_job: EtlBackfillJob | null
   last_job: EtlCompletedJob | null
@@ -1071,20 +1043,17 @@ export interface EtlBackfillResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Agent-teams — Claude Code parallel-agent topology surface.
-// Mirrors the response bodies of /api/agent-teams/*. Since the v013
-// migration the team graph is materialised at ingest time, so the member
-// objects also carry `spawn_prompt` / `agent_role` and the graph carries
-// the team `description` (all null on stores whose ~/.claude/teams/
-// artefacts haven't been ingested — the backend falls back to a
-// heuristic there). See .notes/specs/09-multi-agent-fs-recognition.md.
+// The agents a session worked with: /api/agent-teams/*.
 // ---------------------------------------------------------------------------
 
 export interface AgentTeamSummary {
   session_id: string
   project_slug: string
   project_display_name: string
+  /** The team the session led; null when it only started sub-agents. */
   team_name: string | null
+  /** How the session began. */
+  title: string | null
   first_ts: string | null
   last_ts: string | null
   agent_count: number
@@ -1094,9 +1063,12 @@ export interface AgentTeamSummary {
 }
 
 export interface AgentTeamMember {
+  /** The id of the call that started it when no log of it is stored. */
   session_id: string
   agent_id: string | null
-  agent_name: string | null
+  agent_name: string
+  /** The kind of sub-agent that was asked for, such as `Explore`. */
+  agent_type: string | null
   is_lead: boolean
   parent_session_id: string | null
   message_count: number
@@ -1104,10 +1076,11 @@ export interface AgentTeamMember {
   last_ts: string | null
   first_user_prompt: string | null
   model: string | null
+  /** What its own replies cost, without those of the agents it started. */
   cost_usd: number
-  // v013 materialised extras (null/absent on un-materialised stores).
-  spawn_prompt?: string | null
-  agent_role?: 'lead' | 'subagent' | null
+  /** What it was told to do. */
+  spawn_prompt: string | null
+  agent_role: 'lead' | 'teammate' | 'subagent'
 }
 
 export interface AgentTeamGraph {
@@ -1300,11 +1273,8 @@ export interface LiveWatermarks {
   tool_call_id: number
 }
 
-/** "running" mirrors the etl/status assembler: true / false / "unknown". */
-export type LiveWatcherRunning = boolean | 'unknown'
-
 export interface LiveWatcherStatus {
-  running: LiveWatcherRunning
+  running: boolean
 }
 
 export interface LiveStatsResponse {

@@ -32,16 +32,20 @@
 //! `build_enriched_dataset`'s keep their `ORDER BY m.timestamp` exactly as
 //! Python wrote them.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
 
 use stax_adapters::claude::is_request_copy;
+use stax_core::prompt::is_typed;
 
 use super::classifier::{INTERRUPT_API, INTERRUPT_PREFIX, RawEntry, TaggedEntry, tag_one};
 use super::pytext::{py_char_prefix, py_lstrip, py_str, py_strip, py_truthy};
 use super::sha256;
+use crate::pricing::{CostBreakdown, PricingEngine, Tokens};
+use crate::replies::kept_for_an_hour;
 
 /// How much of each entry to keep. Each level keeps what the one before it does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +86,9 @@ pub struct TokenBag {
     pub cache_creation: i64,
     /// `usage.cache_read_input_tokens`.
     pub cache_read: i64,
+    /// The part of `cache_creation` that stays for an hour. Not in
+    /// [`TokenBag::to_json`]: it only has a price of its own.
+    pub cache_creation_1h: i64,
     /// The attribution-only reasoning subset of `output`, present only when a
     /// contributing record carried a separable count.
     pub reasoning: Option<i64>,
@@ -97,6 +104,7 @@ impl TokenBag {
             output,
             cache_creation,
             cache_read,
+            cache_creation_1h: 0,
             reasoning: None,
         }
     }
@@ -111,6 +119,7 @@ impl TokenBag {
         self.output += other.output;
         self.cache_creation += other.cache_creation;
         self.cache_read += other.cache_read;
+        self.cache_creation_1h += other.cache_creation_1h;
         // A key once present in a Counter stays present, so `reasoning` is
         // `Some` if EITHER side had it.
         if self.reasoning.is_some() || other.reasoning.is_some() {
@@ -136,20 +145,16 @@ impl TokenBag {
         Value::Object(map)
     }
 
-    /// The canonical token shape `compute_cost` prices.
-    ///
-    /// `reasoning` is deliberately not passed through: Python hands the whole
-    /// `tokens` dict to `compute_cost`, and no pricer reads a key called
-    /// `reasoning` (the OpenAI normalizer looks for `reasoning_output_tokens`,
-    /// a different key on a different shape), so the value cannot move a dollar.
+    /// The counts that are billed; `reasoning` is a part of `output`.
     #[must_use]
-    pub fn raw(self) -> crate::pricing::RawTokens {
-        crate::pricing::RawTokens::canonical(
+    pub fn billed(self) -> Tokens {
+        Tokens::new(
             self.input,
             self.output,
             self.cache_creation,
             self.cache_read,
         )
+        .with_1h(self.cache_creation_1h)
     }
 }
 
@@ -216,6 +221,8 @@ impl ToolRef {
 pub struct Record {
     /// `te.session_id`.
     pub session_id: Arc<str>,
+    /// The sub-agent of the session that wrote the line, if it was one.
+    pub agent: Option<Arc<str>>,
     /// `te.kind`.
     pub kind: &'static str,
     /// `raw.get("timestamp", "")`.
@@ -235,7 +242,7 @@ pub struct Record {
     /// marker opens it.
     pub content_is_interrupt: bool,
     /// `content.strip() == INTERRUPT_API` over the FULL text — an aborted-request
-    /// turn, which `_next_is_interrupt` looks for after a command.
+    /// turn. See [`Record::cuts_short`].
     pub content_is_api_abort: bool,
     /// The FULL text opens, after white space, with `Error` or `failed`.
     pub content_opens_with_error: bool,
@@ -254,14 +261,14 @@ pub struct Record {
     pub is_interruption: bool,
     /// `_has_result_block(msg)`.
     pub has_tool_result: bool,
+    /// Of a line in the user's name: the user wrote what it says.
+    pub typed: bool,
     /// The fields only the message list prints, on [`Detail::Full`] builds.
     pub wire: Option<Box<Wire>>,
     /// `te.provider`.
     pub provider: Arc<str>,
     /// `_speed_from(msg)` — `"fast"` or `"standard"`.
     pub speed: &'static str,
-    /// Whether `tokens["cache_read"]` is truthy — the `cache.hit_rate` numerator.
-    pub cache_read_truthy: bool,
     /// Python's `rec.model and rec.model != "N/A"`, precomputed.
     pub model_named: bool,
     /// `messages.id`, or 0 for an entry that did not come from the store.
@@ -269,6 +276,11 @@ pub struct Record {
     /// Where SQLite sorts the row's own `timestamp` column: NULL (0) before
     /// empty (1) before a time (2). See [`Builder::finish_in_time_order`].
     time_rank: u8,
+    /// The time of the reply's last line, if it was logged on several.
+    last_line: Option<Box<str>>,
+    /// A further line of a reply that has its own record. Only
+    /// [`Detail::Full`] has those.
+    pub further: bool,
 }
 
 /// The parts of a log line that identify it, passed through to the message list
@@ -289,11 +301,30 @@ pub struct Wire {
 }
 
 impl Record {
-    /// A turn the user typed, which starts an interaction: kind `user`, and not
-    /// a tool's result reported back in the user's name.
+    /// A turn the user typed, which starts an interaction. The other lines in the
+    /// user's name are a tool's result, the agent's note that it was stopped, or
+    /// text that the agent, a hook or another agent wrote.
     #[must_use]
     pub fn is_prompt(&self) -> bool {
-        self.kind == "user" && !self.has_tool_result
+        self.typed && self.kind == "user" && !self.content_is_interrupt
+    }
+
+    /// It says that the reply to the session's last prompt was cut short: the
+    /// agent's note in the user's name, or a request to the model that was aborted.
+    /// What a sub-agent asked for can be, with the session going on.
+    #[must_use]
+    pub fn cuts_short(&self) -> bool {
+        match self.kind {
+            "user" => self.content_is_interrupt && !self.has_tool_result,
+            "assistant" => self.content_is_api_abort && self.agent.is_none(),
+            _ => false,
+        }
+    }
+
+    /// The order of what each agent of a session did, one after the other.
+    #[must_use]
+    pub fn by_agent(&self, other: &Self) -> std::cmp::Ordering {
+        (&self.agent, &self.timestamp).cmp(&(&other.agent, &other.timestamp))
     }
 
     /// Whether the row's own `timestamp` column held a time.
@@ -302,17 +333,65 @@ impl Record {
         self.time_rank == 2
     }
 
-    /// The `(model, speed)` tuple every cost collector groups on, as a key.
-    ///
-    /// Only meaningful when [`Record::model_named`]; the collectors all check
-    /// that first.
+    /// When the last line of it was logged.
     #[must_use]
-    pub fn model_speed_key(&self) -> String {
-        format!(
-            "{}\u{0}{}",
-            super::aggregator::py_dict_key(&self.model),
-            self.speed
-        )
+    pub fn ended(&self) -> &str {
+        self.last_line.as_deref().unwrap_or(&self.timestamp)
+    }
+
+    /// What `ORDER BY timestamp` sorts the row by. Only a row with a time of its
+    /// own is ordered by it: for the others, [`Record::timestamp`] came from the
+    /// payload.
+    fn time_key(&self) -> (u8, &str) {
+        let time = if self.is_timed() { &self.timestamp } else { "" };
+        (self.time_rank, time)
+    }
+
+    /// Take in a further line of the same reply, which is there from its earliest
+    /// line to its latest.
+    fn absorb(&mut self, mut line: Self) {
+        if line.time_key() < self.time_key() {
+            std::mem::swap(&mut self.timestamp, &mut line.timestamp);
+            self.time_rank = line.time_rank;
+        }
+        if *line.timestamp > *self.ended() {
+            self.last_line = Some(line.timestamp.into());
+        }
+        self.tokens.add(&line.tokens);
+        self.tools.extend(line.tools);
+        self.is_error |= line.is_error;
+        self.error_category = self.error_category.take().or(line.error_category);
+        self.is_interruption |= line.is_interruption;
+        self.content_is_interrupt |= line.content_is_interrupt;
+        self.content_is_api_abort |= line.content_is_api_abort;
+        self.content_opens_with_error |= line.content_opens_with_error;
+        if line.model_named && !self.model_named {
+            self.model_named = true;
+            self.model = line.model;
+        }
+    }
+
+    /// A reply of a model the log names. Nothing else costs anything.
+    #[must_use]
+    pub fn is_reply(&self) -> bool {
+        self.kind == "assistant" && self.model_named
+    }
+
+    /// What the record cost, at its model's price on its day. It is one request.
+    #[must_use]
+    pub fn cost(&self, engine: &PricingEngine) -> CostBreakdown {
+        self.cost_of(engine, &self.tokens.billed())
+    }
+
+    /// What `tokens` would have cost in this record's place.
+    #[must_use]
+    pub fn cost_of(&self, engine: &PricingEngine, tokens: &Tokens) -> CostBreakdown {
+        match self.model.as_str() {
+            Some(model) if self.is_reply() => {
+                engine.request_cost(tokens, model, self.speed, &self.timestamp)
+            }
+            _ => CostBreakdown::default(),
+        }
     }
 }
 
@@ -347,14 +426,14 @@ pub struct Interaction {
     pub model: Value,
     /// `len(tools_used)` after dedup.
     pub tool_count: usize,
-    /// `len(responses)`.
+    /// How many replies `responses` are.
     pub assistant_steps: usize,
     /// Never set by the builder — Python's field defaults to `False` and
     /// nothing assigns it. Carried so the shape is not silently narrower.
     pub is_continuation: bool,
     /// Accumulated `tools_used`, deduplicated by step 4.
     pub tools_used: Vec<ToolRef>,
-    /// `any(t.get("name") == "Task" for t in deduped)`.
+    /// Whether a sub-agent was started: `Agent`, once called `Task`.
     pub has_task_tool: bool,
 }
 
@@ -411,10 +490,18 @@ pub fn build_with<I: IntoIterator<Item = TaggedEntry>>(
 /// Builds a dataset one entry at a time. Each payload is reduced to its record
 /// and dropped before the next is read, so a project never sits in memory as
 /// parsed JSON.
+///
+/// Claude Code logs a reply on a line for each thing in it: what it thought,
+/// what it said, every tool it called. They are one record here, in the place
+/// of the first. Only [`Detail::Full`], which is there to show what was logged,
+/// keeps the lines apart.
 pub struct Builder {
     detail: Detail,
     records: Vec<Record>,
     names: HashSet<Arc<str>>,
+    by_line: bool,
+    /// Where the record of each reply is, by its session and id.
+    replies: HashMap<(Arc<str>, String), usize>,
 }
 
 impl Builder {
@@ -431,7 +518,15 @@ impl Builder {
             detail,
             records: Vec::with_capacity(records),
             names: HashSet::new(),
+            by_line: detail == Detail::Full,
+            replies: HashMap::new(),
         }
+    }
+
+    /// Keep the lines of a reply apart whatever the detail.
+    pub(super) fn line_by_line(mut self) -> Self {
+        self.by_line = true;
+        self
     }
 
     /// Classify an entry and keep its record. A copy of a request that an
@@ -460,8 +555,25 @@ impl Builder {
     fn push_tagged(&mut self, entry: TaggedEntry) {
         let session_id = self.shared(&entry.session_id);
         let provider = self.shared(&entry.provider);
-        self.records
-            .push(parse_entry(entry, self.detail, session_id, provider));
+        let agent = sub_agent(&entry.payload).map(|id| self.shared(id));
+        let reply = (entry.kind == "assistant")
+            .then(|| entry.payload.pointer("/message/id"))
+            .flatten()
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let mut record = parse_entry(entry, self.detail, Arc::clone(&session_id), provider);
+        record.agent = agent;
+        if let Some(reply) = reply {
+            match self.replies.entry((session_id, reply)) {
+                Entry::Vacant(new) => {
+                    new.insert(self.records.len());
+                }
+                Entry::Occupied(_) if self.by_line => record.further = true,
+                Entry::Occupied(first) => return self.records[*first.get()].absorb(record),
+            }
+        }
+        self.records.push(record);
     }
 
     fn shared(&mut self, text: &str) -> Arc<str> {
@@ -487,23 +599,15 @@ impl Builder {
     }
 
     /// The records alone, as [`Builder::finish_in_time_order`] orders them.
-    pub(super) fn in_time_order(mut self) -> Vec<Record> {
-        // Only a row with a time of its own (rank 2) is ordered by it: for the
-        // others `Record::timestamp` came from the payload.
-        fn key(r: &Record) -> (u8, &str) {
-            (
-                r.time_rank,
-                if r.time_rank == 2 { &r.timestamp } else { "" },
-            )
-        }
-        self.records.sort_by(|a, b| key(a).cmp(&key(b)));
+    pub(crate) fn in_time_order(mut self) -> Vec<Record> {
+        self.records.sort_by(|a, b| a.time_key().cmp(&b.time_key()));
         self.records
     }
 }
 
 /// The dataset of records that are already in order.
 pub(crate) fn assemble(records: Vec<Record>) -> EnrichedDataset {
-    let interactions = deduplicate(group(&records));
+    let interactions = deduplicate(group(&records), &records);
     EnrichedDataset {
         records,
         interactions,
@@ -511,25 +615,22 @@ pub(crate) fn assemble(records: Vec<Record>) -> EnrichedDataset {
 }
 
 /// Step 2, `group_interactions`: each prompt with the replies and tool results
-/// that follow it. Two prompts with the same time and text are still two here.
+/// that follow it in its session, those of sub-agents included. Two prompts with
+/// the same time and text are still two here.
 pub(super) fn group(records: &[Record]) -> Vec<Interaction> {
     let mut order: Vec<usize> = (0..records.len()).collect();
     // Python: `sorted(self.records, key=lambda r: r.timestamp or "")`, stable.
     order.sort_by(|&a, &b| records[a].timestamp.cmp(&records[b].timestamp));
 
     let mut interactions: Vec<Interaction> = Vec::new();
-    let mut active: Option<Interaction> = None;
-    for &i in &order {
+    // Where the last one of each session is. Several sessions can run at once.
+    let mut active: HashMap<&str, usize> = HashMap::new();
+    for i in order {
         let rec = &records[i];
-        if rec.kind == "summary" || rec.kind == "compact_summary" || rec.kind == "task" {
-            continue;
-        }
         if rec.is_prompt() {
-            if let Some(prev) = active.take() {
-                interactions.push(prev);
-            }
+            active.insert(&rec.session_id, interactions.len());
             let key = interaction_key(rec);
-            active = Some(Interaction {
+            interactions.push(Interaction {
                 interaction_id: sha256::hexdigest(key.as_bytes())[..16].to_string(),
                 key,
                 command: i,
@@ -547,28 +648,28 @@ pub(super) fn group(records: &[Record]) -> Vec<Interaction> {
             });
             continue;
         }
-        let Some(act) = active.as_mut() else { continue };
+        let Some(&at) = active.get(&*rec.session_id) else {
+            continue;
+        };
+        let act = &mut interactions[at];
         if rec.kind == "assistant" {
             act.responses.push(i);
-            if rec.model_named {
+            if rec.model_named && (rec.agent.is_none() || act.model.as_str() == Some("N/A")) {
                 act.model = rec.model.clone();
             }
             act.tools_used.extend(rec.tools.iter().cloned());
-            if !rec.timestamp.is_empty() && rec.timestamp > act.end_time {
-                act.end_time = rec.timestamp.clone();
+            if *rec.ended() > *act.end_time {
+                act.end_time = rec.ended().to_owned();
             }
         } else if rec.has_tool_result {
             act.tool_results.push(i);
         }
     }
-    if let Some(last) = active.take() {
-        interactions.push(last);
-    }
     interactions
 }
 
 /// Steps 3 and 4: one interaction per key, its tools counted once each.
-fn deduplicate(interactions: Vec<Interaction>) -> Vec<Interaction> {
+fn deduplicate(interactions: Vec<Interaction>, records: &[Record]) -> Vec<Interaction> {
     // step 3 — deduplicate_interactions (insertion-ordered, first-wins on ties)
     let mut keys: Vec<String> = Vec::new();
     let mut best: std::collections::HashMap<String, Interaction> = std::collections::HashMap::new();
@@ -607,11 +708,15 @@ fn deduplicate(interactions: Vec<Interaction>) -> Vec<Interaction> {
             deduped.push(t);
         }
         ix.tool_count = deduped.len();
-        ix.assistant_steps = ix.responses.len();
+        ix.assistant_steps = ix
+            .responses
+            .iter()
+            .filter(|&&i| !records[i].further)
+            .count();
         ix.has_task_tool = deduped.iter().any(|t| {
             t.block
                 .as_ref()
-                .is_some_and(|b| b.name.as_str() == Some("Task"))
+                .is_some_and(|b| matches!(b.name.as_str(), Some("Task" | "Agent")))
         });
         ix.tools_used = deduped;
     }
@@ -680,7 +785,8 @@ fn parse_entry(
     };
     let has_tool_result = has_result_block(msg);
     let kind = kind_name(&te.kind);
-    let prompt = kind == "user" && !has_tool_result;
+    let typed = kind == "user" && !has_tool_result && is_typed(&raw, &content);
+    let prompt = typed && !content_is_interrupt;
     let content = match detail {
         Detail::Full => content,
         _ if !prompt => String::new(),
@@ -722,6 +828,7 @@ fn parse_entry(
 
     Record {
         session_id,
+        agent: None,
         kind,
         timestamp,
         model,
@@ -729,7 +836,6 @@ fn parse_entry(
         content_is_interrupt,
         content_is_api_abort,
         content_opens_with_error,
-        cache_read_truthy: tokens.cache_read != 0,
         tokens,
         tools,
         is_error: te.is_error,
@@ -737,12 +843,15 @@ fn parse_entry(
         failed_tool_ids,
         is_interruption: te.is_interruption,
         has_tool_result,
+        typed,
         wire,
         provider,
         speed,
         model_named,
         row_id: 0,
         time_rank: 2,
+        last_line: None,
+        further: false,
     }
 }
 
@@ -758,7 +867,7 @@ fn parse_entry(
 /// [`non_integer_token_count`], which the parity binary reports so the
 /// assumption is a measurement rather than a hope.
 fn usage_from(msg: Option<&serde_json::Map<String, Value>>) -> TokenBag {
-    let Some(usage) = msg.and_then(|m| m.get("usage")).and_then(Value::as_object) else {
+    let Some(usage) = msg.and_then(|m| m.get("usage")).filter(|u| u.is_object()) else {
         return TokenBag::quad(0, 0, 0, 0);
     };
     let field = |key: &str| -> i64 {
@@ -768,12 +877,15 @@ fn usage_from(msg: Option<&serde_json::Map<String, Value>>) -> TokenBag {
             _ => 0,
         }
     };
-    TokenBag::quad(
-        field("input_tokens"),
-        field("output_tokens"),
-        field("cache_creation_input_tokens"),
-        field("cache_read_input_tokens"),
-    )
+    TokenBag {
+        cache_creation_1h: kept_for_an_hour(usage),
+        ..TokenBag::quad(
+            field("input_tokens"),
+            field("output_tokens"),
+            field("cache_creation_input_tokens"),
+            field("cache_read_input_tokens"),
+        )
+    }
 }
 
 /// How many non-integer token values have been seen this process. See
@@ -828,15 +940,21 @@ fn reasoning_from(raw: &Value, msg: Option<&serde_json::Map<String, Value>>) -> 
     0
 }
 
-/// `enricher._speed_from`.
+/// The reply's `usage.speed`, as the Claude adapter reads it.
 fn speed_from(msg: Option<&serde_json::Map<String, Value>>) -> &'static str {
-    let priority = msg
+    let fast = msg
         .and_then(|m| m.get("usage"))
         .and_then(Value::as_object)
-        .and_then(|u| u.get("service_tier"))
+        .and_then(|u| u.get("speed"))
         .and_then(Value::as_str)
-        == Some("priority");
-    if priority { "fast" } else { "standard" }
+        == Some("fast");
+    if fast { "fast" } else { "standard" }
+}
+
+/// The sub-agent whose log a line is from.
+fn sub_agent(line: &Value) -> Option<&str> {
+    let aside = line.get("isSidechain").is_some_and(py_truthy);
+    line.get("agentId").filter(|_| aside)?.as_str()
 }
 
 /// `determine_kind`'s answer as one of its five names.
@@ -1052,6 +1170,74 @@ mod tests {
     }
 
     #[test]
+    fn the_lines_of_a_reply_are_one_record() {
+        let line = |reply: &str, time: &str, output: i64, block: Value| {
+            entry(json!({"type": "assistant", "timestamp": time, "message": {
+                "id": reply, "role": "assistant", "content": [block],
+                "usage": {"output_tokens": output}}}))
+        };
+        let logged = || {
+            tag(vec![
+                entry(json!({"type": "human", "timestamp": "t1", "message": {"content": "ask"}})),
+                line("a", "t2", 5, json!({"type": "text", "text": "on it"})),
+                line(
+                    "a",
+                    "t3",
+                    2,
+                    json!({"type": "tool_use", "id": "x", "name": "Read"}),
+                ),
+                // The first call is answered before the last is logged.
+                entry(
+                    json!({"type": "human", "timestamp": "t4", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "x", "content": "out"}]}}),
+                ),
+                line(
+                    "a",
+                    "t5",
+                    1,
+                    json!({"type": "tool_use", "id": "y", "name": "Edit"}),
+                ),
+                line("b", "t6", 9, json!({"type": "text", "text": "done"})),
+            ])
+        };
+        for detail in [Detail::Lean, Detail::Stats] {
+            let ds = build_with(logged(), detail);
+            let output: Vec<i64> = ds.records.iter().map(|r| r.tokens.output).collect();
+            assert_eq!(output, [0, 8, 0, 9], "{detail:?}");
+            let reply = &ds.records[1];
+            assert_eq!((&*reply.timestamp, reply.ended()), ("t2", "t5"));
+            assert_eq!(reply.tools.len(), 2);
+            let ix = &ds.interactions[0];
+            assert_eq!((ix.assistant_steps, ix.tool_count), (2, 2));
+            assert_eq!(ix.responses, [1, 3]);
+        }
+
+        let ds = build_with(logged(), Detail::Full);
+        let further: Vec<bool> = ds.records.iter().map(|r| r.further).collect();
+        assert_eq!(further, [false, false, true, false, true, false]);
+        let ix = &ds.interactions[0];
+        assert_eq!((ix.assistant_steps, ix.tool_count), (2, 2));
+        assert_eq!(ix.responses.len(), 4, "every line is there to show");
+    }
+
+    #[test]
+    fn a_reply_that_two_sessions_have_is_a_record_in_each() {
+        let line = |session: &str, time: &str| RawEntry {
+            session_id: session.into(),
+            ..entry(json!({"type": "assistant", "timestamp": time,
+                           "message": {"id": "a", "content": "hi"}}))
+        };
+        let ds = build(tag(vec![
+            line("s", "t1"),
+            line("a-fork-of-s", "t1"),
+            line("s", "t2"),
+            line("a-fork-of-s", "t2"),
+        ]));
+        let sessions: Vec<&str> = ds.records.iter().map(|r| &*r.session_id).collect();
+        assert_eq!(sessions, ["s", "a-fork-of-s"]);
+    }
+
+    #[test]
     fn tool_result_turns_do_not_start_an_interaction() {
         let tagged = tag(vec![
             entry(json!({"type": "human", "timestamp": "t1", "message": {"content": "ask"}})),
@@ -1063,6 +1249,22 @@ mod tests {
         assert_eq!(ds.interactions.len(), 1);
         assert_eq!(ds.interactions[0].responses.len(), 1);
         assert_eq!(ds.interactions[0].tool_results, vec![1]);
+    }
+
+    #[test]
+    fn what_follows_the_note_that_it_was_stopped_is_still_for_the_prompt_before() {
+        let ds = build(tag(vec![
+            entry(json!({"type": "human", "timestamp": "t1", "message": {"content": "ask"}})),
+            entry(json!({"type": "human", "timestamp": "t2", "message": {
+                "content": "[Request interrupted by user]"}})),
+            entry(
+                json!({"type": "human", "timestamp": "t3", "isMeta": true, "message": {
+                "content": "Continue."}}),
+            ),
+            entry(json!({"type": "assistant", "timestamp": "t4", "message": {"content": "late"}})),
+        ]));
+        assert_eq!(ds.interactions.len(), 1);
+        assert_eq!(ds.interactions[0].responses, [3]);
     }
 
     #[test]
@@ -1122,20 +1324,6 @@ mod tests {
         ]);
         let ds = build(tagged);
         assert_eq!(ds.interactions[0].tool_count, 3);
-    }
-
-    #[test]
-    fn cache_read_truthiness_follows_the_wire_value() {
-        let mk = |usage: Value| {
-            let ds = build(tag(vec![entry(
-                json!({"type": "assistant", "message": {"usage": usage}}),
-            )]));
-            ds.records[0].cache_read_truthy
-        };
-        assert!(mk(json!({"cache_read_input_tokens": 12})));
-        assert!(!mk(json!({"cache_read_input_tokens": 0})));
-        assert!(!mk(json!({"cache_read_input_tokens": null})));
-        assert!(!mk(json!({})));
     }
 
     #[test]
@@ -1260,16 +1448,17 @@ mod tests {
     }
 
     #[test]
-    fn speed_is_fast_only_for_the_priority_tier() {
-        let mk = |tier: Value| {
+    fn speed_is_fast_only_in_fast_mode() {
+        let mk = |usage: Value| {
             let ds = build(tag(vec![entry(
-                json!({"type": "assistant", "message": {"usage": {"service_tier": tier}}}),
+                json!({"type": "assistant", "message": {"usage": usage}}),
             )]));
             ds.records[0].speed
         };
-        assert_eq!(mk(json!("priority")), "fast");
-        assert_eq!(mk(json!("standard")), "standard");
-        assert_eq!(mk(Value::Null), "standard");
+        assert_eq!(mk(json!({"speed": "fast"})), "fast");
+        assert_eq!(mk(json!({"speed": "standard"})), "standard");
+        assert_eq!(mk(json!({"speed": null})), "standard");
+        assert_eq!(mk(json!({"service_tier": "priority"})), "standard");
     }
 
     #[test]

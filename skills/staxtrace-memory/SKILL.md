@@ -46,15 +46,12 @@ Narrowing flags on every command: `--since 30d` (tighten the window), `--limit N
 (cap results), `--project <slug>` (scope). `--project` defaults to the current
 directory's project, so inside a repo these Just Work.
 
-`stax` is the short command. The long form `stax memory …` is identical
-and works anywhere `stax` is not on PATH.
-
 ## Prefer text output; `--json` is for scripts only
 
 Run these commands **without** `--json`. The default text output is compact and
 readable — meant to be scanned by you, the agent. **JSON output is large and can
 consume the context window**: it is the stable, token-bounded envelope
-(`schema: stackunderflow.memory/1`) for a *script or hook* that parses the result
+(`schema: staxtrace.memory/1`) for a *script or hook* that parses the result
 programmatically, not for splicing into a conversation. Reach for `--json` only
 when something downstream actually parses the output.
 
@@ -75,6 +72,6 @@ that basis."
 - **Do not paste secrets or large payloads.** Surface the short excerpt you need;
   do not dump raw session logs, tokens, keys, or large result blobs into the
   conversation.
-- **The store is private and local.** `~/.stackunderflow` is this machine's local
+- **The store is private and local.** `~/.staxtrace` is this machine's local
   index. Every `stax memory` query is read-only and nothing leaves the machine —
   do not write to it and do not exfiltrate its contents.

@@ -3,7 +3,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { formatModelName } from '../../src/services/format.ts'
+import { counted, formatModelName } from '../../src/services/format.ts'
 
 // ---------------------------------------------------------------------------
 // Each row in the v0.6.1+ spec table for `formatModelName()`.
@@ -42,9 +42,9 @@ const cases: Array<[input: string, expected: string]> = [
   ['glm-5', 'GLM 5'],
   ['glm-5.1', 'GLM 5.1'],
 
-  // Defensive passthroughs — never throw, never invent.
+  // Names of no known family.
   ['<synthetic>', '<synthetic>'],
-  ['something-unknown-xyz', 'something-unknown-xyz'],
+  ['something-unknown-xyz', 'Something Unknown Xyz'],
 ]
 
 for (const [input, expected] of cases) {
@@ -71,4 +71,10 @@ test('idempotent on already-pretty output (no double-format hazard)', () => {
 test('cursor fast and unknown composer numbers', () => {
   assert.equal(formatModelName('cursor-fast'), 'Cursor Fast')
   assert.equal(formatModelName('composer-2'), 'Composer 2')
+})
+
+test('one of a thing is singular', () => {
+  assert.equal(counted(1, 'session'), '1 session')
+  assert.equal(counted(0, 'session'), '0 sessions')
+  assert.equal(counted(1200, 'session'), '1.2k sessions')
 })

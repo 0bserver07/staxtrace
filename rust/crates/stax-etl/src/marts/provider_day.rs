@@ -34,7 +34,7 @@ impl MartBuilder for ProviderDayMartBuilder {
             SELECT
                 day, provider,
                 SUM(cost_usd),
-                COUNT(*),
+                SUM(calls),
                 COUNT(DISTINCT session_id),
                 COUNT(DISTINCT project_id)
             FROM usage_events

@@ -74,8 +74,9 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
-use stax_adapters::pyval;
+use stax_adapters::pyval::{self, slug_for_path};
 use stax_core::queries::{pyjson, pytime};
+use stax_core::subagent::LISTED;
 
 use crate::marts::json as pyloads;
 
@@ -235,17 +236,6 @@ fn epoch_ms_to_iso(value: Option<&Value>) -> String {
     )]
     let seconds = ms as f64 / 1000.0;
     pyval::epoch_seconds_to_iso(seconds).unwrap_or_default()
-}
-
-/// Claude Code's project-directory slug for an absolute *path*.
-///
-/// `re.sub(r"[^A-Za-z0-9]", "-", path or "")` — per *code point*, so a non-ASCII
-/// character is one dash and not one dash per UTF-8 byte.
-#[must_use]
-pub fn slug_for_path(path: &str) -> String {
-    path.chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
-        .collect()
 }
 
 /// `"worker-1@my-team"` → `"worker-1"`; a non-suffixed id passes through.
@@ -1208,7 +1198,10 @@ fn build_hints_for_projects(
         return Ok(Vec::new());
     }
     let placeholders = vec!["?"; project_ids.len()].join(",");
-    let sql = format!("SELECT id, session_id FROM sessions WHERE project_id IN ({placeholders})");
+    // A sub-agent is in the team of the session that started it, if any.
+    let sql = format!(
+        "SELECT id, session_id FROM sessions s WHERE project_id IN ({placeholders}) AND {LISTED}"
+    );
     let params: Vec<i64> = project_ids.iter().copied().collect();
     let mut stmt = conn.prepare(&sql)?;
     let sessions: Vec<(i64, String)> = stmt
@@ -1221,9 +1214,10 @@ fn build_hints_for_projects(
     for (session_fk, session_id) in sessions {
         let first: Option<String> = conn
             .query_row(
-                "SELECT raw_json, parent_uuid FROM messages WHERE session_fk = ? ORDER BY seq LIMIT 1",
+                // `seq` is read so that SQLite can stop at the first row.
+                "SELECT seq, raw_json FROM messages WHERE session_fk = ? ORDER BY seq LIMIT 1",
                 [session_fk],
-                |row| row.get(0),
+                |row| row.get(1),
             )
             .optional()?
             .flatten();
@@ -1570,17 +1564,6 @@ mod tests {
     }
 
     // ── slugs, suffixes, epochs ──────────────────────────────────────────────
-
-    #[test]
-    fn slug_for_path_replaces_every_non_alphanumeric_code_point() {
-        assert_eq!(
-            slug_for_path("/Users/me/dev_dev/x/.worktrees/y"),
-            "-Users-me-dev-dev-x--worktrees-y"
-        );
-        assert_eq!(slug_for_path(""), "");
-        // One dash per CODE POINT, not per UTF-8 byte.
-        assert_eq!(slug_for_path("a—b"), "a-b");
-    }
 
     #[test]
     fn strip_team_suffix_splits_once_and_passes_the_rest_through() {

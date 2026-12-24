@@ -37,7 +37,7 @@
 //!   ruling already on the books for the CLI verbs.
 
 use stax_core::queries::pyjson::Value;
-use stax_core::queries::{self, pyjson};
+use stax_core::queries::{self, paths, pyjson};
 use stax_core::store::Store;
 
 use crate::env::{HookEnv, abspath};
@@ -454,32 +454,19 @@ fn failure_line(m: &queries::SessionMatch) -> String {
 
 // ── small utils ─────────────────────────────────────────────────────────────
 
-/// `inject._slug_from_cwd` — the Claude-style project slug for a `cwd`.
+/// The name of the project in a `cwd`: `/Users/a/b` → `-Users-a-b`.
 ///
-/// `/Users/a/b` → `-Users-a-b`. Best-effort by design: a `cwd` that is a
-/// *subdirectory* of the project root encodes to a slug that will not match, in
-/// which case the project scope simply yields no rows. Mirrors the encoding
-/// `handlers::resolve_project_id` uses.
+/// Best-effort by design: the `cwd` of a session that moved into a folder of the
+/// project gives a name no project has, and what is asked for that project is
+/// then nothing.
 #[must_use]
 pub fn slug_from_cwd(cwd: Option<&Value>, env: &HookEnv) -> Option<String> {
     let cwd = cwd?.as_str()?;
     if cwd.is_empty() {
         return None;
     }
-    Some(slugify(&abspath(cwd, &env.cwd)))
-}
-
-/// `abspath.rstrip(os.sep).replace(os.sep, "-").replace("_", "-")`.
-#[must_use]
-pub fn slugify(absolute: &str) -> String {
-    // `.replace(os.sep, "-").replace("_", "-")` — two passes in the reference,
-    // one here because both source characters map to the same target, so the
-    // second pass can never see output of the first.
-    absolute
-        .trim_end_matches('/')
-        .chars()
-        .map(|ch| if ch == '/' || ch == '_' { '-' } else { ch })
-        .collect()
+    let folder = abspath(cwd, &env.cwd);
+    Some(paths::flatten(folder.trim_end_matches('/')))
 }
 
 /// `inject._clip` — hard-clip to the hook's token budget (the chars/4 estimate).
@@ -599,13 +586,15 @@ mod tests {
 
     #[test]
     fn the_slug_encoding_matches_the_adapters() {
-        assert_eq!(slugify("/Users/a/b"), "-Users-a-b");
-        assert_eq!(slugify("/Users/a/my_proj/"), "-Users-a-my-proj");
-        let payload = Value::Object(vec![("cwd".into(), Value::Str("src".into()))]);
-        assert_eq!(
-            slug_from_cwd(payload.get("cwd"), &env()).as_deref(),
-            Some("-home-u-proj-src")
-        );
+        for (cwd, slug) in [
+            ("/Users/a/b", "-Users-a-b"),
+            ("/Users/a/my_proj/", "-Users-a-my-proj"),
+            ("/srv/shop.example/new cart", "-srv-shop-example-new-cart"),
+            ("src", "-home-u-proj-src"),
+        ] {
+            let cwd = Value::Str(cwd.into());
+            assert_eq!(slug_from_cwd(Some(&cwd), &env()).as_deref(), Some(slug));
+        }
         assert_eq!(slug_from_cwd(None, &env()), None);
     }
 

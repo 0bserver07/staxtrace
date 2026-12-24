@@ -45,9 +45,8 @@
 //!   zero rows. That is not a bug to route around — it is the reason a CSV
 //!   export is cheap and a JSON export re-runs the whole aggregator pipeline
 //!   once per in-scope project.
-//! * **The two sorts round *after* they sort.** `daily` and `projects` are
-//!   ordered on the unrounded `cost_usd` and only then have it replaced with
-//!   `round(x, 6)`. Rounding first would reorder ties.
+//! * **The dollars, tokens and calls are the priced events'.** They are rounded
+//!   when they are written, after sorting and adding up.
 //! * **`sorted(..., reverse=True)` is stable.** The per-project order is by cost
 //!   descending with ties in *first-seen* order, which is the order the
 //!   `ORDER BY day, slug` sweep inserted them in. A `HashMap` here would make
@@ -77,25 +76,15 @@
 //!   millisecond gap.
 //! * no `period` at all — the rollup embeds `generated` (a full ISO instant)
 //!   *and* `last_7d` / `last_30d` bounds. JSON can never match; CSV can.
-//!
-//! # Bug-for-bug
-//!
-//! `totals.sessions` is `sum(r["sessions"] for r in daily)` — a sum of per-day
-//! distinct counts, so a session spanning three days counts three times, while
-//! `projects[].sessions` on the same payload is a true distinct count. The two
-//! disagree by construction and Python says so in a comment
-//! (`"we approximate with…"`). Ported as written.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 use serde_json::{Map, Value};
-use stax_etl::pricing::RawTokens;
-use stax_etl::pricing::costs::PricingEngine;
 // `round_py` is Python's `round(x, n)`; this file used to carry a private copy
 // under the name below, which is kept so the call sites read unchanged.
-use stax_etl::stats::aggregator::{Neumaier, prompts, round_py as round_half_even};
+use stax_etl::stats::aggregator::{prompts, round_py as round_half_even};
 use stax_etl::stats::dataset::{Window, load};
 use stax_etl::stats::enricher::Detail;
 use stax_etl::stats::pytext::{is_py_space, py_char_prefix, py_lstrip, py_strip, py_truthy};
@@ -195,7 +184,6 @@ impl From<rusqlite::Error> for ExportError {
 )]
 pub fn run_export(
     conn: &Connection,
-    engine: &PricingEngine,
     fmt: &str,
     period: Option<&str>,
     provider: Option<&str>,
@@ -206,7 +194,6 @@ pub fn run_export(
     // `deep=(fmt == "json")` — the single most expensive flag in this module.
     let payload = build_export_payload(
         conn,
-        engine,
         period,
         provider,
         include,
@@ -248,7 +235,6 @@ pub fn run_export(
 )]
 pub fn build_export_payload(
     conn: &Connection,
-    engine: &PricingEngine,
     period: Option<&str>,
     provider: Option<&str>,
     include: Option<&[String]>,
@@ -257,7 +243,7 @@ pub fn build_export_payload(
     clock: &dyn Fn() -> Instant,
 ) -> Result<Value, ExportError> {
     let Some(period) = period else {
-        return build_multi_period_export(conn, engine, provider, include, exclude, deep, clock());
+        return build_multi_period_export(conn, provider, include, exclude, deep, clock());
     };
     let Some(spec) = export_period_spec(period) else {
         // `", ".join(sorted(EXPORT_PERIOD_MAP))` — sorted over the KEYS.
@@ -271,7 +257,7 @@ pub fn build_export_payload(
     // `parse_period(spec)` with no `now=` — its own clock read, which is why the
     // closure is called here rather than hoisted.
     let scope = parse_period(spec, clock()).map_err(ExportError::Value)?;
-    build_period_export(conn, engine, &scope, provider, include, exclude, deep)
+    build_period_export(conn, &scope, provider, include, exclude, deep)
 }
 
 /// `render_export_payload(payload, fmt)`.
@@ -302,7 +288,6 @@ pub fn render_export_payload(payload: &Value, fmt: &str) -> Result<String, Expor
 /// A SQLite failure in any of the three sub-builds.
 pub fn build_multi_period_export(
     conn: &Connection,
-    engine: &PricingEngine,
     provider: Option<&str>,
     include: Option<&[String]>,
     exclude: Option<&[String]>,
@@ -319,22 +304,22 @@ pub fn build_multi_period_export(
     filters.insert("exclude".to_owned(), opt_list(exclude));
 
     let mut out = Map::new();
-    out.insert("schema".to_owned(), Value::from("stackunderflow.export.v1"));
+    out.insert("schema".to_owned(), Value::from("staxtrace.export.v1"));
     // The wall clock, verbatim in the body — see the module docs on which case
     // rows this makes undiffable.
     out.insert("generated".to_owned(), Value::from(now.isoformat()));
     out.insert("filters".to_owned(), Value::Object(filters));
     out.insert(
         "today".to_owned(),
-        build_period_export(conn, engine, &today, provider, include, exclude, deep)?,
+        build_period_export(conn, &today, provider, include, exclude, deep)?,
     );
     out.insert(
         "last_7d".to_owned(),
-        build_period_export(conn, engine, &week, provider, include, exclude, deep)?,
+        build_period_export(conn, &week, provider, include, exclude, deep)?,
     );
     out.insert(
         "last_30d".to_owned(),
-        build_period_export(conn, engine, &month, provider, include, exclude, deep)?,
+        build_period_export(conn, &month, provider, include, exclude, deep)?,
     );
     Ok(Value::Object(out))
 }
@@ -347,7 +332,6 @@ pub fn build_multi_period_export(
 /// A SQLite failure in any of the sweeps.
 pub fn build_period_export(
     conn: &Connection,
-    engine: &PricingEngine,
     scope: &Scope,
     provider: Option<&str>,
     include: Option<&[String]>,
@@ -357,13 +341,9 @@ pub fn build_period_export(
     let since = scope.since.as_deref();
     let until = scope.until.as_deref();
 
-    let (daily, projects) =
-        build_daily_and_projects(conn, engine, since, until, provider, include, exclude)?;
-    let totals = totals_from_daily(&daily);
-    // Computed even for CSV, which never renders it. Python does the same sweep
-    // unconditionally; skipping it here would be an optimisation, i.e. a
-    // divergence in everything but the bytes.
-    let models = models_from_messages(conn, engine, since, until, provider, include, exclude)?;
+    let (daily, projects) = build_daily_and_projects(conn, scope, provider, include, exclude)?;
+    let totals = totals_of(&projects);
+    let models = models(conn, scope, provider, include, exclude)?;
 
     let (activities, tools, mcp_calls, shell) = if deep {
         deep_breakdowns(conn, scope, provider, include, exclude)?
@@ -394,19 +374,63 @@ pub fn build_period_export(
 
 // ── internals: the grouped sweep ─────────────────────────────────────────────
 
-/// One `daily_map` value — the field order below IS the JSON key order.
+/// Calls, dollars and tokens of one row.
+#[derive(Debug, Clone, Default)]
+struct Spent {
+    cost_usd: f64,
+    calls: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+}
+
+impl Spent {
+    /// The six columns from `first` on, in the order of the fields.
+    fn read(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            cost_usd: row.get(first)?,
+            calls: row.get(first + 1)?,
+            input_tokens: row.get(first + 2)?,
+            output_tokens: row.get(first + 3)?,
+            cache_read_tokens: row.get(first + 4)?,
+            cache_write_tokens: row.get(first + 5)?,
+        })
+    }
+
+    fn add(&mut self, other: &Self) {
+        self.cost_usd += other.cost_usd;
+        self.calls += other.calls;
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+        self.cache_read_tokens += other.cache_read_tokens;
+        self.cache_write_tokens += other.cache_write_tokens;
+    }
+
+    fn cost(&self) -> Value {
+        jf(round_half_even(self.cost_usd, 6))
+    }
+
+    fn put_tokens(&self, obj: &mut Map<String, Value>) {
+        for (key, value) in [
+            ("input_tokens", self.input_tokens),
+            ("output_tokens", self.output_tokens),
+            ("cache_read_tokens", self.cache_read_tokens),
+            ("cache_write_tokens", self.cache_write_tokens),
+        ] {
+            obj.insert(key.to_owned(), Value::from(value));
+        }
+    }
+}
+
+/// One day of one agent in one project. The order of the keys is the CSV's.
 #[derive(Debug, Clone, Default)]
 struct DailyRow {
     date: String,
     provider: String,
     project: String,
-    cost_usd: f64,
-    calls: i64,
+    spent: Spent,
     sessions: i64,
-    input_tokens: i64,
-    output_tokens: i64,
-    cache_read_tokens: i64,
-    cache_write_tokens: i64,
 }
 
 impl DailyRow {
@@ -415,36 +439,21 @@ impl DailyRow {
         obj.insert("date".to_owned(), Value::from(self.date.clone()));
         obj.insert("provider".to_owned(), Value::from(self.provider.clone()));
         obj.insert("project".to_owned(), Value::from(self.project.clone()));
-        obj.insert("cost_usd".to_owned(), jf(self.cost_usd));
-        obj.insert("calls".to_owned(), Value::from(self.calls));
+        obj.insert("cost_usd".to_owned(), self.spent.cost());
+        obj.insert("calls".to_owned(), Value::from(self.spent.calls));
         obj.insert("sessions".to_owned(), Value::from(self.sessions));
-        obj.insert("input_tokens".to_owned(), Value::from(self.input_tokens));
-        obj.insert("output_tokens".to_owned(), Value::from(self.output_tokens));
-        obj.insert(
-            "cache_read_tokens".to_owned(),
-            Value::from(self.cache_read_tokens),
-        );
-        obj.insert(
-            "cache_write_tokens".to_owned(),
-            Value::from(self.cache_write_tokens),
-        );
+        self.spent.put_tokens(&mut obj);
         Value::Object(obj)
     }
 }
 
-/// One `project_map` value. Same fields as [`DailyRow`] minus `date`, and the
-/// slug is called `name` here and `project` there — both spellings ship.
+/// One project. Its name is `name` here and `project` in a daily row.
 #[derive(Debug, Clone, Default)]
 struct ProjectRow {
     name: String,
     provider: String,
-    cost_usd: f64,
-    calls: i64,
+    spent: Spent,
     sessions: i64,
-    input_tokens: i64,
-    output_tokens: i64,
-    cache_read_tokens: i64,
-    cache_write_tokens: i64,
 }
 
 impl ProjectRow {
@@ -452,457 +461,154 @@ impl ProjectRow {
         let mut obj = Map::new();
         obj.insert("name".to_owned(), Value::from(self.name.clone()));
         obj.insert("provider".to_owned(), Value::from(self.provider.clone()));
-        obj.insert("cost_usd".to_owned(), jf(self.cost_usd));
-        obj.insert("calls".to_owned(), Value::from(self.calls));
+        obj.insert("cost_usd".to_owned(), self.spent.cost());
+        obj.insert("calls".to_owned(), Value::from(self.spent.calls));
         obj.insert("sessions".to_owned(), Value::from(self.sessions));
-        obj.insert("input_tokens".to_owned(), Value::from(self.input_tokens));
-        obj.insert("output_tokens".to_owned(), Value::from(self.output_tokens));
-        obj.insert(
-            "cache_read_tokens".to_owned(),
-            Value::from(self.cache_read_tokens),
-        );
-        obj.insert(
-            "cache_write_tokens".to_owned(),
-            Value::from(self.cache_write_tokens),
-        );
+        self.spent.put_tokens(&mut obj);
         Value::Object(obj)
     }
 }
 
-/// The `(provider, slug, day, model, speed)` sweep, collapsed twice.
+/// The daily and the per-project rows, both from the priced events.
 ///
-/// The SQL is transcribed rather than improved. Two JOINs, not a subquery,
-/// because that is what Python writes here — §6b's list-subquery rule applies
-/// where the *reference* uses one, and this query does not.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors _build_daily_and_projects' own keyword-argument list"
-)]
+/// An event holds what its log line added to its reply, so a reply that was
+/// logged on several lines is one call and is paid for once.
 fn build_daily_and_projects(
     conn: &Connection,
-    engine: &PricingEngine,
-    since: Option<&str>,
-    until: Option<&str>,
+    scope: &Scope,
     provider: Option<&str>,
     include: Option<&[String]>,
     exclude: Option<&[String]>,
 ) -> Result<(Vec<DailyRow>, Vec<ProjectRow>), ExportError> {
-    let mut sql = String::from(
-        "SELECT projects.provider AS provider, \
-                projects.slug AS slug, \
-                substr(messages.timestamp, 1, 10) AS day, \
-                COALESCE(messages.model, '') AS model, \
-                COALESCE(messages.speed, 'standard') AS speed, \
-                SUM(messages.input_tokens)        AS in_tok, \
-                SUM(messages.output_tokens)       AS out_tok, \
-                SUM(messages.cache_read_tokens)   AS cache_r, \
-                SUM(messages.cache_create_tokens) AS cache_w, \
-                COUNT(*) AS calls, \
-                COUNT(DISTINCT messages.session_fk) AS sessions \
-         FROM messages \
-         JOIN sessions ON sessions.id = messages.session_fk \
-         JOIN projects ON projects.id = sessions.project_id \
-         WHERE 1=1 ",
-    );
-    let params = push_scope_filters(&mut sql, since, until, provider);
-    sql.push_str("GROUP BY provider, slug, day, model, speed ORDER BY day, slug");
-
-    let inc = as_set(include);
-    let exc = as_set(exclude);
+    let (filter, params) = events_in(scope, provider);
+    let wanted = Wanted::new(include, exclude);
 
     let mut daily: Ordered<(String, String, String), DailyRow> = Ordered::default();
     let mut projects: Ordered<String, ProjectRow> = Ordered::default();
-
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT p.slug, e.day, COALESCE(p.provider, ''), SUM(e.cost_usd), SUM(e.calls), \
+                SUM(e.input_tokens), SUM(e.output_tokens), \
+                SUM(e.cache_read_tokens), SUM(e.cache_create_tokens) \
+           FROM usage_events e JOIN projects p ON p.id = e.project_id \
+          WHERE {filter} GROUP BY 1, 2, 3 ORDER BY 2, 1"
+    ))?;
     let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
     while let Some(row) = rows.next()? {
-        let slug: String = row.get("slug")?;
-        if inc.as_ref().is_some_and(|set| !set.contains(&slug)) {
+        let slug: String = row.get(0)?;
+        if !wanted.has(&slug) {
             continue;
         }
-        if exc.as_ref().is_some_and(|set| set.contains(&slug)) {
-            continue;
-        }
-        // `r["provider"] or ""` / `r["day"] or ""` — NULL *and* "" both fall to "".
-        let prov: String = row
-            .get::<_, Option<String>>("provider")?
-            .unwrap_or_default();
-        let day: String = row.get::<_, Option<String>>("day")?.unwrap_or_default();
-        let model: String = row.get("model")?;
-        // `r["speed"] or "standard"` — the COALESCE already handles NULL; this
-        // second guard catches the empty string the column can legally hold.
-        let speed: String = row.get("speed")?;
-        let speed = if speed.is_empty() {
-            "standard".to_owned()
-        } else {
-            speed
-        };
-        let in_tok = row.get::<_, Option<i64>>("in_tok")?.unwrap_or(0);
-        let out_tok = row.get::<_, Option<i64>>("out_tok")?.unwrap_or(0);
-        let cache_r = row.get::<_, Option<i64>>("cache_r")?.unwrap_or(0);
-        let cache_w = row.get::<_, Option<i64>>("cache_w")?.unwrap_or(0);
-        let calls = row.get::<_, Option<i64>>("calls")?.unwrap_or(0);
-
-        // `if model:` — an empty model name costs nothing and is not priced.
-        let cost = if model.is_empty() {
-            0.0
-        } else {
-            price(
-                engine, in_tok, out_tok, cache_r, cache_w, &model, &prov, &speed,
-            )
-        };
-
-        let entry = daily.entry((day.clone(), prov.clone(), slug.clone()), || DailyRow {
-            date: day.clone(),
-            provider: prov.clone(),
-            project: slug.clone(),
-            ..DailyRow::default()
-        });
-        // `d["cost_usd"] += cost` — a plain `+=`, NOT `sum()`. §6b law 3: match
-        // the operation, not the accuracy.
-        entry.cost_usd += cost;
-        entry.calls += calls;
-        entry.input_tokens += in_tok;
-        entry.output_tokens += out_tok;
-        entry.cache_read_tokens += cache_r;
-        entry.cache_write_tokens += cache_w;
-
-        let entry = projects.entry(slug.clone(), || ProjectRow {
-            name: slug.clone(),
-            // NOTE: first-seen provider wins. A slug that exists under two
-            // providers reports whichever the `ORDER BY day, slug` sweep hit
-            // first, and its counts are the SUM over both. Python's
-            // `setdefault` does exactly this.
-            provider: prov.clone(),
-            ..ProjectRow::default()
-        });
-        entry.cost_usd += cost;
-        entry.calls += calls;
-        entry.input_tokens += in_tok;
-        entry.output_tokens += out_tok;
-        entry.cache_read_tokens += cache_r;
-        entry.cache_write_tokens += cache_w;
+        let day: String = row.get(1)?;
+        let provider: String = row.get(2)?;
+        let spent = Spent::read(row, 3)?;
+        daily
+            .entry((day.clone(), provider.clone(), slug.clone()), || DailyRow {
+                date: day,
+                provider: provider.clone(),
+                project: slug.clone(),
+                ..DailyRow::default()
+            })
+            .spent
+            .add(&spent);
+        // Two agents that worked in one folder are one project here, under the
+        // name of the one that was there first.
+        projects
+            .entry(slug.clone(), || ProjectRow {
+                name: slug,
+                provider,
+                ..ProjectRow::default()
+            })
+            .spent
+            .add(&spent);
     }
     drop(rows);
-    drop(stmt);
 
-    populate_session_counts(
-        conn,
-        &mut daily,
-        &mut projects,
-        since,
-        until,
-        provider,
-        inc.as_ref(),
-        exc.as_ref(),
-    )?;
+    // A session is counted once a day in the daily rows, once in all in the
+    // project's, whatever number of models it used.
+    let mut sessions: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT DISTINCT p.slug, e.day, COALESCE(p.provider, ''), e.session_id \
+           FROM usage_events e JOIN projects p ON p.id = e.project_id \
+          WHERE {filter}"
+    ))?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
+    while let Some(row) = rows.next()? {
+        let slug: String = row.get(0)?;
+        if let Some(entry) = daily.get_mut(&(row.get(1)?, row.get(2)?, slug.clone())) {
+            entry.sessions += 1;
+            sessions.entry(slug).or_default().insert(row.get(3)?);
+        }
+    }
+    for (slug, entry) in projects.iter_mut() {
+        entry.sessions = sessions
+            .get(slug)
+            .map_or(0, |ids| i64::try_from(ids.len()).unwrap_or(i64::MAX));
+    }
 
     let mut daily = daily.into_values();
-    // `key=lambda r: (r["date"], r["provider"], r["project"])` — which is the
-    // map key, so the order is total and the sort's stability is moot.
     daily.sort_by(|a, b| {
         (&a.date, &a.provider, &a.project).cmp(&(&b.date, &b.provider, &b.project))
     });
-    for row in &mut daily {
-        row.cost_usd = round_half_even(row.cost_usd, 6);
-    }
-
     let mut projects = projects.into_values();
-    // `sorted(..., key=cost, reverse=True)`: CPython reverses, stable-sorts,
-    // reverses again, so equal costs keep their INSERTION order. Rust's
-    // `sort_by` is stable, so comparing `b` against `a` reproduces it exactly —
-    // sorting ascending and then reversing would not.
+    // Equal costs keep the order they came in: `sort_by` is stable.
     projects.sort_by(|a, b| {
-        b.cost_usd
-            .partial_cmp(&a.cost_usd)
+        b.spent
+            .cost_usd
+            .partial_cmp(&a.spent.cost_usd)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    for row in &mut projects {
-        row.cost_usd = round_half_even(row.cost_usd, 6);
-    }
-
     Ok((daily, projects))
 }
 
-/// `_populate_session_counts` — the distinct-session pass the grouped query
-/// above cannot do.
-///
-/// `COUNT(DISTINCT session_fk)` in the `(day, model, speed)` sweep counts within
-/// a bucket, so a session that used two models on one day would be counted
-/// twice. Hence two more queries: one grouped to `(provider, slug, day)` for the
-/// daily rows, one enumerating `session_id`s for the per-project set.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors _populate_session_counts' own keyword-argument list"
-)]
-fn populate_session_counts(
-    conn: &Connection,
-    daily: &mut Ordered<(String, String, String), DailyRow>,
-    projects: &mut Ordered<String, ProjectRow>,
-    since: Option<&str>,
-    until: Option<&str>,
-    provider: Option<&str>,
-    include: Option<&HashSet<String>>,
-    exclude: Option<&HashSet<String>>,
-) -> Result<(), ExportError> {
-    let mut sql = String::from(
-        "SELECT projects.provider AS provider, \
-                projects.slug AS slug, \
-                substr(messages.timestamp, 1, 10) AS day, \
-                COUNT(DISTINCT messages.session_fk) AS sessions \
-         FROM messages \
-         JOIN sessions ON sessions.id = messages.session_fk \
-         JOIN projects ON projects.id = sessions.project_id \
-         WHERE 1=1 ",
-    );
-    let params = push_scope_filters(&mut sql, since, until, provider);
-    sql.push_str("GROUP BY provider, slug, day");
-
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
-    while let Some(row) = rows.next()? {
-        let slug: String = row.get("slug")?;
-        if include.is_some_and(|set| !set.contains(&slug)) {
-            continue;
-        }
-        if exclude.is_some_and(|set| set.contains(&slug)) {
-            continue;
-        }
-        let day: String = row.get::<_, Option<String>>("day")?.unwrap_or_default();
-        let prov: String = row
-            .get::<_, Option<String>>("provider")?
-            .unwrap_or_default();
-        let sessions = row.get::<_, Option<i64>>("sessions")?.unwrap_or(0);
-        // `if key in daily_map:` — a key this sweep produces but the grouped one
-        // did not is silently dropped, never inserted.
-        if let Some(entry) = daily.get_mut(&(day, prov, slug)) {
-            entry.sessions = sessions;
-        }
+/// The whole window: what its projects add up to.
+fn totals_of(projects: &[ProjectRow]) -> Value {
+    let mut spent = Spent::default();
+    let mut sessions = 0;
+    for project in projects {
+        spent.add(&project.spent);
+        sessions += project.sessions;
     }
-    drop(rows);
-    drop(stmt);
-
-    let mut sql = String::from(
-        "SELECT projects.provider AS provider, \
-                projects.slug AS slug, \
-                sessions.session_id AS sid \
-         FROM messages \
-         JOIN sessions ON sessions.id = messages.session_fk \
-         JOIN projects ON projects.id = sessions.project_id \
-         WHERE 1=1 ",
-    );
-    let params = push_scope_filters(&mut sql, since, until, provider);
-    sql.push_str("GROUP BY provider, slug, sessions.session_id");
-
-    // `defaultdict(set)` keyed on the SLUG only — so two providers sharing a
-    // slug pool their sessions here, while the grouped sweeps keep them apart.
-    let mut per_project: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
-    while let Some(row) = rows.next()? {
-        let slug: String = row.get("slug")?;
-        if include.is_some_and(|set| !set.contains(&slug)) {
-            continue;
-        }
-        if exclude.is_some_and(|set| set.contains(&slug)) {
-            continue;
-        }
-        let sid: Option<String> = row.get("sid")?;
-        per_project
-            .entry(slug)
-            .or_default()
-            .insert(sid.unwrap_or_default());
-    }
-    drop(rows);
-    drop(stmt);
-
-    // `for slug, p in project_map.items(): p["sessions"] = len(...)` — every
-    // project is stamped, including the ones with no row here (which get 0).
-    for (slug, entry) in projects.iter_mut() {
-        entry.sessions = per_project
-            .get(slug)
-            .map_or(0, |set| i64::try_from(set.len()).unwrap_or(i64::MAX));
-    }
-    Ok(())
-}
-
-/// `_totals_from_daily` — seven `sum()`s and one set comprehension.
-fn totals_from_daily(daily: &[DailyRow]) -> Value {
     let mut obj = Map::new();
-    if daily.is_empty() {
-        // The literal's zeros: `cost_usd` is a FLOAT `0.0` and everything else
-        // is an INT `0`. `json.dumps` writes `0.0` and `0` respectively, and the
-        // differ reads both (DIV-057).
-        obj.insert("cost_usd".to_owned(), jf(0.0));
-        for key in [
-            "calls",
-            "sessions",
-            "input_tokens",
-            "output_tokens",
-            "cache_read_tokens",
-            "cache_write_tokens",
-            "projects",
-        ] {
-            obj.insert(key.to_owned(), Value::from(0));
-        }
-        return Value::Object(obj);
-    }
-    // `sum(r["cost_usd"] for r in daily)` — CPython 3.12's compensated float
-    // path (gh-100425), not a `+=` chain. The list is non-empty here, so `sum()`
-    // cannot return the `int` 0 that `finish_pynum` guards against.
-    let mut cost = Neumaier::default();
-    for row in daily {
-        cost.add(row.cost_usd);
-    }
-    let calls: i64 = daily.iter().map(|r| r.calls).sum();
-    let in_tok: i64 = daily.iter().map(|r| r.input_tokens).sum();
-    let out_tok: i64 = daily.iter().map(|r| r.output_tokens).sum();
-    let cache_r: i64 = daily.iter().map(|r| r.cache_read_tokens).sum();
-    let cache_w: i64 = daily.iter().map(|r| r.cache_write_tokens).sum();
-    // See the module docs: this double-counts a session that spans two days, and
-    // the sibling `projects[].sessions` does not. Both ship.
-    let sessions: i64 = daily.iter().map(|r| r.sessions).sum();
-    let distinct: HashSet<(&str, &str)> = daily
-        .iter()
-        .map(|r| (r.provider.as_str(), r.project.as_str()))
-        .collect();
-
-    obj.insert("cost_usd".to_owned(), jf(round_half_even(cost.finish(), 6)));
-    obj.insert("calls".to_owned(), Value::from(calls));
+    obj.insert("cost_usd".to_owned(), spent.cost());
+    obj.insert("calls".to_owned(), Value::from(spent.calls));
     obj.insert("sessions".to_owned(), Value::from(sessions));
-    obj.insert("input_tokens".to_owned(), Value::from(in_tok));
-    obj.insert("output_tokens".to_owned(), Value::from(out_tok));
-    obj.insert("cache_read_tokens".to_owned(), Value::from(cache_r));
-    obj.insert("cache_write_tokens".to_owned(), Value::from(cache_w));
-    obj.insert(
-        "projects".to_owned(),
-        Value::from(i64::try_from(distinct.len()).unwrap_or(i64::MAX)),
-    );
+    spent.put_tokens(&mut obj);
+    obj.insert("projects".to_owned(), Value::from(projects.len()));
     Value::Object(obj)
 }
 
-/// One `models` bucket, before it becomes JSON.
-struct ModelRoll {
-    calls: i64,
-    cost_usd: f64,
-    input_tokens: i64,
-    output_tokens: i64,
-    cache_read_tokens: i64,
-    cache_write_tokens: i64,
-}
-
-/// `_models_from_messages` — grouped by `(model, speed)`, keyed by model alone.
-///
-/// The speed dimension exists only so Anthropic's priority tier prices at its
-/// multiplier; the output collapses it, so one model's `fast` and `standard`
-/// rows land in the same bucket with different rates already applied.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors _models_from_messages' own keyword-argument list"
-)]
-fn models_from_messages(
+/// What each model was asked, over the same events. A call without a model's
+/// name is in the daily rows and not here.
+fn models(
     conn: &Connection,
-    engine: &PricingEngine,
-    since: Option<&str>,
-    until: Option<&str>,
+    scope: &Scope,
     provider: Option<&str>,
     include: Option<&[String]>,
     exclude: Option<&[String]>,
 ) -> Result<Value, ExportError> {
-    let mut sql = String::from(
-        "SELECT projects.provider AS provider, \
-                projects.slug AS slug, \
-                COALESCE(messages.model, '') AS model, \
-                COALESCE(messages.speed, 'standard') AS speed, \
-                SUM(messages.input_tokens)        AS in_tok, \
-                SUM(messages.output_tokens)       AS out_tok, \
-                SUM(messages.cache_read_tokens)   AS cache_r, \
-                SUM(messages.cache_create_tokens) AS cache_w, \
-                COUNT(*) AS calls \
-         FROM messages \
-         JOIN sessions ON sessions.id = messages.session_fk \
-         JOIN projects ON projects.id = sessions.project_id \
-         WHERE 1=1 ",
-    );
-    let params = push_scope_filters(&mut sql, since, until, provider);
-    // NOTE: no ORDER BY. The output dict's key order is SQLite's row order for
-    // this GROUP BY, which both implementations get from the same planner over
-    // the same file — the reason a `HashMap` here would be wrong even though the
-    // order is not *specified*.
-    sql.push_str("GROUP BY provider, slug, model, speed");
-
-    let inc = as_set(include);
-    let exc = as_set(exclude);
-
-    let mut out: Ordered<String, ModelRoll> = Ordered::default();
-    let mut stmt = conn.prepare(&sql)?;
+    let (filter, params) = events_in(scope, provider);
+    let wanted = Wanted::new(include, exclude);
+    let mut out: Ordered<String, Spent> = Ordered::default();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT p.slug, e.model, SUM(e.cost_usd), SUM(e.calls), \
+                SUM(e.input_tokens), SUM(e.output_tokens), \
+                SUM(e.cache_read_tokens), SUM(e.cache_create_tokens) \
+           FROM usage_events e JOIN projects p ON p.id = e.project_id \
+          WHERE {filter} AND e.model <> '' GROUP BY 1, 2 ORDER BY 1, 2"
+    ))?;
     let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
     while let Some(row) = rows.next()? {
-        let slug: String = row.get("slug")?;
-        if inc.as_ref().is_some_and(|set| !set.contains(&slug)) {
-            continue;
+        if wanted.has(&row.get::<_, String>(0)?) {
+            out.entry(row.get(1)?, Spent::default)
+                .add(&Spent::read(row, 2)?);
         }
-        if exc.as_ref().is_some_and(|set| set.contains(&slug)) {
-            continue;
-        }
-        let model: String = row.get("model")?;
-        // `if not model: continue` — the unnamed-model bucket is dropped here
-        // and KEPT in the daily rows. The two sections disagree on purpose.
-        if model.is_empty() {
-            continue;
-        }
-        let speed: String = row.get("speed")?;
-        let speed = if speed.is_empty() {
-            "standard".to_owned()
-        } else {
-            speed
-        };
-        let in_tok = row.get::<_, Option<i64>>("in_tok")?.unwrap_or(0);
-        let out_tok = row.get::<_, Option<i64>>("out_tok")?.unwrap_or(0);
-        let cache_r = row.get::<_, Option<i64>>("cache_r")?.unwrap_or(0);
-        let cache_w = row.get::<_, Option<i64>>("cache_w")?.unwrap_or(0);
-        let calls = row.get::<_, Option<i64>>("calls")?.unwrap_or(0);
-        let prov: String = row
-            .get::<_, Option<String>>("provider")?
-            .unwrap_or_default();
-
-        let cost = price(
-            engine, in_tok, out_tok, cache_r, cache_w, &model, &prov, &speed,
-        );
-
-        let entry = out.entry(model, || ModelRoll {
-            calls: 0,
-            cost_usd: 0.0,
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-        });
-        entry.calls += calls;
-        entry.cost_usd += cost;
-        entry.input_tokens += in_tok;
-        entry.output_tokens += out_tok;
-        entry.cache_read_tokens += cache_r;
-        entry.cache_write_tokens += cache_w;
     }
-    drop(rows);
-    drop(stmt);
-
     let mut obj = Map::new();
-    for (model, roll) in out.into_pairs() {
+    for (model, spent) in out.into_pairs() {
         let mut entry = Map::new();
-        entry.insert("calls".to_owned(), Value::from(roll.calls));
-        entry.insert("cost_usd".to_owned(), jf(round_half_even(roll.cost_usd, 6)));
-        entry.insert("input_tokens".to_owned(), Value::from(roll.input_tokens));
-        entry.insert("output_tokens".to_owned(), Value::from(roll.output_tokens));
-        entry.insert(
-            "cache_read_tokens".to_owned(),
-            Value::from(roll.cache_read_tokens),
-        );
-        entry.insert(
-            "cache_write_tokens".to_owned(),
-            Value::from(roll.cache_write_tokens),
-        );
+        entry.insert("calls".to_owned(), Value::from(spent.calls));
+        entry.insert("cost_usd".to_owned(), spent.cost());
+        spent.put_tokens(&mut entry);
         obj.insert(model, Value::Object(entry));
     }
     Ok(Value::Object(obj))
@@ -936,20 +642,23 @@ fn deep_breakdowns(
     let inc = as_set(include);
     let exc = as_set(exclude);
 
-    let mut sql = String::from(
-        "SELECT DISTINCT projects.id AS id, projects.slug AS slug, \
-                projects.provider AS provider \
-         FROM projects \
-         JOIN sessions ON sessions.project_id = projects.id \
-         JOIN messages ON messages.session_fk = sessions.id \
-         WHERE 1=1 ",
-    );
-    let params = push_scope_filters(
-        &mut sql,
-        scope.since.as_deref(),
-        scope.until.as_deref(),
-        provider,
-    );
+    // Every project that may have a message in the period: one of its sessions
+    // went on past the beginning of it. Asking the messages read all of them.
+    let given = |value: Option<&str>| value.filter(|v| !v.is_empty()).map(str::to_owned);
+    let mut sql = "SELECT id, slug FROM projects WHERE EXISTS (\
+                       SELECT 1 FROM sessions WHERE project_id = projects.id"
+        .to_owned();
+    let mut params = Vec::new();
+    if let Some(since) = given(scope.since.as_deref()) {
+        sql.push_str(" AND last_ts >= ?");
+        params.push(since);
+    }
+    sql.push(')');
+    if let Some(provider) = given(provider) {
+        sql.push_str(" AND provider = ?");
+        params.push(provider);
+    }
+    sql.push_str(" ORDER BY id");
 
     let mut candidates: Vec<i64> = Vec::new();
     let mut stmt = conn.prepare(&sql)?;
@@ -997,9 +706,6 @@ fn deep_breakdowns(
             }
         }
         for prompt in prompts(&dataset) {
-            if prompt.is_interruption {
-                continue;
-            }
             let tools: Vec<&str> = prompt.tools.iter().map(String::as_str).collect();
             cmd_counts.incr(&classify_activity(py_strip(prompt.text), &tools), 1);
         }
@@ -1038,7 +744,10 @@ fn classify_activity(text: &str, tool_names: &[&str]) -> String {
         // `stripped.split()[0][:60]` — whitespace-split (so the token cannot be
         // empty once we know it starts with `/`), then a CODE-POINT slice.
         let head = stripped.split(is_py_space).next().unwrap_or(stripped);
-        return py_char_prefix(head, 60).to_owned();
+        // A path that a prompt begins with is no command.
+        if !head[1..].contains('/') {
+            return py_char_prefix(head, 60).to_owned();
+        }
     }
     let tool_set: HashSet<String> = tool_names.iter().map(|t| t.to_lowercase()).collect();
     if ["edit", "multiedit", "write"]
@@ -1272,32 +981,48 @@ impl CsvWriter {
 
 // ── small shared helpers ─────────────────────────────────────────────────────
 
-/// Append the three optional `WHERE` clauses every sweep in this module shares,
-/// and return the bound parameters in order.
-///
-/// `if since:` / `if until:` / `if provider:` are Python truthiness — the EMPTY
-/// STRING is falsy, so `?provider=` filters nothing. That is not a rounding of
-/// the behaviour, it *is* the behaviour.
-fn push_scope_filters(
-    sql: &mut String,
-    since: Option<&str>,
-    until: Option<&str>,
-    provider: Option<&str>,
-) -> Vec<String> {
+/// The condition for the events of a window and an agent, and its parameters.
+fn events_in(scope: &Scope, provider: Option<&str>) -> (String, Vec<String>) {
+    let given = |value: Option<&str>| value.filter(|v| !v.is_empty()).map(str::to_owned);
+    let mut sql = String::from("1 = 1");
     let mut params = Vec::new();
-    if let Some(since) = since.filter(|s| !s.is_empty()) {
-        sql.push_str("AND messages.timestamp >= ? ");
-        params.push(since.to_owned());
+    if let Some(since) = given(scope.since.as_deref()) {
+        if let Some(day) = since.get(..10) {
+            sql.push_str(" AND e.day >= ?");
+            params.push(day.to_owned());
+        }
+        sql.push_str(" AND e.ts >= ?");
+        params.push(since);
     }
-    if let Some(until) = until.filter(|s| !s.is_empty()) {
-        sql.push_str("AND messages.timestamp < ? ");
-        params.push(until.to_owned());
+    if let Some(until) = given(scope.until.as_deref()) {
+        sql.push_str(" AND e.ts < ?");
+        params.push(until);
     }
-    if let Some(provider) = provider.filter(|s| !s.is_empty()) {
-        sql.push_str("AND projects.provider = ? ");
-        params.push(provider.to_owned());
+    if let Some(provider) = given(provider) {
+        sql.push_str(" AND p.provider = ?");
+        params.push(provider);
     }
-    params
+    (sql, params)
+}
+
+/// `--include` and `--exclude`: the projects that are asked for, by slug.
+struct Wanted {
+    include: Option<HashSet<String>>,
+    exclude: Option<HashSet<String>>,
+}
+
+impl Wanted {
+    fn new(include: Option<&[String]>, exclude: Option<&[String]>) -> Self {
+        Self {
+            include: as_set(include),
+            exclude: as_set(exclude),
+        }
+    }
+
+    fn has(&self, slug: &str) -> bool {
+        self.include.as_ref().is_none_or(|set| set.contains(slug))
+            && !self.exclude.as_ref().is_some_and(|set| set.contains(slug))
+    }
 }
 
 /// `set(xs) if xs else None` — an EMPTY list is `None`, not an empty set, and
@@ -1306,37 +1031,6 @@ fn as_set(values: Option<&[String]>) -> Option<HashSet<String>> {
     values
         .filter(|v| !v.is_empty())
         .map(|v| v.iter().cloned().collect())
-}
-
-/// `compute_cost(tokens, model, provider=prov or "anthropic", speed=speed)["total_cost"]`.
-///
-/// Python wraps this in `try/except Exception: cost = 0.0`. The Rust
-/// `compute_cost` is infallible, so that arm has no counterpart — recorded in
-/// the ledger rather than faked with a `catch_unwind`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors compute_cost's own argument list"
-)]
-fn price(
-    engine: &PricingEngine,
-    input: i64,
-    output: i64,
-    cache_read: i64,
-    cache_creation: i64,
-    model: &str,
-    provider: &str,
-    speed: &str,
-) -> f64 {
-    // `provider=prov or "anthropic"` — the empty provider string falls back.
-    let provider = if provider.is_empty() {
-        "anthropic"
-    } else {
-        provider
-    };
-    let tokens = RawTokens::canonical(input, output, cache_creation, cache_read);
-    engine
-        .compute_cost(&tokens, model, provider, speed, None)
-        .total_cost
 }
 
 /// `x` or `None` for a string that may be absent — `None` renders as `null`.
@@ -1588,10 +1282,6 @@ mod tests {
         Instant::from_parts(2026, 7, 31, 12, 34, 56, 789_012)
     }
 
-    fn engine() -> PricingEngine {
-        stax_etl::stats::dataset::default_engine().expect("the checked-in models.toml parses")
-    }
-
     // ── the JSON writer choice ───────────────────────────────────────────────
 
     #[test]
@@ -1686,7 +1376,7 @@ mod tests {
         // `sub.get("label") or key` — `last_30d` here has no label, so its
         // section header prints the KEY. A reader would predict a blank.
         let payload = serde_json::json!({
-            "schema": "stackunderflow.export.v1",
+            "schema": "staxtrace.export.v1",
             "today": {"label": "today", "daily": [], "activities": []},
             "last_7d": {"label": "last 7 days", "daily": [
                 {"date": "2026-07-25", "provider": "codex", "project": "p", "cost_usd": 0.5,
@@ -1755,6 +1445,8 @@ mod tests {
         assert_eq!(classify_activity("/init now", &["Edit"]), "/init");
         // The token is whitespace-split, so a trailing argument is dropped.
         assert_eq!(classify_activity("/plan the thing", &[]), "/plan");
+        // A path is not one.
+        assert_eq!(classify_activity("/tmp/a.png what is it", &[]), "chat");
         // …and truncated at 60 CODE POINTS, not bytes.
         let long = format!("/{}", "é".repeat(80));
         assert_eq!(classify_activity(&long, &[]).chars().count(), 60);
@@ -1813,60 +1505,54 @@ mod tests {
     #[test]
     fn empty_totals_are_a_float_cost_and_seven_int_zeros() {
         assert_eq!(
-            stax_memory::pyjson::dumps_http(&totals_from_daily(&[])),
+            stax_memory::pyjson::dumps_http(&totals_of(&[])),
             r#"{"cost_usd":0.0,"calls":0,"sessions":0,"input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"projects":0}"#
         );
     }
 
+    /// `s-2` ran on both days.
     #[test]
-    fn totals_double_count_a_session_that_spans_two_days() {
-        // The documented approximation: `sessions` is a SUM of per-day distinct
-        // counts. One session active on two days reports 2, and `projects` — a
-        // set over `(provider, project)` — still reports 1.
-        let daily = vec![
-            DailyRow {
-                date: "2026-07-30".to_owned(),
-                provider: "claude".to_owned(),
-                project: "p".to_owned(),
-                cost_usd: 0.1,
-                calls: 1,
-                sessions: 1,
-                ..DailyRow::default()
-            },
-            DailyRow {
-                date: "2026-07-31".to_owned(),
-                provider: "claude".to_owned(),
-                project: "p".to_owned(),
-                cost_usd: 0.2,
-                calls: 2,
-                sessions: 1,
-                ..DailyRow::default()
-            },
-        ];
+    fn a_session_is_one_session_however_many_days_it_ran() {
+        let scope = parse_period("all", pinned()).expect("known spec");
+        let payload =
+            build_period_export(&seeded_store(), &scope, None, None, None, false).expect("payload");
         assert_eq!(
-            stax_memory::pyjson::dumps_http(&totals_from_daily(&daily)),
-            r#"{"cost_usd":0.3,"calls":3,"sessions":2,"input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"projects":1}"#
+            stax_memory::pyjson::dumps_http(&payload["totals"]),
+            r#"{"cost_usd":7.0,"calls":5,"sessions":3,"input_tokens":1500,"output_tokens":150,"cache_read_tokens":0,"cache_write_tokens":0,"projects":2}"#
         );
     }
 
     #[test]
     fn the_cost_total_is_summed_first_and_rounded_second() {
-        // 0.1 + 0.2 is the canonical float trap; `round(x, 6)` hides it here,
-        // which is exactly why the rounding must come AFTER the sum.
-        let daily: Vec<DailyRow> = [0.1_f64, 0.2, 0.000_000_5]
+        let projects: Vec<ProjectRow> = [0.1_f64, 0.2, 0.000_000_6]
             .iter()
-            .map(|c| DailyRow {
-                cost_usd: *c,
-                ..DailyRow::default()
+            .map(|cost| ProjectRow {
+                spent: Spent {
+                    cost_usd: *cost,
+                    ..Spent::default()
+                },
+                ..ProjectRow::default()
             })
             .collect();
-        let totals = totals_from_daily(&daily);
-        // Measured on the reference: `sum([0.1, 0.2, 5e-7])` is exactly
-        // `0.3000005` and `round(…, 6)` is `0.300001` — the double sits a hair
-        // ABOVE the decimal midpoint, so this is not a tie and does not round
-        // to even. Rounding each addend to six places first would have given
-        // `0.3` instead, which is why the order matters.
-        assert_eq!(totals["cost_usd"], Value::from(0.300_001));
+        assert_eq!(totals_of(&projects)["cost_usd"], Value::from(0.300_001));
+    }
+
+    /// The end of a window is not in it, its beginning is.
+    #[test]
+    fn a_window_has_its_own_events_only() {
+        let window = |since: &str, until: &str| {
+            let scope = Scope {
+                since: Some(since.to_owned()),
+                until: Some(until.to_owned()),
+                label: "test".to_owned(),
+            };
+            build_period_export(&seeded_store(), &scope, None, None, None, false).expect("payload")
+                ["totals"]["calls"]
+                .clone()
+        };
+        let (first, last) = ("2026-07-30T01:00:00+00:00", "2026-07-31T05:00:00+00:00");
+        assert_eq!(window(first, last), 4);
+        assert_eq!(window(last, "2026-08-01T00:00:00+00:00"), 1);
     }
 
     // ── period plumbing ──────────────────────────────────────────────────────
@@ -1885,17 +1571,8 @@ mod tests {
     #[test]
     fn an_unknown_period_is_the_value_error_message_verbatim() {
         let conn = empty_store();
-        let err = build_export_payload(
-            &conn,
-            &engine(),
-            Some("fortnight"),
-            None,
-            None,
-            None,
-            false,
-            &pinned,
-        )
-        .expect_err("unknown period");
+        let err = build_export_payload(&conn, Some("fortnight"), None, None, None, false, &pinned)
+            .expect_err("unknown period");
         match err {
             ExportError::Value(msg) => assert_eq!(
                 msg,
@@ -1917,22 +1594,13 @@ mod tests {
     #[test]
     fn the_filename_embeds_the_period_and_the_utc_day_and_rollup_when_unset() {
         let conn = empty_store();
-        let export = run_export(
-            &conn,
-            &engine(),
-            "csv",
-            Some("all"),
-            None,
-            None,
-            None,
-            &pinned,
-        )
-        .expect("all-time export");
+        let export = run_export(&conn, "csv", Some("all"), None, None, None, &pinned)
+            .expect("all-time export");
         assert_eq!(export.filename, "staxtrace-export-all-2026-07-31.csv");
         assert_eq!(export.content_type, "text/csv");
 
-        let export = run_export(&conn, &engine(), "json", None, None, None, None, &pinned)
-            .expect("rollup export");
+        let export =
+            run_export(&conn, "json", None, None, None, None, &pinned).expect("rollup export");
         // `label = period or "rollup"`.
         assert_eq!(export.filename, "staxtrace-export-rollup-2026-07-31.json");
         assert_eq!(export.content_type, "application/json");
@@ -1948,17 +1616,23 @@ mod tests {
                  id INTEGER PRIMARY KEY, slug TEXT NOT NULL, provider TEXT);
              CREATE TABLE sessions (
                  id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL,
-                 session_id TEXT NOT NULL);
+                 session_id TEXT NOT NULL, last_ts TEXT, agent_role TEXT,
+                 spawned_by_session_id TEXT);
              CREATE TABLE messages (
                  id INTEGER PRIMARY KEY, session_fk INTEGER NOT NULL,
                  seq INTEGER NOT NULL DEFAULT 0,
                  timestamp TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'assistant',
-                 model TEXT, speed TEXT NOT NULL DEFAULT 'standard',
+                 raw_json TEXT NOT NULL DEFAULT '{}');
+             CREATE TABLE usage_events (
+                 id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL,
+                 session_id TEXT NOT NULL, ts TEXT NOT NULL,
+                 day TEXT GENERATED ALWAYS AS (substr(ts, 1, 10)),
+                 model TEXT NOT NULL DEFAULT '', cost_usd REAL NOT NULL DEFAULT 0,
+                 calls INTEGER NOT NULL DEFAULT 1,
                  input_tokens INTEGER NOT NULL DEFAULT 0,
                  output_tokens INTEGER NOT NULL DEFAULT 0,
                  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-                 cache_create_tokens INTEGER NOT NULL DEFAULT 0,
-                 raw_json TEXT NOT NULL DEFAULT '{}');",
+                 cache_create_tokens INTEGER NOT NULL DEFAULT 0);",
         )
         .expect("schema");
         conn
@@ -1971,33 +1645,34 @@ mod tests {
                  (1, '-a-one', 'claude'), (2, '-b-two', 'codex');
              INSERT INTO sessions (id, project_id, session_id) VALUES
                  (1, 1, 's-1'), (2, 1, 's-2'), (3, 2, 's-3');
-             INSERT INTO messages
-                 (session_fk, seq, timestamp, model, input_tokens, output_tokens)
+             INSERT INTO messages (session_fk, timestamp) VALUES
+                 (1, '2026-07-30T01:00:00+00:00'), (3, '2026-07-31T05:00:00+00:00');
+             INSERT INTO usage_events
+                 (project_id, session_id, ts, model, cost_usd, input_tokens, output_tokens)
              VALUES
-                 (1, 0, '2026-07-30T01:00:00+00:00', 'claude-opus-4-5-20251101', 100, 10),
-                 (1, 1, '2026-07-30T02:00:00+00:00', 'claude-opus-4-5-20251101', 200, 20),
-                 (2, 0, '2026-07-30T03:00:00+00:00', 'claude-opus-4-5-20251101', 300, 30),
-                 (2, 1, '2026-07-31T04:00:00+00:00', '', 400, 40),
-                 (3, 0, '2026-07-31T05:00:00+00:00', 'gpt-5-codex', 500, 50);",
+                 (1, 's-1', '2026-07-30T01:00:00+00:00', 'claude-opus-4-5', 1.5, 100, 10),
+                 (1, 's-1', '2026-07-30T02:00:00+00:00', 'claude-opus-4-5', 2.0, 200, 20),
+                 (1, 's-2', '2026-07-30T03:00:00+00:00', 'claude-opus-4-5', 3.0, 300, 30),
+                 (1, 's-2', '2026-07-31T04:00:00+00:00', '', 0.0, 400, 40),
+                 (2, 's-3', '2026-07-31T05:00:00+00:00', 'gpt-5-codex', 0.5, 500, 50);
+             -- a further line of the reply before it
+             INSERT INTO usage_events (project_id, session_id, ts, model, calls) VALUES
+                 (1, 's-1', '2026-07-30T02:00:01+00:00', 'claude-opus-4-5', 0);",
         )
         .expect("rows");
+        conn.execute_batch(LAST_TS).expect("the sessions' ends");
         conn
     }
+
+    /// What the writer keeps up to date.
+    const LAST_TS: &str = "UPDATE sessions SET \
+        last_ts = (SELECT MAX(timestamp) FROM messages WHERE session_fk = sessions.id)";
 
     #[test]
     fn an_all_time_csv_over_a_seeded_store_rolls_days_and_counts_sessions() {
         let conn = seeded_store();
-        let export = run_export(
-            &conn,
-            &engine(),
-            "csv",
-            Some("all"),
-            None,
-            None,
-            None,
-            &pinned,
-        )
-        .expect("export");
+        let export =
+            run_export(&conn, "csv", Some("all"), None, None, None, &pinned).expect("export");
         let lines: Vec<&str> = export.text.lines().collect();
         assert_eq!(lines[0], "# period: all time");
         assert_eq!(lines[1], DAILY_HEADERS.join(","));
@@ -2006,28 +1681,9 @@ mod tests {
         // separator, the activity header and the column row — eight lines, and
         // no activity data because CSV never runs the deep pass.
         assert_eq!(lines.len(), 8, "{lines:?}");
-        assert!(
-            lines[2].starts_with("2026-07-30,claude,-a-one,"),
-            "{lines:?}"
-        );
-        // `sessions` on the 30th is 2 — from the separate distinct-count sweep,
-        // not from the grouped query's per-(model, speed) count.
-        assert!(lines[2].ends_with(",3,2,600,60,0,0"), "{}", lines[2]);
-        assert!(
-            lines[3].starts_with("2026-07-31,claude,-a-one,"),
-            "{lines:?}"
-        );
-        // The empty-model row still appears in `daily`, and costs 0.000000.
-        assert!(
-            lines[3].contains(",0.000000,1,1,400,40,0,0"),
-            "{}",
-            lines[3]
-        );
-        // The 31st also carries the codex project, priced from the manifest.
-        assert!(
-            lines[4].starts_with("2026-07-31,codex,-b-two,"),
-            "{lines:?}"
-        );
+        assert_eq!(lines[2], "2026-07-30,claude,-a-one,6.500000,3,2,600,60,0,0");
+        assert_eq!(lines[3], "2026-07-31,claude,-a-one,0.000000,1,1,400,40,0,0");
+        assert_eq!(lines[4], "2026-07-31,codex,-b-two,0.500000,1,1,500,50,0,0");
         assert_eq!(lines[5], "");
         assert_eq!(lines[6], "# activity — all time");
         assert_eq!(lines[7], ACTIVITY_HEADERS.join(","));
@@ -2037,8 +1693,7 @@ mod tests {
     fn the_empty_model_bucket_is_in_daily_and_absent_from_models() {
         let conn = seeded_store();
         let scope = parse_period("all", pinned()).expect("known spec");
-        let payload = build_period_export(&conn, &engine(), &scope, None, None, None, false)
-            .expect("payload");
+        let payload = build_period_export(&conn, &scope, None, None, None, false).expect("payload");
         let models = payload["models"].as_object().expect("models object");
         assert!(!models.contains_key(""), "the empty model is dropped");
         assert_eq!(models.len(), 2);
@@ -2059,7 +1714,6 @@ mod tests {
         let scope = parse_period("all", pinned()).expect("known spec");
         let only_a = build_period_export(
             &conn,
-            &engine(),
             &scope,
             None,
             Some(&["-a-one".to_owned()]),
@@ -2072,7 +1726,6 @@ mod tests {
 
         let not_a = build_period_export(
             &conn,
-            &engine(),
             &scope,
             None,
             None,
@@ -2084,8 +1737,7 @@ mod tests {
 
         // An EMPTY include list is `None`, not "match nothing" — `if include:`.
         let empty_include =
-            build_period_export(&conn, &engine(), &scope, None, Some(&[]), None, false)
-                .expect("payload");
+            build_period_export(&conn, &scope, None, Some(&[]), None, false).expect("payload");
         assert_eq!(
             empty_include["projects"].as_array().expect("array").len(),
             2
@@ -2098,12 +1750,11 @@ mod tests {
         // `WHERE projects.provider = ''`, which would empty the export.
         let conn = seeded_store();
         let scope = parse_period("all", pinned()).expect("known spec");
-        let payload = build_period_export(&conn, &engine(), &scope, Some(""), None, None, false)
-            .expect("payload");
+        let payload =
+            build_period_export(&conn, &scope, Some(""), None, None, false).expect("payload");
         assert_eq!(payload["projects"].as_array().expect("array").len(), 2);
         let filtered =
-            build_period_export(&conn, &engine(), &scope, Some("codex"), None, None, false)
-                .expect("payload");
+            build_period_export(&conn, &scope, Some("codex"), None, None, false).expect("payload");
         assert_eq!(filtered["projects"].as_array().expect("array").len(), 1);
     }
 
@@ -2111,8 +1762,7 @@ mod tests {
     fn projects_sort_by_cost_descending_and_count_sessions_distinctly() {
         let conn = seeded_store();
         let scope = parse_period("all", pinned()).expect("known spec");
-        let payload = build_period_export(&conn, &engine(), &scope, None, None, None, false)
-            .expect("payload");
+        let payload = build_period_export(&conn, &scope, None, None, None, false).expect("payload");
         let projects = payload["projects"].as_array().expect("array");
         let costs: Vec<f64> = projects
             .iter()
@@ -2132,9 +1782,8 @@ mod tests {
     fn the_multi_period_rollup_shares_one_clock_across_all_three_windows() {
         let conn = empty_store();
         let payload =
-            build_multi_period_export(&conn, &engine(), None, None, None, false, pinned())
-                .expect("payload");
-        assert_eq!(payload["schema"], Value::from("stackunderflow.export.v1"));
+            build_multi_period_export(&conn, None, None, None, false, pinned()).expect("payload");
+        assert_eq!(payload["schema"], Value::from("staxtrace.export.v1"));
         assert_eq!(
             payload["generated"],
             Value::from("2026-07-31T12:34:56.789012+00:00")
@@ -2168,17 +1817,8 @@ mod tests {
     #[test]
     fn an_empty_store_still_renders_a_parseable_csv_with_headers() {
         let conn = empty_store();
-        let export = run_export(
-            &conn,
-            &engine(),
-            "csv",
-            Some("today"),
-            None,
-            None,
-            None,
-            &pinned,
-        )
-        .expect("export");
+        let export =
+            run_export(&conn, "csv", Some("today"), None, None, None, &pinned).expect("export");
         assert_eq!(
             export.text,
             "# period: today\n\
@@ -2192,17 +1832,8 @@ mod tests {
     #[test]
     fn the_json_export_key_order_is_the_literals() {
         let conn = empty_store();
-        let export = run_export(
-            &conn,
-            &engine(),
-            "json",
-            Some("all"),
-            None,
-            None,
-            None,
-            &pinned,
-        )
-        .expect("export");
+        let export =
+            run_export(&conn, "json", Some("all"), None, None, None, &pinned).expect("export");
         assert_eq!(
             export.text,
             "{\n  \"label\": \"all time\",\n  \"since\": null,\n  \"until\": null,\n  \
@@ -2221,13 +1852,11 @@ mod tests {
         // the four keys exist and are EMPTY, and the CSV path never even looks.
         let conn = seeded_store();
         let scope = parse_period("all", pinned()).expect("known spec");
-        let deep =
-            build_period_export(&conn, &engine(), &scope, None, None, None, true).expect("payload");
+        let deep = build_period_export(&conn, &scope, None, None, None, true).expect("payload");
         for key in ["activities", "tools", "mcp", "shell"] {
             assert!(deep[key].is_array(), "{key} is a list");
         }
-        let shallow = build_period_export(&conn, &engine(), &scope, None, None, None, false)
-            .expect("payload");
+        let shallow = build_period_export(&conn, &scope, None, None, None, false).expect("payload");
         assert_eq!(shallow["activities"], Value::Array(Vec::new()));
     }
 
@@ -2264,14 +1893,14 @@ mod tests {
         says("2031-01-01T00:00:01+00:00", &call("Edit"));
         says("2031-01-01T00:00:02+00:00", &call("Bash"));
         says("2031-01-01T00:00:03+00:00", &call("mcp__a__b"));
+        conn.execute_batch(LAST_TS).expect("the sessions' ends");
 
         let scope = Scope {
             since: Some(since.to_owned()),
             until: None,
             label: "test".to_owned(),
         };
-        let out =
-            build_period_export(&conn, &engine(), &scope, None, None, None, true).expect("payload");
+        let out = build_period_export(&conn, &scope, None, None, None, true).expect("payload");
         let names = |key: &str| -> Vec<(String, i64)> {
             out[key]
                 .as_array()

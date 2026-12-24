@@ -33,9 +33,8 @@ struct Session {
 /// Remove them from the store and from the search index at `index_path`, and
 /// count again what they were counted in. Returns how many there were.
 ///
-/// It goes a project at a time and can stop anywhere: a project still has its
-/// copies, and is found again, or its command names are missing, which
-/// [`recount_if_off`](crate::marts::watermark::recount_if_off) notices.
+/// It goes a project at a time and can stop anywhere: one that still has copies
+/// is found again.
 ///
 /// # Errors
 /// Any SQLite error. The next call does what this one left.
@@ -57,13 +56,12 @@ pub fn remove(
         if !keep_going() {
             break;
         }
-        // This reader passes over the copies, so it can go first.
+        // These pass over the copies, so they can go first.
         dims::refresh_message_dims(conn, &[*project_id])?;
+        command::recount_days(conn, *project_id)?;
         for session in sessions {
-            removed += remove_from(conn, *project_id, session)?;
+            removed += remove_from(conn, session)?;
         }
-        // Which command a reply belongs to is read off the message before it.
-        command::recount_project(conn, *project_id)?;
     }
     Ok(removed)
 }
@@ -100,7 +98,7 @@ fn sessions_with_copies(conn: &Connection) -> Result<BTreeMap<i64, Vec<Session>>
 }
 
 /// One commit, so nothing else waits long for its turn to write.
-fn remove_from(conn: &Connection, project_id: i64, session: &Session) -> Result<u64> {
+fn remove_from(conn: &Connection, session: &Session) -> Result<u64> {
     let mut removed = 0;
     in_one_commit(conn, || {
         removed = conn.execute(
@@ -110,10 +108,6 @@ fn remove_from(conn: &Connection, project_id: i64, session: &Session) -> Result<
         conn.execute(
             "UPDATE sessions SET message_count = MAX(message_count - ?, 0) WHERE id = ?",
             rusqlite::params![i64::try_from(removed)?, session.id],
-        )?;
-        conn.execute(
-            "DELETE FROM command_mart WHERE project_id = ?",
-            [project_id],
         )?;
         Ok(())
     })?;
@@ -195,10 +189,13 @@ mod tests {
     fn the_copies_go_and_what_they_changed_is_counted_again() {
         let c = stored_with_copies();
         watermark::refresh_all_marts(&c, "t").unwrap();
-        let name = "SELECT group_concat(command_name) FROM command_mart";
-        assert_eq!(one::<String>(&c, name), "freeform", "the copy hid it");
-        c.execute_batch("UPDATE project_mart SET total_user_messages = 9")
-            .unwrap();
+        let prompts = "SELECT command_count FROM command_day_mart";
+        assert_eq!(one::<i64>(&c, prompts), 2);
+        c.execute_batch(
+            "UPDATE project_mart SET total_user_messages = 9;
+             UPDATE command_day_mart SET command_count = 3;",
+        )
+        .unwrap();
 
         assert_eq!(remove(&c, None, &|| true).unwrap(), 2);
 
@@ -213,7 +210,7 @@ mod tests {
             one::<String>(&c, "SELECT group_concat(message_count) FROM sessions"),
             "2,2"
         );
-        assert_eq!(one::<String>(&c, name), "/review", "and only that");
+        assert_eq!(one::<i64>(&c, prompts), 2);
         assert_eq!(
             one::<i64>(&c, "SELECT total_user_messages FROM project_mart"),
             3

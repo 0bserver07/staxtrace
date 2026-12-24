@@ -265,7 +265,7 @@ mod tests {
         assert_eq!(
             plan("g", "/l/g", "ssh://box", None).expect_err("no path"),
             "ssh URL needs an absolute remote directory, e.g. \
-             ssh://host/srv/stackunderflow-sync (got 'ssh://box')"
+             ssh://host/srv/staxtrace-sync (got 'ssh://box')"
         );
     }
 

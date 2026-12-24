@@ -7,7 +7,7 @@
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 
-use super::{all, command, daily, max_event_id, model_day, provider_day, tool};
+use super::{all, daily, dims, in_one_commit, model_day, project, provider_day, session, tool};
 use crate::marts::MartBuilder as _;
 
 /// `watermark.get_watermark` — the current `last_event_id`, `0` when unset.
@@ -69,49 +69,65 @@ pub fn refresh_all_marts(conn: &Connection, now: &str) -> Result<Vec<(String, i6
         let old = get_watermark(conn, name)?;
         let new = mart.refresh(conn, old)?;
         set_watermark(conn, name, new, now)?;
+        // From the start means every project, by today's reading.
+        if name == "project" && old == 0 {
+            dims::all_counted(conn, now)?;
+        }
         out.push((name.to_string(), (new - old).max(0)));
     }
     Ok(out)
 }
 
-/// Recount the marts that used to be added to, if their totals are not the
-/// events'. Returns whether they were off.
+/// Recount what is summed from the events, if the sums are not the events'.
+/// Returns whether they were off.
 ///
-/// See [`super::replace_keys`] for how a window got counted twice. Nothing can do
-/// that any more, so this runs to the end once on a store that has such rows and
-/// finds nothing to do after. `tool` has no total to compare, so it is recounted
-/// with the others.
+/// Three things put them off, and each does so once per store: the marts used to
+/// be added to, and a window could be counted twice (see [`super::replace_keys`]);
+/// [`crate::replies::recount`] lets events count less than they did; and
+/// [`crate::ingest::sub_agents::adopt`] gives them to another session.
 ///
 /// # Errors
-/// Any SQLite error. Each mart is replaced in one commit, so a stop part-way
-/// leaves the rest for the next call.
+/// Any SQLite error. Each mart is replaced in one commit, the last one compared
+/// here last, so a stop part-way leaves the rest for the next call.
 pub fn recount_if_off(conn: &Connection) -> Result<bool> {
     let mut off = false;
-    for (mart, column) in [
-        ("daily", "message_count"),
-        ("provider_day", "message_count"),
-        ("model_day", "message_count"),
-        ("command", "event_count"),
-    ] {
+    for mart in ["daily", "provider_day", "model_day"] {
         off |= conn.query_row(
             &format!(
-                "SELECT (SELECT COALESCE(SUM({column}), 0) FROM {mart}_mart) \
-                     <> (SELECT COUNT(*) FROM usage_events WHERE id <= ?)"
+                "SELECT (SELECT COALESCE(SUM(message_count), 0) FROM {mart}_mart) \
+                     <> (SELECT COALESCE(SUM(calls), 0) FROM usage_events WHERE id <= ?)"
             ),
             [get_watermark(conn, mart)?],
             |row| row.get::<_, bool>(0),
         )?;
     }
+    off |= conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM session_mart) \
+             <> (SELECT COUNT(DISTINCT session_id) FROM usage_events WHERE id <= ?)",
+        [get_watermark(conn, "session")?],
+        |row| row.get::<_, bool>(0),
+    )?;
     if off {
-        daily::DailyMartBuilder.refresh(conn, 0)?;
-        provider_day::ProviderDayMartBuilder.refresh(conn, 0)?;
-        model_day::ModelDayMartBuilder.refresh(conn, 0)?;
-        tool::ToolMartBuilder.refresh(conn, 0)?;
-        // Not its `refresh`, which also re-reads every message of every project
-        // for `command_day_mart`. That one was always replaced.
-        command::replace_days(conn, 0, max_event_id(conn)?)?;
+        recount_from_events(conn)?;
     }
     Ok(off)
+}
+
+/// Every sum over the events again, from all of them. What the marts count from
+/// the messages themselves stays: prompts, replies, errors, commands a day.
+///
+/// # Errors
+/// Any SQLite error. Each mart is replaced in one commit.
+pub(crate) fn recount_from_events(conn: &Connection) -> Result<()> {
+    daily::DailyMartBuilder.refresh(conn, 0)?;
+    in_one_commit(conn, || {
+        session::SessionMartBuilder.rebuild_from_scratch(conn)
+    })?;
+    project::recount_from_events(conn)?;
+    provider_day::ProviderDayMartBuilder.refresh(conn, 0)?;
+    model_day::ModelDayMartBuilder.refresh(conn, 0)?;
+    tool::ToolMartBuilder.refresh(conn, 0)?;
+    Ok(())
 }
 
 /// The wave-3 gate's rebuild path: wipe every mart and rebuild it from event 0.
@@ -120,9 +136,8 @@ pub fn recount_if_off(conn: &Connection) -> Result<bool> {
 /// DELETEs** — the marts are rebuilt from the `usage_events` already in the
 /// store rather than from a re-normalised event stream. That separation is what
 /// makes the gate a *mart* gate: `usage_events.cost_usd` is frozen at
-/// normalisation time (DIV-001), so leaving the events untouched holds the rate
-/// card fixed by construction and no price-book state — primed or unprimed
-/// (DIV-016) — can reach a mart column.
+/// normalisation time (DIV-001), so leaving the events untouched holds the prices
+/// fixed.
 ///
 /// The watermark is stamped afterwards with the value `refresh` returned, which
 /// is what `refresh_all_marts` would have persisted; `rebuild_from_scratch`
@@ -134,9 +149,9 @@ pub fn rebuild_all_marts(conn: &Connection, now: &str) -> Result<Vec<(String, i6
 /// [`rebuild_all_marts`] with a per-mart progress callback.
 ///
 /// A full rebuild of the maintainer's store is a ~40-minute single-threaded
-/// grind — `tool_mart`'s session-count recompute and `command_mart`'s per-event
-/// prompt walk are both documented as unbounded by the watermark window — and a
-/// run with no output is indistinguishable from a hang. The callback receives
+/// grind — `tool_mart`'s session-count recompute is documented as unbounded by
+/// the watermark window — and a run with no output is indistinguishable from a
+/// hang. The callback receives
 /// `(mart_name, high_water_mark, seconds)` as each mart lands.
 pub fn rebuild_all_marts_with(
     conn: &Connection,
@@ -197,7 +212,7 @@ mod tests {
         assert!(out.iter().all(|(_, n)| *n == 0));
     }
 
-    /// Two days, two tools and a command, refreshed once; the rows of the marts
+    /// Two days and two tools, refreshed once; the rows of the marts
     /// that used to be added to.
     fn counted() -> Connection {
         let c = testdb::conn();
@@ -257,10 +272,6 @@ mod tests {
                 "tool_mart",
                 "tool_name, event_count, calls_total, session_count, cost_usd",
             ),
-            (
-                "command_mart",
-                "command_name, event_count, tokens_in, session_count, cost_usd",
-            ),
         ] {
             let joined = columns.replace(", ", " || ' ' || ");
             let mut stmt = c
@@ -280,7 +291,7 @@ mod tests {
     fn a_window_refreshed_twice_is_counted_once() {
         let c = counted();
         let before = rows(&c);
-        assert_eq!(before.len(), 2 + 2 + 2 + 2 + 2, "{before:#?}");
+        assert_eq!(before.len(), 2 + 2 + 2 + 2, "{before:#?}");
 
         c.execute("UPDATE mart_watermark SET last_event_id = 2", [])
             .unwrap();
@@ -299,9 +310,7 @@ mod tests {
 
         c.execute_batch(
             "UPDATE daily_mart SET message_count = message_count * 2, input_tokens = input_tokens * 2;
-             UPDATE tool_mart SET event_count = event_count * 2;
-             INSERT INTO command_mart (day, project_id, command_name, event_count)
-                 VALUES ('2025-01-01', 9, 'gone', 4);",
+             UPDATE tool_mart SET event_count = event_count * 2;",
         )
         .unwrap();
         assert!(recount_if_off(&c).unwrap());

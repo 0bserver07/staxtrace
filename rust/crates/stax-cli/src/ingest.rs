@@ -6,28 +6,12 @@
 //!   already-ported `/api/webhooks/{github,gitlab,ci}` endpoints on a dedicated
 //!   port, separate from the dashboard, so a tunnel can reach the receiver
 //!   without reaching the dashboard behind it.
-//! * `ingest github` — the REST backfill. **Not registered.** See below.
+//! * `ingest github` — asks `api.github.com` for a repository's pull requests
+//!   and workflow runs. It is the only command here that goes to the internet,
+//!   and only when it is typed.
 //!
-//! # Why `ingest github` is absent rather than stubbed
-//!
-//! `github_ingest.backfill_repo` makes outbound **HTTPS** calls to
-//! `api.github.com` — by its own module docstring, one of only three non-local
-//! hops in the codebase. A TLS client is an open architect manifest decision
-//! (**DIV-199**, filed for the pricing fetch), and this campaign's brief forbids
-//! live network from any harness. So the node is not in `Command`: `stax ingest
-//! github` reports an unknown subcommand, which is the tranche-2 rule — "they
-//! are absent from `Command` entirely, so `stax` reports an unknown command
-//! rather than a stub that lies".
-//!
-//! What IS ported is everything the fetch is built out of, as pure functions
-//! with no client: [`auth_headers`], [`pr_url`] / [`ci_url`], [`page_params`],
-//! [`rate_limit_message`] and the `--state` / `--max-pages` / `--format`
-//! validation. `rust/ingest-rest-differ.sh` compares each of them against the
-//! reference's own functions, so when DIV-199 lands the remaining work is
-//! wiring, not transcription. The *normalisers* and *upserts* were already
-//! ported in wave 5 — they live in `stax_server::routes::webhooks`, private,
-//! because the webhook receiver and the backfill share them exactly as the
-//! reference intends.
+//! What is received is stored by the functions the webhook endpoints use
+//! (`stax_server::routes::webhooks`).
 
 use std::path::PathBuf;
 
@@ -75,9 +59,8 @@ pub struct GithubArgs {
     /// The GitHub repository slug (e.g. 'octocat/hello-world').
     #[arg(long, value_name = "OWNER/REPO")]
     pub repo: String,
-    /// GitHub PAT. Falls back to $STAXTRACE_GITHUB_TOKEN, then
-    /// $GITHUB_TOKEN. Public repos work without one but rate-limit much
-    /// faster.
+    /// A GitHub token. Default: $STAXTRACE_GITHUB_TOKEN, else $GITHUB_TOKEN. A
+    /// public repository needs none, but GitHub then allows far fewer requests.
     #[arg(long)]
     pub token: Option<String>,
     /// PR state filter passed to the GitHub API.
@@ -87,7 +70,7 @@ pub struct GithubArgs {
     #[arg(long = "max-pages", default_value_t = 10,
           value_parser = clap::value_parser!(u32).range(1..=50))]
     pub max_pages: u32,
-    /// Skip the workflow-runs fetch — useful for quick PR-only refreshes.
+    /// Leave out the CI runs.
     #[arg(long = "no-ci")]
     pub no_ci: bool,
     /// Output format.
@@ -123,8 +106,7 @@ pub struct ServeArgs {
     /// Port to bind the receiver on.
     #[arg(long, default_value_t = 8096)]
     pub port: u16,
-    /// Bind address. Default 127.0.0.1 (loopback only). Override to 0.0.0.0 if
-    /// you're tunneling from a public webhook URL.
+    /// Address to listen on. By default only this machine can reach it.
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
 }
@@ -198,13 +180,18 @@ fn run_webhook_serve(args: &ServeArgs) -> Result<Output> {
         let _ = stdout.write_all(banner.as_bytes());
         let _ = stdout.flush();
     }
-    let status = std::process::Command::new(server_binary())
+    let mut child = std::process::Command::new(server_binary())
         .arg("--webhooks-only")
+        .arg("--stop-with-stdin")
         .arg("--host")
         .arg(&args.host)
         .arg("--port")
         .arg(args.port.to_string())
-        .status()?;
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    // As in `start`: the receiver stops when this process does.
+    let _leash = child.stdin.take();
+    let status = child.wait()?;
     Ok(Output {
         stdout: String::new(),
         stderr: String::new(),

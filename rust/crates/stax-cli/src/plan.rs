@@ -26,14 +26,6 @@
 //! not just its total. Both helpers now live in [`stax_reports::plans`] — see
 //! that module's tranche-3 note for why they moved out of the route.
 //!
-//! # `plan show` prices from the MANIFEST, and the route does not
-//!
-//! `cli.py` never calls `use_price_book_store`, so a CLI process prices from
-//! `data/models.toml` while a server process prices from the `price_book` table
-//! (RS-3-082's seam). [`crate::status::engine_for_cli`] is the manifest engine;
-//! using `stax_reports::pricing::engine` here would silently price a
-//! pre-backfill store off the wrong rates (law 2 / DIV-056).
-//!
 //! # `click.secho` is `click.echo` here
 //!
 //! `plan show` ends with two `secho` calls (`fg="green"`, `bold=True`). Click
@@ -52,7 +44,6 @@ use stax_reports::{burn, render};
 
 use crate::click::{Output, PROGRAM, UsageError};
 use crate::reports::open_store;
-use crate::status::{engine_for_cli, package_dir};
 
 /// `stax plan`.
 #[derive(Debug, Args)]
@@ -92,7 +83,7 @@ pub struct PlanSetArgs {
     /// Monthly budget in USD (required for 'custom', overrides preset otherwise).
     #[arg(long = "monthly-usd", value_name = "FLOAT")]
     pub monthly_usd: Option<f64>,
-    /// Day of month the budget resets (default 1).
+    /// Day of the month on which the budget starts anew.
     #[arg(long = "reset-day", value_name = "INTEGER", default_value_t = 1,
           value_parser = clap::value_parser!(i64).range(1..=31))]
     pub reset_day: i64,
@@ -201,9 +192,8 @@ fn period_spend(period_start: &str, period_end: &str) -> Result<f64> {
     let (since, until) = plans::window_bounds(period_start, period_end)
         .ok_or_else(|| anyhow::anyhow!("period_start is not an ISO date"))?;
     let conn = open_store()?;
-    let engine = engine_for_cli(package_dir().as_deref())?;
     let scope = Scope::new(Some(since), Some(until), "plan-period");
-    let report = build_report(&conn, &scope, None, None, &engine)?;
+    let report = build_report(&conn, &scope, None, None)?;
     Ok(report.total_cost)
 }
 

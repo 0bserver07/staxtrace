@@ -1,5 +1,5 @@
 {
-  "schema": "stackunderflow.adapter-capabilities/1",
+  "schema": "staxtrace.adapter-capabilities/1",
   "_comment": "Curated per-adapter fidelity table. This file is DATA, not code: services/support_matrix.py loads and validates it, tests assert it covers the discovered adapter set exactly, and no agent name is hardcoded in Python for it. Each entry's 'basis' cites where in the adapter/normalizer source the values were read from. 'emits_usage_events': false marks providers whose source can never yield billable events (with the reason in 'notes') — the adapter↔normalizer parity test reads it.",
   "adapters": {
     "claude": {
@@ -24,7 +24,7 @@
       }
     },
     "codex": {
-      "label": "Codex CLI",
+      "label": "Codex",
       "status": "supported",
       "resume": {
         "command": "codex resume {session_id}",
@@ -32,14 +32,14 @@
         "verified": "codex resume --help on a real install, 2026-07-10"
       },
       "emits_usage_events": true,
-      "notes": "OpenAI-shape usage; the reasoning token split is attributed.",
-      "basis": "normalize/codex.py:_reasoning_tokens — reasoning split kept",
+      "notes": "The command line, the desktop app and the editor extension; packed and archived logs too. Of what a tool answered the beginning is kept, or the end if it failed.",
+      "basis": "stax-adapters/src/codex/reader.rs",
       "fields": {
         "content_text": "full",
         "tokens": "exact",
         "cost": "exact",
         "tool_calls": "full",
-        "tool_output": "full",
+        "tool_output": "partial",
         "reasoning": "exact",
         "file_touches": "full"
       }
@@ -85,10 +85,10 @@
       "label": "Cline",
       "status": "supported",
       "emits_usage_events": true,
-      "notes": "Per-turn token and cost totals are exact, but tool calls and file touches are folded into message text, not attributed structurally.",
+      "notes": "Tokens and costs are exact. A reply carries the prompt before it instead of its own words, so prompts are not listed; tool calls are not read. All tasks are in one project.",
       "basis": "cline.py — ui_messages carry tokensIn/Out/cacheWrites/Reads + explicit cost; Record.tools=() (cline.py:213)",
       "fields": {
-        "content_text": "full",
+        "content_text": "partial",
         "tokens": "exact",
         "cost": "exact",
         "tool_calls": "none",
@@ -101,10 +101,10 @@
       "label": "KiloCode",
       "status": "beta",
       "emits_usage_events": true,
-      "notes": "Shares the Cline parser: exact token/cost totals, but no structured tool-call or file-touch attribution.",
+      "notes": "Read like Cline, with the same limits.",
       "basis": "cline.py — shared parser",
       "fields": {
-        "content_text": "full",
+        "content_text": "partial",
         "tokens": "exact",
         "cost": "exact",
         "tool_calls": "none",
@@ -117,10 +117,10 @@
       "label": "Roo Code",
       "status": "beta",
       "emits_usage_events": true,
-      "notes": "Shares the Cline parser: exact token/cost totals, but no structured tool-call or file-touch attribution.",
+      "notes": "Read like Cline, with the same limits.",
       "basis": "cline.py — shared parser",
       "fields": {
-        "content_text": "full",
+        "content_text": "partial",
         "tokens": "exact",
         "cost": "exact",
         "tool_calls": "none",

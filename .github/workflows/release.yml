@@ -11,6 +11,10 @@ name: Release
 # Trigger: pushing a `v*` tag. Also runnable by hand (workflow_dispatch) so the
 # artifacts for an ALREADY-published release can be built without re-tagging.
 #
+# Rehearsal: a pull request that changes this file runs `build` alone. Every
+# archive is built and smoke-tested on its own runner and can be downloaded from
+# the run; `publish` and `tap` do not run.
+#
 # Security shape (H3 of the 2026-11-13 review):
 # - `build` runs every crate build script, so it holds NO write token: it is
 #   `contents: read`, checks out without persisting credentials, uses no cache
@@ -37,6 +41,8 @@ on:
         description: 'Existing tag to build and upload assets for (e.g. v1.0.0)'
         required: true
         type: string
+  pull_request:
+    paths: ['.github/workflows/release.yml']
 
 permissions: {}
 
@@ -50,24 +56,24 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # `latest`, as GitHub retires the numbered ones: waiting for macos-13
+          # hung the v1.0.0 run for 24 h, and macos-14 went next. `publish` needs
+          # every leg, so one that never starts blocks the release.
           - target: aarch64-apple-darwin
-            os: macos-14
-            smoke: true
-          # Cross-built on Apple silicon: the macos-13 (Intel) runner is
-          # retired, and waiting for it hung the v1.0.0 run for 24 h. `publish`
-          # needs every leg, so a leg that never starts would block the release.
+            os: macos-latest
+          # Cross-built on Apple silicon.
           - target: x86_64-apple-darwin
-            os: macos-14
-            smoke: false
-          - target: x86_64-unknown-linux-gnu
+            os: macos-latest
+          # Static, so they run on any Linux. The v1.0.0 archives were linked
+          # against the runner's glibc (2.39) and failed on Debian 12 and on
+          # Ubuntu 23.10 and older.
+          - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
-            smoke: true
-          - target: aarch64-unknown-linux-gnu
+          - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
-            smoke: true
     env:
       TARGET: ${{ matrix.target }}
-      TAG: ${{ inputs.tag || github.ref_name }}
+      TAG: ${{ inputs.tag || (github.event_name == 'pull_request' && 'rehearsal') || github.ref_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -88,6 +94,11 @@ jobs:
           CHANNEL="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
           test -n "$CHANNEL"
           rustup toolchain install "$CHANNEL" --profile minimal --target "$TARGET"
+
+      # SQLite is C, so a musl target needs a musl C compiler.
+      - name: musl toolchain
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
 
       # The React bundle is embedded into stax-server at compile time by its
       # build.rs. A checkout builds from the committed dist under
@@ -116,16 +127,48 @@ jobs:
           mkdir -p ../dist
           tar -czf "../dist/${NAME}.tar.gz" -C "$(dirname "$STAGE")" "$NAME"
 
-      # Smoke-test only what this runner can execute natively; the x86_64
-      # macOS leg is cross-built on arm64.
+      # What a user does first, from the archive itself, on an empty machine: unpack
+      # it, start the dashboard, ask it for the page. The Intel build runs under
+      # Rosetta where the runner has it.
       - name: smoke
-        if: matrix.smoke
         shell: bash
         run: |
           set -euo pipefail
-          cd rust
-          "./target/${TARGET}/release/stax" --version
-          "./target/${TARGET}/release/stax-hooks" 2>&1 | grep -q usage
+          RUN=()
+          if [ "$TARGET" = x86_64-apple-darwin ]; then
+            if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+              echo "::notice::no Rosetta on this runner, the Intel build was not run"; exit 0
+            fi
+            RUN=(arch -x86_64)
+          fi
+          W="$(mktemp -d)"; tar -xzf "dist/staxtrace-${TAG}-${TARGET}.tar.gz" -C "$W"
+          BIN="$W/staxtrace-${TAG}-${TARGET}"; export HOME="$W/home"; mkdir -p "$HOME"
+          case "$TARGET" in *musl)
+            if ldd "$BIN/stax" 2>&1 | grep -q 'libc\.'; then echo "::error::not static"; exit 1; fi ;;
+          esac
+          ${RUN[@]+"${RUN[@]}"} "$BIN/stax" --version
+          # Without a hook's name it prints its usage, and exits with 2.
+          { ${RUN[@]+"${RUN[@]}"} "$BIN/stax-hooks" 2>&1 || true; } | grep -q usage
+          ${RUN[@]+"${RUN[@]}"} "$BIN/stax" start --headless --port 8099 > "$W/log" 2>&1 & PID=$!
+          for _ in $(seq 1 30); do
+            curl -fs -o "$W/page" http://127.0.0.1:8099/ && break; sleep 1
+          done
+          grep -qi '<title' "$W/page" || { cat "$W/log"; exit 1; }
+          curl -fs http://127.0.0.1:8099/api/projects > /dev/null
+          kill "$PID"; wait "$PID" || true
+
+          # Open to the network, it answers only those who have its token.
+          STAX_ALLOWED_HOSTS=localhost ${RUN[@]+"${RUN[@]}"} \
+            "$BIN/stax" start --headless --host 0.0.0.0 --port 8098 > "$W/log" 2>&1 & PID=$!
+          CODE=000
+          for _ in $(seq 1 30); do
+            CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8098/api/projects || true)"
+            [ "$CODE" = 000 ] || break; sleep 1
+          done
+          [ "$CODE" = 401 ] || { echo "::error::answered $CODE without the token"; cat "$W/log"; exit 1; }
+          curl -fs -H "Authorization: Bearer $(cat "$HOME/.staxtrace/access-token")" \
+            http://127.0.0.1:8098/api/projects > /dev/null
+          kill "$PID"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -135,6 +178,7 @@ jobs:
           retention-days: 7
 
   publish:
+    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -179,6 +223,97 @@ jobs:
         run: |
           set -euo pipefail
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --verify-tag --title "$TAG" --notes ""
+            # The notes are this version's CHANGELOG section, as tagged.
+            gh api "repos/${GH_REPO}/contents/CHANGELOG.md?ref=${TAG}" \
+              -H 'Accept: application/vnd.github.raw' > changelog.md
+            awk -v v="## [${TAG#v}]" 'index($0, v) == 1 {on=1; next} on && /^## \[/ {exit} on' \
+              changelog.md > notes.md
+            test -s notes.md || echo "See CHANGELOG.md." > notes.md
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md
           fi
           gh release upload "$TAG" dist/*.tar.gz dist/*.tar.gz.sha256 --clobber
+
+  # Point the Homebrew formula at this release. The whole formula is written, so
+  # it cannot drift from what was published. Needs a TAP_PUSH_TOKEN secret (a
+  # fine-grained token with contents:write on the tap and nothing else). Without
+  # it the formula is printed in the run summary, to be committed by hand.
+  tap:
+    if: github.event_name != 'pull_request'
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions: {}
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      TAP_PUSH_TOKEN: ${{ secrets.TAP_PUSH_TOKEN }}
+    steps:
+      - name: formula
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          sha() { curl -fsSL "$BASE/staxtrace-${TAG}-$1.tar.gz.sha256" | awk '{print $1}'; }
+          block() {
+            printf '      url "%s/releases/download/v#{version}/staxtrace-v#{version}-%s.tar.gz"\n' \
+              "https://github.com/${GITHUB_REPOSITORY}" "$1"
+            printf '      sha256 "%s"\n' "$(sha "$1")"
+          }
+          {
+            cat <<EOF
+          class Staxtrace < Formula
+            desc "Local memory and usage history for AI coding agents"
+            homepage "https://github.com/${GITHUB_REPOSITORY}"
+            version "${TAG#v}"
+            license "MIT"
+
+            livecheck do
+              url :homepage
+              strategy :github_latest
+            end
+
+            on_macos do
+              on_arm do
+          $(block aarch64-apple-darwin)
+              end
+              on_intel do
+          $(block x86_64-apple-darwin)
+              end
+            end
+
+            on_linux do
+              on_arm do
+          $(block aarch64-unknown-linux-musl)
+              end
+              on_intel do
+          $(block x86_64-unknown-linux-musl)
+              end
+            end
+
+            def install
+              bin.install "stax", "stax-server", "stax-hooks"
+            end
+
+            def caveats
+              "Get started:  stax init"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/stax --version")
+            end
+          end
+          EOF
+          } > staxtrace.rb
+          ruby -c staxtrace.rb
+          grep -cE 'sha256 "[0-9a-f]{64}"' staxtrace.rb | grep -qx 4
+          { echo '```ruby'; cat staxtrace.rb; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$TAP_PUSH_TOKEN" ]; then
+            echo "::notice::TAP_PUSH_TOKEN is not set; commit the formula in the run summary to homebrew-tap"
+            exit 0
+          fi
+          git clone -q "https://x-access-token:${TAP_PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY_OWNER}/homebrew-tap.git" tap
+          cp staxtrace.rb tap/Formula/staxtrace.rb
+          cd tap
+          git config user.name staxtrace-release
+          git config user.email release@users.noreply.github.com
+          if git diff --quiet; then echo "formula already current"; exit 0; fi
+          git commit -qam "staxtrace ${TAG#v}"
+          git push -q

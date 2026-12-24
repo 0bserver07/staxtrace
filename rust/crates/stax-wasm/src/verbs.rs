@@ -279,14 +279,17 @@ fn file_report(
     path: &str,
     options: &Options,
 ) -> Result<(Vec<SessionMatch>, Vec<SessionMatch>, RiskSummary)> {
-    let failure_modes = queries::find_failure_modes_for_file(
+    let mut failure_modes = queries::find_failure_modes_for_file(
         conn,
         path,
         options.since.as_deref(),
         options.limit,
         queries::outcome::DEFAULT_MIN_OUTCOME_CONFIDENCE,
     )?;
-    let touching = queries::find_sessions_touching_file_indexed(conn, None, path, options.limit)?;
+    let mut touching =
+        queries::find_sessions_touching_file_indexed(conn, None, path, options.limit)?;
+    queries::name_folders(conn, &mut failure_modes);
+    queries::name_folders(conn, &mut touching);
     let risk = queries::file_risk_summary(conn, path, options.since.as_deref(), 5)?;
     Ok((failure_modes, touching, risk))
 }
@@ -361,7 +364,9 @@ fn worked(conn: &Connection, action: &str, options: &Options) -> Result<Outcome>
 
     // No native budget path on this query — pack the recency-ordered matches
     // here so `--context-budget` still applies (`rank_fn=None`).
-    let (kept, dropped, _used) = queries::rank::pack_within_budget(matches, budget.tokens, None);
+    let (mut kept, dropped, _used) =
+        queries::rank::pack_within_budget(matches, budget.tokens, None);
+    queries::name_folders(conn, &mut kept);
     Ok(Outcome::ok(envelope_line(
         "worked",
         echo,

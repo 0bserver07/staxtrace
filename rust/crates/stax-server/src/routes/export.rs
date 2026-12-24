@@ -163,15 +163,9 @@ fn build_export(
     let conn = state
         .connect()
         .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    // LAW 2 / DIV-056: the running server prices from the primed `price_book`,
-    // never from the manifest-only `default_engine()`. A 2% gap hides here and
-    // no test on an unprimed store can see it.
-    let engine = crate::pricing::engine(&conn, state.package_dir())
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
 
     run_export(
         &conn,
-        &engine,
         format,
         period,
         provider,

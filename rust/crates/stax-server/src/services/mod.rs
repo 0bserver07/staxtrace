@@ -63,7 +63,6 @@ pub mod messages;
 // | [`patterns`] | `reports/patterns.py` | `routes/patterns.rs` |
 // | [`playback`] | `services/playback.py` | `routes/playback.rs` |
 // | [`playback_fs`] | `services/playback_fs.py` | `routes/playback.rs` |
-// | [`pricing_refresh`] | `routes/misc.py::refresh_pricing` | `routes/misc.rs` |
 // | [`risk`] | `services/risk.py` | [`playback`] |
 // | [`session_compare`] | `routes/sessions.py::compare_sessions` | `routes/sessions.rs` |
 // | [`worktrees`] | `services/worktrees.py` | `routes/worktrees.rs` |
@@ -75,10 +74,11 @@ pub mod messages;
 pub mod agent_teams;
 pub mod etl_backfill;
 pub mod live;
+pub mod meta_agent;
 pub mod ollama_proxy;
 pub mod playback;
 pub mod playback_fs;
-pub mod pricing_refresh;
+pub mod said;
 pub mod session_compare;
 pub mod static_analysis;
 

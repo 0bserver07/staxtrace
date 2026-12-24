@@ -42,9 +42,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::ControlFlow;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 use serde_json::{Map, Value};
 use stax_adapters::claude::is_request_copy;
+use stax_etl::stats::line::line;
 use stax_etl::stats::pydatetime::{PyDateTime, parse_ts};
 use stax_etl::stats::pytext::{py_repr, py_str, py_strip, py_truthy};
 
@@ -87,8 +88,19 @@ pub struct MessageRow {
     pub seq: i64,
     /// `messages.timestamp` — an ISO-8601 string, or NULL.
     pub timestamp: Option<String>,
-    /// `messages.raw_json` — the transcript envelope.
-    pub raw_json: Option<String>,
+    /// The message as a line of Claude Code's log, whichever agent wrote it.
+    pub line: Map<String, Value>,
+}
+
+/// The agent a session is of.
+fn provider_of(conn: &Connection, session_fk: i64) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT provider FROM projects WHERE id = (SELECT project_id FROM sessions WHERE id = ?)",
+        [session_fk],
+        |row| row.get(0),
+    )
+    .optional()
+    .map(Option::flatten)
 }
 
 /// Hand over the assistant messages of one session in order, until `visit`
@@ -101,18 +113,21 @@ pub fn each_message(
     session_fk: i64,
     mut visit: impl FnMut(MessageRow) -> ControlFlow<()>,
 ) -> rusqlite::Result<()> {
+    let provider = provider_of(conn, session_fk)?;
     let mut stmt = conn.prepare(
         "SELECT id, session_fk, seq, timestamp, raw_json \
          FROM messages WHERE session_fk = ? AND +role = 'assistant' ORDER BY seq",
     )?;
     let mut rows = stmt.query([session_fk])?;
     while let Some(row) = rows.next()? {
+        let id = row.get::<_, Option<i64>>(0)?.unwrap_or(0);
+        let raw: Option<String> = row.get(4)?;
         let message = MessageRow {
-            id: row.get::<_, Option<i64>>(0)?.unwrap_or(0),
+            id,
             session_fk: row.get::<_, Option<i64>>(1)?.unwrap_or(0),
             seq: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
             timestamp: row.get(3)?,
-            raw_json: row.get(4)?,
+            line: envelope(conn, provider.as_deref(), id, raw.as_deref())?,
         };
         if visit(message).is_break() {
             break;
@@ -143,7 +158,8 @@ pub struct PlaybackEvent {
     pub target_path: Option<String>,
     /// UTF-8 **byte** length of the result text (or of what was written).
     pub byte_count: Option<i64>,
-    /// `captured_events` first, then the transcript's `is_error`, else unknown.
+    /// Whether it worked, by `captured_events` or else by its result. `None` when
+    /// there is no result.
     pub success: Option<bool>,
     /// `int((result_ts - call_ts).total_seconds() * 1000)`, when non-negative.
     pub duration_ms: Option<i64>,
@@ -202,17 +218,21 @@ pub fn loads(blob: Option<&str>) -> Option<Value> {
     serde_json::from_str(blob).ok()
 }
 
-/// `_envelope` — the top-level transcript object, or `{}`.
+/// The message as a line of Claude Code's log, or `{}` when it can't be read.
 ///
 /// Empty for a request copy as well: its calls and results have lines of their
 /// own, with the time a copy lacks.
-#[must_use]
-pub fn envelope(raw_json: Option<&str>) -> Map<String, Value> {
-    match loads(raw_json) {
+fn envelope(
+    conn: &Connection,
+    provider: Option<&str>,
+    id: i64,
+    raw_json: Option<&str>,
+) -> rusqlite::Result<Map<String, Value>> {
+    Ok(match line(conn, provider, id, raw_json)? {
         Some(line) if is_request_copy(&line) => Map::new(),
         Some(Value::Object(map)) => map,
         _ => Map::new(),
-    }
+    })
 }
 
 /// `_content_blocks` — `envelope["message"]["content"]` when both are the right
@@ -281,8 +301,10 @@ pub fn stringify_result_content(content: Option<&Value>) -> String {
 pub struct ResultInfo {
     /// What the tool returned.
     pub text: String,
-    /// The error flag, where the transcript has one.
-    pub is_error: Option<bool>,
+    /// How long it was, if the store has only a part of it.
+    pub size: Option<i64>,
+    /// Whether the tool failed. Agents often say so only when it did.
+    pub is_error: bool,
     /// When the message with the result was written.
     pub ts: Option<String>,
 }
@@ -293,9 +315,8 @@ pub struct ResultInfo {
 /// A result comes after its call, so the look starts at `from`, the `seq` of the
 /// first call, and ends with the last result.
 ///
-/// The Claude Code `toolUseResult` field on the same user message supplies the
-/// error flag **only** when the block itself carries no boolean `is_error`; the
-/// block's `content` is always the canonical text.
+/// `toolUseResult`, which Claude Code adds to the message, says whether it failed
+/// only where the block itself doesn't.
 ///
 /// # Errors
 /// Any SQLite failure.
@@ -306,9 +327,10 @@ pub fn find_results<T>(
     mut calls: HashMap<String, T>,
     mut found: impl FnMut(T, ResultInfo),
 ) -> rusqlite::Result<Vec<T>> {
+    let provider = provider_of(conn, session_fk)?;
     let mut stmt = conn.prepare(
-        "SELECT timestamp, raw_json FROM messages \
-         WHERE session_fk = ? AND seq >= ? AND +role = 'user' ORDER BY seq",
+        "SELECT timestamp, raw_json, id FROM messages \
+         WHERE session_fk = ? AND seq >= ? AND +role IN ('user', 'tool') ORDER BY seq",
     )?;
     let mut rows = stmt.query([session_fk, from])?;
     while !calls.is_empty()
@@ -318,7 +340,7 @@ pub fn find_results<T>(
         let Some(raw) = raw.filter(|raw| raw.contains("tool_result")) else {
             continue;
         };
-        let env = envelope(Some(&raw));
+        let env = envelope(conn, provider.as_deref(), row.get(2)?, Some(&raw))?;
         // `for k in ("is_error", "isError")` — the FIRST key holding a real
         // bool wins; a non-bool under `is_error` does not stop the loop.
         let mut tur_is_error: Option<bool> = None;
@@ -342,15 +364,13 @@ pub fn find_results<T>(
             else {
                 continue;
             };
-            let is_error = match map.get("is_error") {
-                Some(Value::Bool(flag)) => Some(*flag),
-                _ => tur_is_error,
-            };
+            let is_error = map.get("is_error").and_then(Value::as_bool);
             found(
                 call,
                 ResultInfo {
                     text: stringify_result_content(map.get("content")),
-                    is_error,
+                    size: map.get("size").and_then(Value::as_i64),
+                    is_error: is_error.or(tur_is_error).unwrap_or(false),
                     ts: row.get(0)?,
                 },
             );
@@ -1011,8 +1031,7 @@ impl<'a> Events<'a> {
 
     /// Add the calls of one message. `Break` when there is one too many.
     fn add(&mut self, row: &MessageRow, session_id: &str, failed: bool) -> ControlFlow<()> {
-        let env = envelope(row.raw_json.as_deref());
-        for block in content_blocks(&env) {
+        for block in content_blocks(&row.line) {
             let Value::Object(map) = block else { continue };
             if map.get("type").and_then(Value::as_str) != Some("tool_use") {
                 continue;
@@ -1045,7 +1064,6 @@ impl<'a> Events<'a> {
                 summary: "(unparseable)".to_owned(),
                 target_path: None,
                 byte_count: None,
-                // captured_events (authoritative) > transcript is_error > unknown.
                 success: (failed && tname.is_some()).then_some(false),
                 duration_ms: None,
                 payload_excerpt: String::new(),
@@ -1084,10 +1102,10 @@ impl<'a> Events<'a> {
         let text = result.map(|info| info.text.as_str());
         event.summary = summarize_tool_call(&event.tool_name, Some(input), text);
         event.target_path = input_path(input);
-        event.byte_count = byte_count(&event.tool_name, input, text);
-        event.success = event
-            .success
-            .or_else(|| result.and_then(|info| info.is_error).map(|error| !error));
+        event.byte_count = result
+            .and_then(|info| info.size)
+            .or_else(|| byte_count(&event.tool_name, input, text));
+        event.success = event.success.or_else(|| result.map(|info| !info.is_error));
         event.duration_ms =
             duration_ms(Some(&event.ts), result.and_then(|info| info.ts.as_deref()));
         if self.include_payload {
@@ -1243,18 +1261,27 @@ pub fn project_timeline_page(
     let mut order = conn.prepare(&sql)?;
     let mut rows = order.query(rusqlite::params_from_iter(params))?;
     let mut json = conn.prepare("SELECT raw_json FROM messages WHERE id = ?")?;
+    let provider: Option<String> = conn
+        .query_row(
+            "SELECT provider FROM projects WHERE id = ?",
+            [project_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
 
     let filter = norm_filter(tool_filter);
     let mut events = Events::new(filter.as_deref(), limit, include_payload);
     let mut truncated = false;
     while !truncated && let Some(row) = rows.next()? {
         let id = row.get::<_, Option<i64>>(0)?.unwrap_or(0);
+        let raw: Option<String> = json.query_row([id], |row| row.get(0))?;
         let message = MessageRow {
             id,
             session_fk: row.get::<_, Option<i64>>(1)?.unwrap_or(0),
             seq: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
             timestamp: row.get(3)?,
-            raw_json: json.query_row([id], |row| row.get(0))?,
+            line: envelope(conn, provider.as_deref(), id, raw.as_deref())?,
         };
         // `.get(fk, "")` — an orphan row yields the empty string.
         let sid = sid_by_fk
@@ -1560,7 +1587,7 @@ mod tests {
     fn seeded() -> Connection {
         let conn = Connection::open_in_memory().expect("open");
         conn.execute_batch(
-            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT);
+            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT, provider TEXT);
              CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER,
                  session_id TEXT, last_ts TEXT);
              CREATE TABLE messages (id INTEGER PRIMARY KEY, session_fk INTEGER,
@@ -1612,8 +1639,8 @@ mod tests {
         assert_eq!(events[0].summary, "Read b/c.py");
         assert_eq!(events[0].byte_count, Some(9));
         assert_eq!(events[0].duration_ms, Some(2000));
-        // No `is_error` on the block and no `toolUseResult` → unknown.
-        assert_eq!(events[0].success, None);
+        // It has a result, and nothing says that it failed.
+        assert_eq!(events[0].success, Some(true));
         assert_eq!(events[1].summary, "Bash: pytest");
         assert_eq!(events[1].success, Some(false));
         assert_eq!(events[1].session_id, "sess");

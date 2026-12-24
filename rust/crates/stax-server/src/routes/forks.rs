@@ -55,10 +55,9 @@
 //!
 //! # LAW 7 clearance
 //!
-//! Read-only. The one `SELECT` is a join over `messages`/`sessions`/`projects`,
-//! the signature query reads `sessions`, the pricing engine reads `models.toml`
-//! plus the `price_book` table, and the only mutable state is this module's
-//! in-process memo. Both sidecar rows are safe to execute.
+//! Read-only. The one `SELECT` is a join over `messages`, `sessions` and
+//! `usage_events`, the signature query reads `sessions`, and the only mutable
+//! state is this module's in-process memo. Both sidecar rows are safe to execute.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -231,13 +230,7 @@ fn analyze_forks_cached(
         return Ok(report);
     }
 
-    // LAW 2: the engine is built from the live connection's `price_book`, never
-    // from `default_engine()`'s bare manifest — a silent 2% error (DIV-056) on
-    // the one module whose job is attributing dollars to sidechains. Built here
-    // rather than by the caller so a cache HIT does not pay for it.
-    let engine = crate::pricing::engine(conn, state.package_dir())
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    let report = analyze_forks(conn, Some(scope), project_ids, TOP_N, &engine);
+    let report = analyze_forks(conn, Some(scope), project_ids, TOP_N);
     cache()
         .lock()
         .map_err(|err| lock_error(&err))?
@@ -359,8 +352,7 @@ async fn get_forks(State(state): State<AppState>, RawQuery(raw): RawQuery) -> Ha
         .await
         .map_err(|err| join_failure(&err))??;
 
-    let currency = active_currency_payload(&state.config().currency)
-        .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let currency = active_currency_payload(&state.config().currency);
     let rate = currency
         .get("rate_from_usd")
         .and_then(Value::as_f64)
@@ -666,21 +658,20 @@ mod tests {
                                     session_id TEXT, last_ts TEXT, message_count INTEGER);
              CREATE TABLE messages (
                  id INTEGER PRIMARY KEY, session_fk INTEGER, seq INTEGER, timestamp TEXT,
-                 role TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER,
-                 cache_create_tokens INTEGER, cache_read_tokens INTEGER,
-                 is_sidechain INTEGER, uuid TEXT, parent_uuid TEXT, speed TEXT);
+                 is_sidechain INTEGER, uuid TEXT, parent_uuid TEXT);
+             CREATE TABLE usage_events (
+                 id INTEGER PRIMARY KEY, source_message_fk INTEGER UNIQUE, cost_usd REAL,
+                 input_tokens INTEGER, output_tokens INTEGER,
+                 cache_create_tokens INTEGER, cache_read_tokens INTEGER);
              INSERT INTO projects VALUES (1, '-p-one', 'anthropic');
              INSERT INTO sessions VALUES (7, 1, 'sess-a', '2026-07-01T09:00:00+00:00', 3);
              INSERT INTO messages VALUES
-                 (1, 7, 1, '2026-07-01T00:00:00+00:00', 'user', NULL, 0,0,0,0, 0, 'a', NULL, NULL),
-                 (2, 7, 2, '2026-07-01T01:00:00+00:00', 'user', NULL, 0,0,0,0, 1, 'b', 'a',  NULL),
-                 (3, 7, 3, '2026-07-01T09:00:00+00:00', 'user', NULL, 0,0,0,0, 0, 'c', 'a',  NULL);",
+                 (1, 7, 1, '2026-07-01T00:00:00+00:00', 0, 'a', NULL),
+                 (2, 7, 2, '2026-07-01T01:00:00+00:00', 1, 'b', 'a'),
+                 (3, 7, 3, '2026-07-01T09:00:00+00:00', 0, 'c', 'a');",
         )
         .expect("seed");
         drop(conn);
-        // The pricing engine needs the SHIPPED manifest — LAW 2's engine is
-        // built from it plus the store's `price_book`, so `package_dir` cannot
-        // be the scratch dir here the way it can for a route that never prices.
         let package = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
         AppState::new(store, package, Config::default())
     }

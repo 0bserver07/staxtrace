@@ -7,7 +7,7 @@ description: Use when the user references a PAST DECISION, choice, or rationale 
 
 ## Why this skill exists
 
-The user often references decisions made in past sessions ("we decided to use SQLite", "I told you to skip X", "we landed on the Y approach last week"). Without searching history, the agent either guesses (often wrong) or asks the user to re-explain — both are bad. StackUnderflow indexes every message across every session; full-text search returns the matching excerpt + the session where it was said, so the agent can cite the decision back to the user.
+The user often references decisions made in past sessions ("we decided to use SQLite", "I told you to skip X", "we landed on the Y approach last week"). Without searching history, the agent either guesses (often wrong) or asks the user to re-explain — both are bad. staxtrace indexes every message across every session; full-text search returns the matching excerpt + the session where it was said, so the agent can cite the decision back to the user.
 
 ## When this skill fires
 
@@ -29,7 +29,7 @@ Do NOT fire for:
 ## Step 1: search past sessions
 
 ```bash
-stackunderflow search-past-decisions "<query>" --format json --limit 10
+stax search-past-decisions "<query>" --format json --limit 10
 ```
 
 Build the query from the user's reference — the substantive nouns/verbs, not the question scaffolding. Examples:
@@ -91,18 +91,14 @@ Three retries is the budget. After that, tell the user the search came up empty 
 Default `--format json` is for agent consumption. When the user asks "show me what we said about X" or wants to read the raw history, run:
 
 ```bash
-stackunderflow search-past-decisions "<query>" --limit 10
+stax search-past-decisions "<query>" --limit 10
 ```
 
 Text output renders the matching excerpts with session ids, timestamps, and a snippet — readable as a search-result list.
 
-## Alternate path: MCP
-
-If the StackUnderflow MCP server is connected, the equivalent is the `search_past_decisions` tool with the same arguments. The CLI is the universally-available fallback.
-
 ## Cost
 
-Local SQLite FTS query — no network, no LLM call. <500 ms even on 200K-event stores. Run liberally; an empty result is also a useful signal.
+Local SQLite query: no network, no LLM call. Run it freely; an empty result is also a useful signal.
 
 ## Trust
 

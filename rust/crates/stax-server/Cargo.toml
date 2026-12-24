@@ -34,6 +34,8 @@ clap = { workspace = true }
 # one line, `mime_guess` joining this crate's dependency list.
 mime_guess = { version = "2.0.5", default-features = false }
 rusqlite = { workspace = true }
+# What `routes/tags.rs` looks for in what was said, as in `stax-reports`.
+regex = "1.12"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { workspace = true }
 stax-core = { workspace = true }

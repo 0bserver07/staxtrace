@@ -1,13 +1,13 @@
 ---
 name: find-related-sessions
-description: Use when the user references a SPECIFIC FILE in a coding task — "fix the bug in routes/cost.py", "what was that change to api.ts about", "refactor python-legacy: store/queries.py", or any request that names a path. Surfaces past sessions that read or wrote that file so the work is grounded in prior context (recent edits, why the file is shaped that way, half-finished refactors).
+description: Use when the user references a SPECIFIC FILE in a coding task — "fix the bug in routes/cost.py", "what was that change to api.ts about", "refactor store/queries.py", or any request that names a path. Surfaces past sessions that read or wrote that file so the work is grounded in prior context (recent edits, why the file is shaped that way, half-finished refactors).
 ---
 
 # Find sessions related to a specific file
 
 ## Why this skill exists
 
-When the user mentions a specific file, prior work touching that file is the highest-signal context available. StackUnderflow's per-message tool index records which files each session read or wrote. One CLI call returns the recent sessions that touched the path — so you know what the last change was, why it was made, and whether the user's current request continues or contradicts it.
+When the user mentions a specific file, prior work touching that file is the highest-signal context available. staxtrace's per-message tool index records which files each session read or wrote. One CLI call returns the recent sessions that touched the path — so you know what the last change was, why it was made, and whether the user's current request continues or contradicts it.
 
 ## When this skill fires
 
@@ -15,7 +15,7 @@ Trigger when the user's request includes a concrete file path (with extension or
 
 - "Fix the bug in `routes/cost.py`"
 - "What was that change to `api.ts` about?"
-- "Why is `python-legacy: store/queries.py` so long?"
+- "Why is `store/queries.py` so long?"
 - "Refactor `src/components/Dashboard.tsx`"
 - "Can you look at `tests/test_aggregator.py`?"
 
@@ -28,7 +28,7 @@ Do NOT fire for:
 ## Step 1: surface sessions touching the file
 
 ```bash
-stackunderflow find-sessions-touching-file <path> --format json --limit 5 --mode any
+stax find-sessions-touching-file <path> --format json --limit 5 --mode any
 ```
 
 The `<path>` argument can be relative to the user's cwd or absolute — both work. The CLI normalizes against the project's session index.
@@ -67,18 +67,14 @@ Sessions come back newest-first. The `snippet` summarizes what each session was 
 Default `--format json` is for agent consumption. When the user asks "show me sessions that touched X" or "when was Y last edited", use the human-readable form:
 
 ```bash
-stackunderflow find-sessions-touching-file <path> --mode write --limit 10
+stax find-sessions-touching-file <path> --mode write --limit 10
 ```
 
 Text output is sorted newest-first with timestamps and one-line snippets — readable as a changelog of who-touched-what.
 
-## Alternate path: MCP
-
-If the StackUnderflow MCP server is connected, the equivalent is the `find_sessions_touching_file` tool with the same arguments. The CLI is the fallback because it's universally available.
-
 ## Cost
 
-Local SQLite query — no network, no LLM call. <100 ms even on large stores. Run liberally.
+Local SQLite query: no network, no LLM call. Run it freely.
 
 ## Trust
 

@@ -1,33 +1,10 @@
 //! `reports/aggregate.py` — the cross-project rollup behind `/api/plan`,
 //! `/api/export` and `stax month`.
 //!
-//! | Item | Python | Rust |
-//! |---|---|---|
-//! | `build_report` | the whole rollup | [`build_report`] |
-//! | `_has_usage_events` | the mart gate | [`has_usage_events`] |
-//! | `_per_slug_from_usage_events` | post-backfill path | private |
-//! | `_per_slug_from_messages` | pre-backfill fallback | private |
-//!
-//! `usage_events.cost_usd` is the source of truth: it was normalised once on
-//! ingest by the live pricer, it already carries the `speed='fast'` priority
-//! multiplier, and it already encodes the 1/N attribution contract the marts
-//! define. This module just sums it. The `messages`-based path exists only for
-//! a store where the ETL backfill has not run — a fresh install — and
-//! re-derives cost from `(input_tokens, output_tokens, model, speed)`, which
-//! mis-prices anything whose model alias canonicalised differently.
+//! `usage_events.cost_usd` is the source of truth, and this module just sums it.
 //!
 //! # What is load-bearing
 //!
-//! * **The gate is "exists AND has at least one row."** An empty
-//!   `usage_events` is not "zero spend", it is "not backfilled yet", and the
-//!   two paths give materially different numbers. A store where the gate flips
-//!   is exactly where an unported branch would hide, so both are ported.
-//! * **The two paths do not agree on the upper bound.**
-//!   `_per_slug_from_usage_events` filters `ts <= :until` (inclusive);
-//!   `_per_slug_from_messages` filters `timestamp < :until` (half-open),
-//!   through both `cross_project_daily_totals` and its own session query. That
-//!   is inconsistent in the reference and it is reproduced, not reconciled
-//!   (DIV-090).
 //! * **`if since:` is truthiness.** An empty-string bound is falsy, so the
 //!   clause is omitted entirely rather than compared against `""` — which as a
 //!   lexicographic lower bound would have matched everything anyway, but as an
@@ -39,19 +16,14 @@
 //! * **`total_cost` starts at the FLOAT `0.0` and accumulates with `+=`.** Not
 //!   `sum()`, so the accumulation is plain (law 3), and the seed being a float
 //!   means an empty report renders `0.0` rather than `0`.
-//! * **Pricing is injected.** The fallback path takes a `&PricingEngine` built
-//!   by `crate::pricing::engine`, never `default_engine()` — the
-//!   manifest-vs-primed-`price_book` seam is a 2% silent mispricing that no
-//!   test on an unprimed store can catch (law 2 / DIV-056).
 
 use std::collections::HashMap;
 
 use rusqlite::Connection;
 use serde_json::{Map, Value};
-use stax_etl::pricing::RawTokens;
-use stax_etl::pricing::costs::PricingEngine;
 
 use crate::scope::Scope;
+use crate::worktrees::is_worktree_slug;
 
 /// One row of `by_project`. Key order is the dict-literal order.
 #[derive(Debug, Clone, PartialEq)]
@@ -134,8 +106,7 @@ struct Entry {
 /// An insertion-ordered `dict[str, Entry]`.
 ///
 /// A plain `HashMap` would lose the ordering the stable sort tie-breaks on; a
-/// plain `Vec` would make the fallback path's `setdefault` quadratic over the
-/// per-(slug, day, model, speed) rollup. So: both.
+/// plain `Vec` would make every lookup a walk over the slugs. So: both.
 #[derive(Debug, Default)]
 struct PerSlug {
     order: Vec<(String, Entry)>,
@@ -179,26 +150,47 @@ pub fn build_report(
     scope: &Scope,
     include: Option<&[String]>,
     exclude: Option<&[String]>,
-    engine: &PricingEngine,
+) -> rusqlite::Result<Report> {
+    build_report_for(conn, scope, None, include, exclude)
+}
+
+/// [`build_report`] for the projects of one provider, or of all.
+///
+/// # Errors
+/// As [`build_report`].
+pub fn build_report_for(
+    conn: &Connection,
+    scope: &Scope,
+    provider: Option<&str>,
+    include: Option<&[String]>,
+    exclude: Option<&[String]>,
 ) -> rusqlite::Result<Report> {
     let since = truthy(scope.since.as_deref());
     let until = truthy(scope.until.as_deref());
 
-    let per_slug = if has_usage_events(conn)? {
-        per_slug_from_usage_events(conn, since, until)?
-    } else {
-        per_slug_from_messages(conn, since, until, engine)?
-    };
+    let per_slug = per_slug(conn, provider, since, until)?;
 
-    // `{k: v for k, v in per_slug.items() if k in include}` — a comprehension,
-    // so the surviving entries keep the map's order, not the filter list's.
-    let mut rows = per_slug.order;
-    if let Some(include) = include {
-        rows.retain(|(slug, _)| include.iter().any(|wanted| wanted == slug));
+    // What was done in a worktree belongs to its project, unless somebody asks
+    // for the worktree itself.
+    let on = |names: Option<&[String]>, slug: &str| {
+        names.is_some_and(|names| names.iter().any(|name| name == slug))
+    };
+    let mut merged = PerSlug::default();
+    for (slug, data) in per_slug.order {
+        let project = is_worktree_slug(&slug).unwrap_or(&slug);
+        if include.is_some() && !on(include, &slug) && !on(include, project)
+            || on(exclude, &slug)
+            || on(exclude, project)
+        {
+            continue;
+        }
+        let name = if on(include, &slug) { &slug } else { project };
+        let entry = merged.entry(name);
+        entry.cost += data.cost;
+        entry.messages += data.messages;
+        entry.sessions += data.sessions;
     }
-    if let Some(exclude) = exclude {
-        rows.retain(|(slug, _)| !exclude.iter().any(|skipped| skipped == slug));
-    }
+    let rows = merged.order;
 
     let mut per_project: Vec<ProjectRow> = Vec::with_capacity(rows.len());
     // `total_cost = 0.0` — a FLOAT seed, so an empty report still renders
@@ -243,56 +235,38 @@ fn truthy(bound: Option<&str>) -> Option<&str> {
     bound.filter(|text| !text.is_empty())
 }
 
-/// `_has_usage_events(conn)` — the table exists **and** has at least one row.
-///
-/// The `type='table'` test is literal: a `usage_events` *view* would report
-/// absent here and send the caller down the legacy path, which is what the
-/// reference does.
-///
-/// # Errors
-/// Any SQLite error other than the empty result both probes tolerate.
-pub fn has_usage_events(conn: &Connection) -> rusqlite::Result<bool> {
-    let exists: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_events'",
-            [],
-            |row| row.get(0),
-        )
-        .optional_row()?;
-    if exists.is_none() {
-        return Ok(false);
-    }
-    let row: Option<i64> = conn
-        .query_row("SELECT 1 FROM usage_events LIMIT 1", [], |row| row.get(0))
-        .optional_row()?;
-    Ok(row.is_some())
-}
+/// A slug can belong to several providers, one project each.
+const OF_PROVIDER: &str = "AND projects.provider = ? ";
 
-/// `_per_slug_from_usage_events` — two passes over the mart.
+/// `_per_slug_from_usage_events` — two passes over the events.
 ///
 /// The SQL is transcribed clause for clause, including the `WHERE 1=1` the
 /// optional bounds are appended to and the second query's `COUNT(DISTINCT
 /// session_id)` (a distinct-inside-group-by rather than a round trip to
 /// `sessions`).
-fn per_slug_from_usage_events(
+fn per_slug(
     conn: &Connection,
+    provider: Option<&str>,
     since: Option<&str>,
     until: Option<&str>,
 ) -> rusqlite::Result<PerSlug> {
     let mut sql = String::from(
         "SELECT projects.slug AS slug, \
                 COALESCE(SUM(usage_events.cost_usd), 0.0) AS cost, \
-                COUNT(*) AS messages \
+                SUM(usage_events.calls) AS messages \
          FROM usage_events \
          JOIN projects ON projects.id = usage_events.project_id \
          WHERE 1=1 ",
     );
     let mut params: Vec<&str> = Vec::new();
+    if let Some(provider) = provider {
+        sql.push_str(OF_PROVIDER);
+        params.push(provider);
+    }
     if let Some(since) = since {
         sql.push_str("AND usage_events.ts >= ? ");
         params.push(since);
     }
-    // NOTE: `<=`, inclusive — the messages path below uses `<`. See DIV-090.
     if let Some(until) = until {
         sql.push_str("AND usage_events.ts <= ? ");
         params.push(until);
@@ -324,6 +298,10 @@ fn per_slug_from_usage_events(
          WHERE 1=1 ",
     );
     let mut s_params: Vec<&str> = Vec::new();
+    if let Some(provider) = provider {
+        session_sql.push_str(OF_PROVIDER);
+        s_params.push(provider);
+    }
     if let Some(since) = since {
         session_sql.push_str("AND usage_events.ts >= ? ");
         s_params.push(since);
@@ -350,163 +328,22 @@ fn per_slug_from_usage_events(
     Ok(per_slug)
 }
 
-/// `_per_slug_from_messages` — the pre-backfill fallback.
-///
-/// Recomputes cost from stored token counts through the injected pricer. Two
-/// details a paraphrase would drop:
-///
-/// * `if model:` is truthiness over `COALESCE(messages.model, '')`, so a row
-///   with no model contributes its message COUNT but no cost at all.
-/// * the token dict handed to `compute_cost` has exactly two keys, `input` and
-///   `output`. The cache buckets are absent, not zero — which for the Anthropic
-///   pricer is the same arithmetic, and for a provider whose `normalize_tokens`
-///   branches on key presence would not be.
-fn per_slug_from_messages(
-    conn: &Connection,
-    since: Option<&str>,
-    until: Option<&str>,
-    engine: &PricingEngine,
-) -> rusqlite::Result<PerSlug> {
-    // `queries.cross_project_daily_totals(conn, since=…, until=…)`.
-    let mut sql = String::from(
-        "SELECT projects.slug AS slug, \
-                substr(messages.timestamp, 1, 10) AS day, \
-                COALESCE(messages.model, '') AS model, \
-                SUM(messages.input_tokens) AS input_tokens, \
-                SUM(messages.output_tokens) AS output_tokens, \
-                COUNT(*) AS messages, \
-                COALESCE(messages.speed, 'standard') AS speed \
-         FROM messages \
-         JOIN sessions ON sessions.id = messages.session_fk \
-         JOIN projects ON projects.id = sessions.project_id \
-         WHERE 1=1 ",
-    );
-    let mut params: Vec<&str> = Vec::new();
-    if let Some(since) = since {
-        sql.push_str("AND messages.timestamp >= ? ");
-        params.push(since);
-    }
-    // Half-open here, inclusive in the mart path. DIV-090.
-    if let Some(until) = until {
-        sql.push_str("AND messages.timestamp < ? ");
-        params.push(until);
-    }
-    sql.push_str("GROUP BY slug, day, model, speed ORDER BY day");
-
-    // The session count is resolved FIRST in Python, before the cost loop.
-    let mut session_sql = String::from(
-        "SELECT projects.slug, COUNT(DISTINCT sessions.id) AS cnt \
-         FROM sessions \
-         JOIN projects ON projects.id = sessions.project_id \
-         JOIN messages ON messages.session_fk = sessions.id \
-         WHERE 1=1 ",
-    );
-    let mut s_params: Vec<&str> = Vec::new();
-    if let Some(since) = since {
-        session_sql.push_str("AND messages.timestamp >= ? ");
-        s_params.push(since);
-    }
-    if let Some(until) = until {
-        session_sql.push_str("AND messages.timestamp < ? ");
-        s_params.push(until);
-    }
-    session_sql.push_str("GROUP BY projects.slug");
-
-    let mut session_counts: HashMap<String, i64> = HashMap::new();
-    {
-        let mut stmt = conn.prepare(&session_sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(s_params.iter()))?;
-        while let Some(row) = rows.next()? {
-            let slug: String = row.get(0)?;
-            let count: Option<i64> = row.get(1)?;
-            // `dict(rows)` — a duplicate key would keep the LAST row's value.
-            session_counts.insert(slug, count.unwrap_or(0));
-        }
-    }
-
-    let mut per_slug = PerSlug::default();
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
-    while let Some(row) = rows.next()? {
-        let slug: String = row.get(0)?;
-        let model: String = row.get(2)?;
-        let input_tokens: Option<i64> = row.get(3)?;
-        let output_tokens: Option<i64> = row.get(4)?;
-        let msg_count: i64 = row.get(5)?;
-        let speed: String = row.get(6)?;
-
-        let entry = per_slug.entry(&slug);
-        entry.messages += msg_count;
-        // `if model:` — the COALESCE'd empty string is falsy.
-        if !model.is_empty() {
-            let mut tokens = RawTokens::empty();
-            // `input_tokens or 0` — NULL and 0 both become 0.
-            tokens.set("input", input_tokens.unwrap_or(0));
-            tokens.set("output", output_tokens.unwrap_or(0));
-            // `compute_cost(tokens, model, speed=speed)` — provider defaults to
-            // "anthropic" and `at_ts` is not passed.
-            entry.cost += engine
-                .compute_cost(&tokens, &model, "anthropic", &speed, None)
-                .total_cost;
-        }
-    }
-
-    // `for slug in per_slug: per_slug[slug]["sessions"] = session_counts.get(slug, 0)`
-    for (slug, entry) in &mut per_slug.order {
-        entry.sessions = session_counts.get(slug).copied().unwrap_or(0);
-    }
-
-    Ok(per_slug)
-}
-
-/// `query_row` with "no rows" folded into `None` instead of an error.
-trait OptionalRow<T> {
-    fn optional_row(self) -> rusqlite::Result<Option<T>>;
-}
-
-impl<T> OptionalRow<T> for rusqlite::Result<T> {
-    fn optional_row(self) -> rusqlite::Result<Option<T>> {
-        match self {
-            Ok(value) => Ok(Some(value)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(err) => Err(err),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The two tables both paths need, plus the mart.
-    fn fixture(with_mart: bool) -> Connection {
+    fn fixture() -> Connection {
         let conn = Connection::open_in_memory().expect("in-memory");
         conn.execute_batch(
-            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT NOT NULL);
-             CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL);
-             CREATE TABLE messages (
-                 id INTEGER PRIMARY KEY, session_fk INTEGER NOT NULL,
-                 timestamp TEXT, model TEXT, speed TEXT,
-                 input_tokens INTEGER, output_tokens INTEGER);
-             INSERT INTO projects (id, slug) VALUES (1, 'alpha'), (2, 'beta');
-             INSERT INTO sessions (id, project_id) VALUES (10, 1), (11, 1), (20, 2);",
+            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT NOT NULL,
+                 provider TEXT NOT NULL DEFAULT 'claude');
+             CREATE TABLE usage_events (
+                 id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL,
+                 session_id TEXT, ts TEXT, cost_usd REAL, calls INTEGER NOT NULL DEFAULT 1);
+             INSERT INTO projects (id, slug) VALUES (1, 'alpha'), (2, 'beta');",
         )
         .expect("schema");
-        if with_mart {
-            conn.execute_batch(
-                "CREATE TABLE usage_events (
-                     id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL,
-                     session_id TEXT, ts TEXT, cost_usd REAL);",
-            )
-            .expect("mart schema");
-        }
         conn
-    }
-
-    fn engine() -> PricingEngine {
-        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/data/models.toml");
-        PricingEngine::from_manifest_path(&manifest).expect("the shipped rate card")
     }
 
     fn all_time() -> Scope {
@@ -514,27 +351,8 @@ mod tests {
     }
 
     #[test]
-    fn an_absent_or_empty_mart_sends_the_caller_down_the_legacy_path() {
-        // No table at all.
-        let conn = fixture(false);
-        assert!(!has_usage_events(&conn).expect("probe"));
-
-        // Table present but empty — "not backfilled yet", not "zero spend".
-        let conn = fixture(true);
-        assert!(!has_usage_events(&conn).expect("probe"));
-
-        conn.execute(
-            "INSERT INTO usage_events (project_id, session_id, ts, cost_usd) \
-             VALUES (1, 's', '2026-07-01T00:00:00+00:00', 1.0)",
-            [],
-        )
-        .expect("insert");
-        assert!(has_usage_events(&conn).expect("probe"));
-    }
-
-    #[test]
     fn the_mart_path_sums_cost_and_counts_distinct_sessions() {
-        let conn = fixture(true);
+        let conn = fixture();
         conn.execute_batch(
             "INSERT INTO usage_events (project_id, session_id, ts, cost_usd) VALUES
                  (1, 'a', '2026-07-01T00:00:00+00:00', 1.5),
@@ -544,7 +362,7 @@ mod tests {
         )
         .expect("rows");
 
-        let report = build_report(&conn, &all_time(), None, None, &engine()).expect("report");
+        let report = build_report(&conn, &all_time(), None, None).expect("report");
         assert_eq!(report.total_messages, 4);
         assert_eq!(report.total_sessions, 3);
         assert!((report.total_cost - 14.0).abs() < 1e-12);
@@ -561,10 +379,8 @@ mod tests {
     }
 
     #[test]
-    fn the_marts_upper_bound_is_inclusive_and_the_legacy_paths_is_not() {
-        // The reference's own inconsistency (DIV-090): an event stamped EXACTLY
-        // at `until` is inside the mart window and outside the messages one.
-        let conn = fixture(true);
+    fn the_upper_bound_is_inclusive() {
+        let conn = fixture();
         conn.execute_batch(
             "INSERT INTO usage_events (project_id, session_id, ts, cost_usd) VALUES
                  (1, 'a', '2026-07-31T00:00:00', 5.0);",
@@ -575,25 +391,28 @@ mod tests {
             Some("2026-07-31T00:00:00".to_owned()),
             "plan-period",
         );
-        let report = build_report(&conn, &scope, None, None, &engine()).expect("report");
+        let report = build_report(&conn, &scope, None, None).expect("report");
         assert_eq!(report.total_messages, 1);
+    }
 
-        // The same instant through the legacy path is excluded by `<`.
-        let conn = fixture(false);
+    /// The lines of one reply are one message.
+    #[test]
+    fn a_further_line_of_a_reply_is_no_message() {
+        let conn = fixture();
         conn.execute_batch(
-            "INSERT INTO messages (session_fk, timestamp, model, input_tokens, output_tokens)
-             VALUES (10, '2026-07-31T00:00:00', 'claude-sonnet-4-5', 100, 100);",
+            "INSERT INTO usage_events (project_id, session_id, ts, cost_usd, calls) VALUES
+                 (1, 'a', '2026-07-01T00:00:00', 5.0, 1), (1, 'a', '2026-07-01T00:00:01', 0.0, 0);",
         )
         .expect("rows");
-        let report = build_report(&conn, &scope, None, None, &engine()).expect("report");
-        assert_eq!(report.total_messages, 0);
+        let report = build_report(&conn, &all_time(), None, None).expect("report");
+        assert_eq!((report.total_messages, report.total_cost), (1, 5.0));
     }
 
     #[test]
     fn an_empty_report_still_renders_total_cost_as_a_float() {
         // `total_cost = 0.0` seeds a FLOAT. Seeding an int would render `0` and
         // be a one-byte divergence on every quiet window.
-        let conn = fixture(true);
+        let conn = fixture();
         conn.execute(
             "INSERT INTO usage_events (project_id, session_id, ts, cost_usd) \
              VALUES (1, 'a', '1999-01-01T00:00:00', 1.0)",
@@ -605,7 +424,7 @@ mod tests {
             Some("2026-07-31T23:59:59".to_owned()),
             "plan-period",
         );
-        let report = build_report(&conn, &scope, None, None, &engine()).expect("report");
+        let report = build_report(&conn, &scope, None, None).expect("report");
         assert!(report.by_project.is_empty());
         assert_eq!(
             stax_memory::pyjson::dumps_http(&report.to_value()),
@@ -614,8 +433,78 @@ mod tests {
     }
 
     #[test]
+    fn work_in_a_worktree_counts_for_its_project() {
+        let conn = fixture();
+        conn.execute_batch(
+            "INSERT INTO projects (id, slug) VALUES
+                 (3, '-c-shop'), (4, '-c-shop--worktrees-a'), (5, '-c-shop--claude-worktrees-b');
+             INSERT INTO usage_events (project_id, session_id, ts, cost_usd) VALUES
+                 (1, 'a', '2026-07-01T00:00:00', 2.0),
+                 (3, 'b', '2026-07-01T00:00:00', 1.0),
+                 (4, 'c', '2026-07-01T00:00:00', 4.0),
+                 (5, 'd', '2026-07-01T00:00:00', 8.0);",
+        )
+        .expect("rows");
+        let listed = |include: &[&str], exclude: &[&str]| -> Vec<(String, f64, i64)> {
+            let owned = |names: &[&str]| {
+                names
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect::<Vec<_>>()
+            };
+            let (include, exclude) = (owned(include), owned(exclude));
+            let include = (!include.is_empty()).then_some(include.as_slice());
+            build_report(&conn, &all_time(), include, Some(&exclude))
+                .expect("report")
+                .by_project
+                .into_iter()
+                .map(|row| (row.name, row.cost, row.sessions))
+                .collect()
+        };
+        let shop = |cost, sessions| ("-c-shop".to_owned(), cost, sessions);
+        let alpha = || ("alpha".to_owned(), 2.0, 1);
+        assert_eq!(listed(&[], &[]), [shop(13.0, 3), alpha()]);
+        assert_eq!(listed(&["-c-shop"], &[]), [shop(13.0, 3)]);
+        assert_eq!(listed(&[], &["-c-shop"]), [alpha()]);
+        assert_eq!(
+            listed(&[], &["-c-shop--worktrees-a"]),
+            [shop(9.0, 2), alpha()]
+        );
+        assert_eq!(
+            listed(&["-c-shop--worktrees-a"], &[]),
+            [("-c-shop--worktrees-a".to_owned(), 4.0, 1)]
+        );
+    }
+
+    #[test]
+    fn one_provider_leaves_out_the_others_sessions_in_the_same_folder() {
+        let conn = fixture();
+        conn.execute_batch(
+            "INSERT INTO projects (id, slug, provider) VALUES (3, 'alpha', 'codex');
+             INSERT INTO usage_events (project_id, session_id, ts, cost_usd) VALUES
+                 (1, 'a', '2026-07-01T00:00:00', 1.0),
+                 (1, 'b', '2026-07-02T00:00:00', 1.0),
+                 (3, 'c', '2026-07-01T00:00:00', 4.0);",
+        )
+        .expect("rows");
+        let counted = |provider| {
+            let report =
+                build_report_for(&conn, &all_time(), provider, None, None).expect("report");
+            (
+                report.total_messages,
+                report.total_sessions,
+                report.total_cost,
+            )
+        };
+        assert_eq!(counted(None), (3, 3, 6.0));
+        assert_eq!(counted(Some("claude")), (2, 2, 2.0));
+        assert_eq!(counted(Some("codex")), (1, 1, 4.0));
+        assert_eq!(counted(Some("cursor")), (0, 0, 0.0));
+    }
+
+    #[test]
     fn include_and_exclude_are_none_checks_not_truthiness_checks() {
-        let conn = fixture(true);
+        let conn = fixture();
         conn.execute_batch(
             "INSERT INTO usage_events (project_id, session_id, ts, cost_usd) VALUES
                  (1, 'a', '2026-07-01T00:00:00', 1.0),
@@ -623,84 +512,37 @@ mod tests {
         )
         .expect("rows");
 
-        let both = build_report(&conn, &all_time(), None, None, &engine()).expect("report");
+        let both = build_report(&conn, &all_time(), None, None).expect("report");
         assert_eq!(both.by_project.len(), 2);
 
-        let only_alpha = build_report(
-            &conn,
-            &all_time(),
-            Some(&["alpha".to_owned()]),
-            None,
-            &engine(),
-        )
-        .expect("report");
+        let only_alpha =
+            build_report(&conn, &all_time(), Some(&["alpha".to_owned()]), None).expect("report");
         assert_eq!(only_alpha.by_project.len(), 1);
         assert_eq!(only_alpha.by_project[0].name, "alpha");
 
-        let without_beta = build_report(
-            &conn,
-            &all_time(),
-            None,
-            Some(&["beta".to_owned()]),
-            &engine(),
-        )
-        .expect("report");
+        let without_beta =
+            build_report(&conn, &all_time(), None, Some(&["beta".to_owned()])).expect("report");
         assert_eq!(without_beta.by_project.len(), 1);
 
         // `include=[]` is `is not None`, so it keeps NOTHING — the case a
         // truthiness test would silently turn into "no filter".
-        let empty_include =
-            build_report(&conn, &all_time(), Some(&[]), None, &engine()).expect("report");
+        let empty_include = build_report(&conn, &all_time(), Some(&[]), None).expect("report");
         assert!(empty_include.by_project.is_empty());
         assert_eq!(empty_include.total_cost, 0.0);
-    }
-
-    #[test]
-    fn the_legacy_path_prices_tokens_and_skips_rows_with_no_model() {
-        let conn = fixture(false);
-        conn.execute_batch(
-            "INSERT INTO messages (session_fk, timestamp, model, input_tokens, output_tokens)
-             VALUES
-                 (10, '2026-07-01T00:00:00', 'claude-sonnet-4-5', 1000, 500),
-                 (10, '2026-07-02T00:00:00', NULL, 9999, 9999),
-                 (20, '2026-07-03T00:00:00', '', 9999, 9999);",
-        )
-        .expect("rows");
-
-        let report = build_report(&conn, &all_time(), None, None, &engine()).expect("report");
-        // Every row counts toward `messages`…
-        assert_eq!(report.total_messages, 3);
-        // …but only the one with a model contributes cost. `COALESCE(model,'')`
-        // makes the NULL and the empty string the same falsy value.
-        assert!(report.total_cost > 0.0);
-        let alpha = report
-            .by_project
-            .iter()
-            .find(|row| row.name == "alpha")
-            .expect("alpha");
-        let beta = report
-            .by_project
-            .iter()
-            .find(|row| row.name == "beta")
-            .expect("beta");
-        assert_eq!(beta.cost, 0.0);
-        assert_eq!(beta.messages, 1);
-        assert!(alpha.cost > 0.0);
-        assert_eq!(alpha.sessions, 1);
     }
 
     #[test]
     fn an_equal_cost_tie_keeps_the_order_the_sql_produced() {
         // `sort(reverse=True)` is stable, so identical costs come out in map
         // order. Sorting ascending and reversing would flip them.
-        let conn = fixture(true);
+        let conn = fixture();
         conn.execute_batch(
             "INSERT INTO usage_events (project_id, session_id, ts, cost_usd) VALUES
                  (1, 'a', '2026-07-01T00:00:00', 3.0),
                  (2, 'c', '2026-07-01T00:00:00', 3.0);",
         )
         .expect("rows");
-        let report = build_report(&conn, &all_time(), None, None, &engine()).expect("report");
+        let report = build_report(&conn, &all_time(), None, None).expect("report");
         assert_eq!(
             report
                 .by_project
@@ -715,7 +557,7 @@ mod tests {
     fn an_empty_string_bound_is_falsy_and_drops_the_clause() {
         // `if since:` — an empty upper bound compared lexicographically would
         // exclude every row; omitting the clause includes them all.
-        let conn = fixture(true);
+        let conn = fixture();
         conn.execute(
             "INSERT INTO usage_events (project_id, session_id, ts, cost_usd) \
              VALUES (1, 'a', '2026-07-01T00:00:00', 4.0)",
@@ -723,7 +565,7 @@ mod tests {
         )
         .expect("insert");
         let scope = Scope::new(Some(String::new()), Some(String::new()), "empty bounds");
-        let report = build_report(&conn, &scope, None, None, &engine()).expect("report");
+        let report = build_report(&conn, &scope, None, None).expect("report");
         assert_eq!(report.total_messages, 1);
         assert_eq!(report.total_cost, 4.0);
     }

@@ -79,6 +79,8 @@ export interface OutlierCommand {
   tool_count: number
   step_count: number
   cost: number
+  /** Only in the list of the prompts with most errors. */
+  error_count?: number
   // Multi-provider polish (spec.md §6 Step 5 + §3.1). See SessionCost above.
   cost_source?: 'estimated' | 'actual'
 }

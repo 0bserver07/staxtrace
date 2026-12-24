@@ -42,6 +42,8 @@ use stax_core::settings;
 use stax_core::store::Store;
 use stax_memory::{MemoryCommand, build_envelope, build_error_envelope, render};
 
+use crate::project_name;
+
 // ── the command surface ──────────────────────────────────────────────────────
 
 /// `--format` — `_VALID_FORMATS`.
@@ -88,26 +90,15 @@ pub struct MemoryOptions {
     /// Shortcut for --format json.
     #[arg(long = "json", overrides_with = "as_json")]
     pub as_json: bool,
-    /// Project slug to scope to. Default: the current directory's project; from
-    /// a directory no recorded project contains, nothing is searched. Pass ''
-    /// to search every project.
-    ///
-    /// `allow_hyphen_values` because every slug starts with `-`
-    /// (`-Users-you-dev-proj`): without it clap reads the value as a flag and
-    /// exits 2 where Click happily scopes the query. Click's parser simply pops
-    /// the next token whatever it looks like, so this is the faithful rule —
-    /// `--project --json` really does scope to a project named `--json`.
+    /// Project to search, by the name the reports show or its folder; '' for
+    /// every project. Default: the project of the current directory.
+    // Every slug starts with `-`, hence `allow_hyphen_values`.
     #[arg(long, allow_hyphen_values = true, overrides_with = "project")]
     pub project: Option<String>,
     /// Time lower bound: '7d', '1w', '1m', '24h', or an ISO date/datetime.
     #[arg(long, allow_hyphen_values = true, overrides_with = "since")]
     pub since: Option<String>,
-    /// Hard cap on the number of results.
-    ///
-    /// `allow_hyphen_values` for the same reason `--project` needs it: Click
-    /// accepts `--limit -1` (a negative cap means "no cap"), and without it
-    /// clap reads the `-1` as an unknown flag and exits 2. The `--limit=-1`
-    /// form already agreed; the space-separated one did not.
+    /// Hard cap on the number of results. A negative number means no cap.
     #[arg(
         long,
         default_value_t = PyInt::from(20),
@@ -116,11 +107,8 @@ pub struct MemoryOptions {
         overrides_with = "limit"
     )]
     pub limit: PyInt,
-    /// Token budget for the output. Default:
-    /// STAXTRACE_DISCOVERY_BUDGET_TOKENS or 2000. Pass 0 to disable.
-    ///
-    /// `allow_hyphen_values` as on `--limit` — `--context-budget -5` is a
-    /// disabled budget on the Python side, not a parse error.
+    /// How many tokens the results may take, by estimate; 0 for no limit.
+    /// Default: 2000, or the setting `discovery_budget_tokens`.
     #[arg(
         long = "context-budget",
         value_name = "TOKENS",
@@ -152,9 +140,8 @@ impl MemoryOptions {
 /// `stax memory` — ask the local store what past sessions already know.
 #[derive(Debug, Args)]
 pub struct MemoryArgs {
-    /// Run this query on a registered remote's dataset instead of the local
-    /// store (agent-remotes Phase 1; see `stax remote ls`). Global so it can
-    /// sit after the subverb, as in `stax memory sessions --at user-hq`.
+    /// Ask another machine's store instead of this one's, by its name in
+    /// `stax remote ls`.
     #[arg(long = "at", value_name = "REMOTE", global = true)]
     pub at: Option<String>,
 
@@ -169,8 +156,7 @@ pub enum MemoryVerb {
     /// Search past decisions — "did I decide something about this before?"
     ///
     /// Substring-searches QUERY across past message content and returns the
-    /// matching sessions, newest first, each with a short snippet. Wraps
-    /// ``services/discovery.py``'s ``search_past_decisions``.
+    /// matching sessions, newest first, each with a short snippet.
     Decisions {
         /// Text to substring-search across past message content.
         #[arg(allow_hyphen_values = true)]
@@ -184,7 +170,7 @@ pub enum MemoryVerb {
     /// Merges three file-scoped discovery calls into one report: known
     /// failure modes, every session that touched the file, and a risk
     /// summary (revert / fail / work counts). PATH is resolved against the
-    /// current directory, so ``memory file src/foo.py`` works inside a repo.
+    /// current directory, so `memory file src/foo.py` works inside a repo.
     File {
         /// File (or directory) to report on.
         #[arg(allow_hyphen_values = true)]
@@ -197,8 +183,7 @@ pub enum MemoryVerb {
     ///
     /// ACTION is matched as a substring against tool calls and message text.
     /// Returns sessions where ACTION was performed and the next user turn
-    /// confirmed success. Wraps ``services/discovery.py``'s
-    /// ``find_sessions_where_action_worked``.
+    /// confirmed success.
     Worked {
         /// Action to match against tool calls and message text.
         #[arg(allow_hyphen_values = true)]
@@ -211,11 +196,8 @@ pub enum MemoryVerb {
     ///
     /// With no PATH, lists sessions for the current directory's project. Give
     /// a directory to scope to that project tree, or a file to list only the
-    /// sessions that touched that file. An explicit ``--project SLUG``
-    /// overrides PATH. Wraps ``services/discovery.py``'s
-    /// ``find_sessions_in_path`` / ``find_sessions_touching_file``; note the
-    /// file form has no time bound, so ``--since`` applies to the path form
-    /// only.
+    /// sessions that touched that file. An explicit `--project NAME`
+    /// overrides PATH. `--since` has no effect when PATH is a file.
     Sessions {
         /// Directory or file. Default: the current directory.
         #[arg(allow_hyphen_values = true)]
@@ -224,13 +206,12 @@ pub enum MemoryVerb {
         #[command(flatten)]
         options: MemoryOptions,
     },
-    /// Backfill vector embeddings for your existing indexed messages.
+    /// Prepare what is stored for the search by meaning that `memory ask` does.
     ///
-    /// ``memory ask`` embeds NEW messages as they're ingested; this one-time
-    /// backfill embeds everything already in the search index so semantic recall
-    /// works over your whole history. Needs a reachable Ollama — cloud
-    /// (``STAXTRACE_OLLAMA_URL`` + ``STAXTRACE_OLLAMA_API_KEY``) or
-    /// local; with neither it explains how to enable one and exits.
+    /// New messages are prepared as they are read; this does it once for those
+    /// that were there before. It needs Ollama, on this machine or at
+    /// `STAXTRACE_OLLAMA_URL` (with `STAXTRACE_OLLAMA_API_KEY`), and says how to
+    /// get it if there is none.
     // Appended at the tail of this enum rather than filed next to its siblings:
     // three agents edit `stax-cli` concurrently and the add-only rule applies
     // here for the same reason it applies to `lib.rs`. This note is a `//`
@@ -240,19 +221,14 @@ pub enum MemoryVerb {
     // that on this node's first run; the `Ingest` variant learned it one leg
     // earlier, and the lesson only transferred because the differ ran.
     Embed(crate::memory_embed::EmbedArgs),
-    /// Ask a natural-language question of the local store.
+    /// Ask the store a question in your own words.
     ///
-    /// ``ask`` runs a **hybrid** retrieval: a keyword search over past
-    /// decisions fused (reciprocal-rank fusion) with a local semantic vector
-    /// search. The vector half uses a small local embedding model served by
-    /// Ollama; when Ollama is not running it is silently skipped and ``ask``
-    /// degrades to the keyword search alone — so the command always works,
-    /// and gets sharper (finds sessions you didn't have the exact words for)
-    /// when a local Ollama is available. Every result carries its provenance:
-    /// session id, date (``last_ts``) and cost (``cost_usd``).
+    /// It looks for the words that say what the question is about and, if Ollama
+    /// runs on this machine, for messages that mean the same. The best matches
+    /// come first, each with its session, when that was last active (`last_ts`)
+    /// and what it cost (`cost_usd`).
     Ask {
-        /// The question. Hybrid retrieval: keyword search fused with a local
-        /// semantic vector search, which is skipped when Ollama is not running.
+        /// The question, in your own words.
         #[arg(allow_hyphen_values = true)]
         question: String,
         /// The six shared options.
@@ -506,45 +482,24 @@ fn run_decisions(
             "memory decisions [OPTIONS] QUERY",
         ));
     }
-    // `slug = project; if slug is None and scope_to_cwd: …` — the test is
-    // `is None`, so `--project ''` stays the empty string and does NOT fall
-    // back to the cwd. The queries then read `''` as "every project"
-    // (`queries::project_filter`), which is what makes the two agree.
-    let slug = match &options.project {
-        Some(slug) => Some(slug.clone()),
-        None => match queries::detect_cwd_project_slug(conn, &paths::path_to_string(&env.cwd)) {
-            Some(slug) => Some(slug),
-            None => {
-                return Ok(unrecorded_scope(
-                    "decisions",
-                    echo,
-                    budget.tokens,
-                    json_mode,
-                ));
-            }
-        },
+    let usage = "memory decisions [OPTIONS] QUERY";
+    let slug = match scope(conn, "decisions", &echo, budget.tokens, options, env, usage) {
+        Ok(slug) => slug,
+        Err(output) => return Ok(output),
     };
     let result = match queries::search_past_decisions_indexed(
         conn,
         env.index.as_ref(),
         query,
-        slug.as_deref(),
+        Some(&slug),
         options.since.as_deref(),
         options.limit_i64(),
         &budget,
     ) {
         Ok(result) => result,
-        Err(error) => {
-            return caught(
-                error,
-                "decisions",
-                &echo,
-                json_mode,
-                "memory decisions [OPTIONS] QUERY",
-            );
-        }
+        Err(error) => return caught(error, "decisions", &echo, json_mode, usage),
     };
-    set_project(&mut echo, slug.as_deref());
+    set_project(&mut echo, Some(&slug));
 
     if json_mode {
         return Ok(Output::ok(envelope_line(
@@ -625,19 +580,21 @@ fn file_report(
     options: &MemoryOptions,
     env: &MemoryEnv,
 ) -> Result<(Vec<SessionMatch>, Vec<SessionMatch>, RiskSummary)> {
-    let failure_modes = queries::find_failure_modes_for_file(
+    let mut failure_modes = queries::find_failure_modes_for_file(
         conn,
         path,
         options.since.as_deref(),
         options.limit_i64(),
         stax_core::queries::outcome::DEFAULT_MIN_OUTCOME_CONFIDENCE,
     )?;
-    let touching = queries::find_sessions_touching_file_indexed(
+    let mut touching = queries::find_sessions_touching_file_indexed(
         conn,
         env.index.as_ref(),
         path,
         &options.limit,
     )?;
+    queries::name_folders(conn, &mut failure_modes);
+    queries::name_folders(conn, &mut touching);
     let risk = queries::file_risk_summary(conn, path, options.since.as_deref(), 5)?;
     Ok((failure_modes, touching, risk))
 }
@@ -706,41 +663,32 @@ fn run_worked(
             "memory worked [OPTIONS] ACTION",
         ));
     }
-    let slug = match &options.project {
-        Some(slug) => Some(slug.clone()),
-        None => match queries::detect_cwd_project_slug(conn, &paths::path_to_string(&env.cwd)) {
-            Some(slug) => Some(slug),
-            None => return Ok(unrecorded_scope("worked", echo, budget.tokens, json_mode)),
-        },
+    let usage = "memory worked [OPTIONS] ACTION";
+    let slug = match scope(conn, "worked", &echo, budget.tokens, options, env, usage) {
+        Ok(slug) => slug,
+        Err(output) => return Ok(output),
     };
     let matches = match queries::find_sessions_where_action_worked_indexed(
         conn,
         env.index.as_ref(),
         action,
         &queries::ActionWorked::new(
-            slug.as_deref(),
+            Some(&slug),
             options.since.as_deref(),
             options.limit_i64(),
             stax_core::queries::outcome::DEFAULT_MIN_OUTCOME_CONFIDENCE,
         ),
     ) {
         Ok(matches) => matches,
-        Err(error) => {
-            return caught(
-                error,
-                "worked",
-                &echo,
-                json_mode,
-                "memory worked [OPTIONS] ACTION",
-            );
-        }
+        Err(error) => return caught(error, "worked", &echo, json_mode, usage),
     };
-    set_project(&mut echo, slug.as_deref());
+    set_project(&mut echo, Some(&slug));
 
     // No native budget path on this query — pack the recency-ordered matches
     // here so `--context-budget` still applies (`rank_fn=None`).
-    let (kept, dropped, _used) =
+    let (mut kept, dropped, _used) =
         stax_core::queries::rank::pack_within_budget(matches, budget.tokens, None);
+    queries::name_folders(conn, &mut kept);
 
     if json_mode {
         return Ok(Output::ok(envelope_line(
@@ -774,28 +722,34 @@ fn run_sessions(
     let json_mode = options.json_mode();
     let budget = env.budget(options.context_budget.as_ref());
 
-    // An explicit --project decodes to a path and overrides PATH; else the PATH
-    // argument, else the cwd. `if project:` here, so `--project ''` falls
-    // through to PATH — unlike the `is None` test the other verbs use.
-    let target = match (&options.project, path) {
-        (Some(project), _) if !project.is_empty() => {
-            let decoded = paths::decode_slug_to_path(project);
-            if decoded.is_empty() {
-                paths::path_to_string(&env.cwd)
-            } else {
-                decoded
+    let usage = "memory sessions [OPTIONS] [PATH]";
+    // --project overrides PATH, and `--project ''` does not: a list of every
+    // session there is would answer nothing.
+    let mut project = None;
+    if let Some(name) = options.project.as_deref().filter(|name| !name.is_empty()) {
+        match project_name::find(conn, name, env.home.as_deref(), &env.cwd) {
+            Ok(slug) => project = Some(slug),
+            Err(why) => {
+                let echo = query_echo(&[("path", Value::Null)], options);
+                return Ok(memory_fail("sessions", &echo, &why, json_mode, usage));
             }
         }
-        (_, Some(path)) => path.to_string(),
-        (_, None) => paths::path_to_string(&env.cwd),
+    }
+    let target = match (&project, path) {
+        (Some(slug), _) => paths::decode_slug_to_path(slug),
+        (None, Some(path)) => path.to_string(),
+        (None, None) => paths::path_to_string(&env.cwd),
     };
     let target_path = paths::purepath_str(&paths::expanduser(
         &paths::purepath_str(&target),
         env.home.as_deref(),
     ));
-    let as_file = Path::new(&target_path).is_file();
+    let as_file = project.is_none() && Path::new(&target_path).is_file();
 
     let mut echo = query_echo(&[("path", Value::String(target_path.clone()))], options);
+    if project.is_some() {
+        set_project(&mut echo, project.as_deref());
+    }
     echo.insert(
         "scope".to_string(),
         Value::String(if as_file { "file" } else { "path" }.to_string()),
@@ -804,7 +758,10 @@ fn run_sessions(
     // `&PyInt` rather than the saturated `i64`: these two are the only wave-1
     // queries that bind `--limit` into SQL, so they are the only two where a
     // limit past 2⁶³ has to raise instead of silently becoming "no cap".
-    let result: Result<BudgetedResult> = if as_file {
+    let since = options.since.as_deref();
+    let result: Result<BudgetedResult> = if let Some(slug) = &project {
+        queries::find_sessions_of_project(conn, slug, since, &options.limit, &budget)
+    } else if as_file {
         queries::find_sessions_touching_file_budgeted_indexed(
             conn,
             env.index.as_ref(),
@@ -813,26 +770,11 @@ fn run_sessions(
             &budget,
         )
     } else {
-        queries::find_sessions_in_path(
-            conn,
-            &target_path,
-            options.since.as_deref(),
-            &options.limit,
-            None,
-            &budget,
-        )
+        queries::find_sessions_in_path(conn, &target_path, since, &options.limit, None, &budget)
     };
     let result = match result {
         Ok(result) => result,
-        Err(error) => {
-            return caught(
-                error,
-                "sessions",
-                &echo,
-                json_mode,
-                "memory sessions [OPTIONS] [PATH]",
-            );
-        }
+        Err(error) => return caught(error, "sessions", &echo, json_mode, usage),
     };
 
     if json_mode {
@@ -845,7 +787,10 @@ fn run_sessions(
             Map::new(),
         )));
     }
-    let title = if as_file {
+    let title = if let Some(slug) = &project {
+        let name = paths::short_name(slug, env.home.as_deref());
+        format!("Sessions of {name}")
+    } else if as_file {
         format!("Sessions touching {target_path}")
     } else {
         format!("Sessions in path {target_path}")
@@ -890,8 +835,37 @@ pub(crate) fn caught(
     usage: &str,
 ) -> Result<Output> {
     match ValueError::of(&error) {
-        Some(message) => Ok(memory_fail(command, query, message, json_mode, usage)),
+        Some(message) if json_mode => Ok(memory_fail(command, query, message, true, usage)),
+        Some(message) => {
+            let message = format!("Invalid value for --since: {message}");
+            Ok(memory_fail(command, query, &message, false, usage))
+        }
         None => Err(error),
+    }
+}
+
+/// The project a verb searches: the one named, else the current directory's.
+///
+/// `--project ''` stays the empty string and does not fall back to the current
+/// directory; the queries read `''` as every project (`queries::project_filter`).
+///
+/// # Errors
+/// What the verb prints instead of an answer, if there is no such project.
+pub(crate) fn scope(
+    conn: &rusqlite::Connection,
+    command: &str,
+    echo: &Map<String, Value>,
+    budget: i64,
+    options: &MemoryOptions,
+    env: &MemoryEnv,
+    usage: &str,
+) -> std::result::Result<String, Output> {
+    let json_mode = options.json_mode();
+    match &options.project {
+        Some(name) => project_name::find(conn, name, env.home.as_deref(), &env.cwd)
+            .map_err(|why| memory_fail(command, echo, &why, json_mode, usage)),
+        None => queries::detect_cwd_project_slug(conn, &paths::path_to_string(&env.cwd))
+            .ok_or_else(|| unrecorded_scope(command, echo.clone(), budget, json_mode)),
     }
 }
 
@@ -1002,7 +976,7 @@ pub(crate) fn envelope_line(
 /// cwd (M5 of the 2026-11-13 review). They used to search EVERY project, and
 /// the text output never said so.
 pub(crate) const UNRECORDED_SCOPE: &str = "no recorded project contains this directory, so \
-     nothing was searched; pass --project SLUG to search one project, or --project '' to \
+     nothing was searched; pass --project NAME to search one project, or --project '' to \
      search every project";
 
 /// The empty answer for [`UNRECORDED_SCOPE`]: a valid envelope with no results
@@ -1050,13 +1024,10 @@ pub(crate) fn memory_fail(
             code: 1,
         };
     }
-    // Click's `BadParameter(param_hint="--since")`, with our program name in
-    // the usage line — the one text-mode byte difference, and unavoidable:
-    // the binary is not called `stackunderflow`.
     Output {
         stdout: String::new(),
         stderr: format!(
-            "Usage: stax {usage}\nTry 'stax {} --help' for help.\n\nError: Invalid value for --since: {error}\n",
+            "Usage: stax {usage}\nTry 'stax {} --help' for help.\n\nError: {error}\n",
             usage
                 .split_whitespace()
                 .take(2)
@@ -1532,11 +1503,11 @@ mod tests {
     }
 
     #[test]
-    fn a_text_mode_failure_is_a_parameter_error_on_stderr_with_exit_two() {
+    fn a_text_mode_failure_is_told_on_stderr_with_exit_two() {
         let failure = memory_fail(
             "sessions",
             &Map::new(),
-            "Invalid since value 'x'",
+            "no project named 'x'",
             false,
             "memory sessions [OPTIONS] [PATH]",
         );
@@ -1545,8 +1516,36 @@ mod tests {
         assert!(
             failure
                 .stderr
-                .contains("Error: Invalid value for --since: Invalid since value 'x'")
+                .ends_with("\n\nError: no project named 'x'\n")
         );
+    }
+
+    /// A project is called by any of its names, and one that is not there is an
+    /// error rather than an empty answer.
+    #[test]
+    fn a_verb_finds_the_project_by_the_name_the_reports_show() {
+        let conn = one_project_store();
+        let mut env = unrecorded_env();
+        env.home = Some(std::path::PathBuf::from("/home/dev"));
+        let scope = |name: &str| {
+            let mut options = options(false);
+            options.project = Some(name.to_owned());
+            scope(
+                &conn,
+                "worked",
+                &Map::new(),
+                0,
+                &options,
+                &env,
+                "memory worked",
+            )
+        };
+        for name in ["alpha", "-home-dev-alpha"] {
+            assert_eq!(scope(name).expect(name), "-home-dev-alpha");
+        }
+        assert_eq!(scope("").expect("every project"), "");
+        let unknown = scope("alhpa").expect_err("no such project");
+        assert!(unknown.stderr.contains("Error: no project named 'alhpa'."));
     }
 
     #[test]

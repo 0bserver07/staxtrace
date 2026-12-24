@@ -6,8 +6,9 @@
 //! `session_id` primary key.
 //!
 //! `primary_model` is a correlated subquery — the assistant model with the most
-//! messages in the session — so a session that switches models mid-conversation
-//! still gets a stable label. Ties resolve by SQL's natural row order:
+//! replies in the session, not counting its sub-agents' unless there are no
+//! others — so a session that switches models mid-conversation still gets a
+//! stable label. Ties resolve by SQL's natural row order:
 //! deterministic for a given plan, unspecified across them. That is Python's
 //! recorded position on it ("fine for a tie-breaker on a 'primarily X' label"),
 //! and it is also a thing the wave-3 gate can catch, because the two sides run
@@ -56,25 +57,20 @@ impl MartBuilder for SessionMartBuilder {
                       AND e2.role = 'assistant'
                       AND e2.model <> ''
                     GROUP BY e2.model
-                    ORDER BY COUNT(*) DESC
+                    ORDER BY SUM(e2.calls * (e2.agent IS NULL)) DESC, SUM(e2.calls) DESC
                     LIMIT 1
                 ) AS primary_model,
                 MIN(e.ts),
                 MAX(e.ts),
-                COUNT(*),
+                SUM(e.calls),
                 SUM(CASE WHEN e.role = 'user' THEN 1 ELSE 0 END),
-                SUM(CASE WHEN e.role = 'assistant' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN e.role = 'assistant' THEN e.calls ELSE 0 END),
                 SUM(e.input_tokens),
                 SUM(e.output_tokens),
                 SUM(e.cache_read_tokens),
                 SUM(e.cache_create_tokens),
                 SUM(e.cost_usd),
-                CASE
-                    WHEN SUM(CASE WHEN e.role = 'user' THEN 1 ELSE 0 END) = 1
-                     AND SUM(CASE WHEN e.role = 'assistant' THEN 1 ELSE 0 END) = 1
-                    THEN 1
-                    ELSE 0
-                END,
+                SUM(CASE WHEN e.role = 'assistant' THEN e.calls ELSE 0 END) = 1,
                 NULL  -- cwd: deferred to a future wave
             FROM usage_events e
             WHERE e.session_id IN (

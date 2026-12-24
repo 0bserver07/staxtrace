@@ -143,39 +143,3 @@ fn the_rust_table_registers_exactly_what_the_python_walk_discovers() {
         );
     }
 }
-
-#[test]
-fn the_pricing_seams_the_diff_runs_under_are_the_etl_paths_seams() {
-    // DIV-016, from the Python side. `etl backfill` never wires the price book
-    // and this machine has no LiteLLM overlay on disk, so the reference prices
-    // from `data/models.toml` alone — which is what
-    // `NormalizeContext::unprimed` reproduces. A parity diff run under any
-    // other seam state would be measuring something else.
-    let Some(stdout) = run_reference(&["seams"]) else {
-        eprintln!("SKIPPED: no reference interpreter; the DIV-016 pin is UNVERIFIED in this run.");
-        return;
-    };
-    let seams: std::collections::HashMap<&str, &str> = stdout
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .collect();
-    assert_eq!(seams.get("price_book_wired"), Some(&"False"));
-    assert_eq!(seams.get("price_book_cache"), Some(&"unprimed"));
-    assert_eq!(seams.get("overlay_entries"), Some(&"0"));
-    assert_eq!(seams.get("model_aliases"), Some(&"0"));
-
-    // …and the rate-card membership set the `cost_source` decision turns on is
-    // the same size on both sides.
-    let manifest = repo_root()
-        .join("rust")
-        .join("assets")
-        .join("data")
-        .join("models.toml");
-    let ctx = stax_etl::normalize::NormalizeContext::unprimed(&manifest).expect("manifest parses");
-    let engine_ids = ctx.engine().manifest().canonical_ids().len().to_string();
-    assert_eq!(
-        seams.get("rate_card_ids"),
-        Some(&engine_ids.as_str()),
-        "RATE_CARD membership must be the same set on both sides"
-    );
-}

@@ -1822,6 +1822,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
+
+[[package]]
 name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2058,7 +2064,18 @@ dependencies = [
  "anyhow",
  "blake2b_simd",
  "rusqlite",
+ "ruzstd",
  "serde_json",
+]
+
+[[package]]
+name = "stax-audit"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]
@@ -2072,6 +2089,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "stax-adapters",
+ "stax-audit",
  "stax-core",
  "stax-etl",
  "stax-hooks",
@@ -2097,6 +2115,7 @@ dependencies = [
  "anyhow",
  "notify",
  "rusqlite",
+ "serde",
  "serde_json",
  "stax-adapters",
  "stax-core",
@@ -2130,8 +2149,10 @@ name = "stax-reports"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "regex",
  "rusqlite",
  "serde_json",
+ "sha2 0.10.9",
  "stax-adapters",
  "stax-core",
  "stax-etl",
@@ -2147,6 +2168,7 @@ dependencies = [
  "clap",
  "futures-core",
  "mime_guess",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

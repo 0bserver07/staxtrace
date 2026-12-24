@@ -1,19 +1,8 @@
 //! A strict, dependency-free reader for the TOML subset `data/models.toml` uses.
 //!
-//! Why not the `toml` crate: the manifest is read once at startup, the subset it
+//! Why not the `toml` crate: the table is read once at startup and the subset it
 //! uses is small and stable (arrays of tables, one level of nesting, scalars and
-//! string arrays), and pulling `toml` + `serde` + `winnow` into the workspace
-//! would churn the shared `Cargo.lock` that every agent in the fleet builds
-//! against. The correctness argument that replaces "we trust the crate" is
-//! empirical: `tests/pricing_parity.rs` re-parses the real manifest with
-//! CPython's `tomllib` and asserts this reader produced the same values, and the
-//! cost sweep would surface any misread number as a divergence.
-//!
-//! Fidelity rule: syntax this reader rejects is syntax Python's `tomllib` also
-//! rejects (both raise, `model_manifest._models()` does not catch), and values it
-//! parses as [`Value::Other`] — TOML date/time literals — are values Python
-//! parses successfully but `_valid_price_row` then rejects as non-numeric, so the
-//! entry is dropped on both sides rather than failing the load.
+//! string arrays). What this reader does not know is an error, not a guess.
 
 use std::fmt;
 

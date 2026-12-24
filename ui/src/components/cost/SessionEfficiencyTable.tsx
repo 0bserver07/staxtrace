@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState } from 'react'
 import { IconChevronUp, IconChevronDown } from '@tabler/icons-react'
 import Badge from '../common/Badge'
 import type { SessionEfficiency } from '../../types/api'
+import { counted } from '../../services/format'
 import { openSession } from '../../services/navigation'
 
 type SortDir = 'asc' | 'desc'
@@ -113,6 +114,9 @@ function SortHeader({
 
 interface SessionEfficiencyTableProps {
   data: SessionEfficiency[] | null | undefined
+  loading?: boolean
+  /** What each session is about, by its id. */
+  titles?: Map<string, string>
 }
 
 type BadgeColor = 'blue' | 'green' | 'yellow' | 'red' | 'purple' | 'gray'
@@ -126,6 +130,9 @@ const CLASSIFICATION_COLOR: Record<string, BadgeColor> = {
 
 // Stable display order for chips and footer summary.
 const CLASSIFICATION_ORDER = ['edit-heavy', 'research-heavy', 'idle-heavy', 'balanced'] as const
+
+/** The list of sessions comes below, so the table starts short. */
+const FIRST_ROWS = 5
 
 type ClassificationFilter = 'all' | (typeof CLASSIFICATION_ORDER)[number]
 
@@ -162,9 +169,10 @@ function classificationCounts(rows: SessionEfficiency[]): Record<string, number>
   return counts
 }
 
-export default function SessionEfficiencyTable({ data }: SessionEfficiencyTableProps) {
+export default function SessionEfficiencyTable({ data, loading, titles }: SessionEfficiencyTableProps) {
   const rows = useMemo(() => data ?? [], [data])
   const [filter, setFilter] = useState<ClassificationFilter>('all')
+  const [showAll, setShowAll] = useState(false)
 
   const filtered = useMemo(
     () => (filter === 'all' ? rows : rows.filter((r) => r.classification === filter)),
@@ -192,7 +200,9 @@ export default function SessionEfficiencyTable({ data }: SessionEfficiencyTableP
         data-testid="session-efficiency-table"
       >
         <h3 className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">Session Efficiency</h3>
-        <div className="text-xs text-gray-500 py-8 text-center">No session efficiency data yet</div>
+        <div className="text-xs text-gray-500 py-8 text-center">
+          {loading ? 'Reading the project…' : 'No session efficiency data yet'}
+        </div>
       </div>
     )
   }
@@ -210,7 +220,7 @@ export default function SessionEfficiencyTable({ data }: SessionEfficiencyTableP
         Session Efficiency
         <span className="ml-2 text-xs text-gray-500 font-normal">
           {filtered.length === rows.length
-            ? `${rows.length} sessions`
+            ? counted(rows.length, 'session')
             : `${filtered.length} of ${rows.length} sessions`}
         </span>
       </h3>
@@ -262,7 +272,7 @@ export default function SessionEfficiencyTable({ data }: SessionEfficiencyTableP
                   activeKey={sortKeyStr}
                   dir={sortDir}
                   onClick={() => setSort('session_id')}
-                  className="px-3 py-2 w-28"
+                  className="px-3 py-2"
                 />
                 <SortHeader
                   label="Class"
@@ -336,7 +346,7 @@ export default function SessionEfficiencyTable({ data }: SessionEfficiencyTableP
                   </td>
                 </tr>
               ) : (
-                sorted.map((s) => {
+                (showAll ? sorted : sorted.slice(0, FIRST_ROWS)).map((s) => {
                   const color = CLASSIFICATION_COLOR[s.classification] ?? 'gray'
                   return (
                     <tr
@@ -354,8 +364,12 @@ export default function SessionEfficiencyTable({ data }: SessionEfficiencyTableP
                       aria-label={`Open session ${s.session_id}`}
                       data-testid={`session-efficiency-row-${s.session_id}`}
                     >
-                      <td className="px-3 py-2 text-gray-700 dark:text-gray-300 font-mono text-xs">
-                        {shortSession(s.session_id)}
+                      <td className="px-3 py-2 text-gray-700 dark:text-gray-300 text-xs">
+                        {titles?.has(s.session_id) ? (
+                          <div className="truncate max-w-xs" title={titles.get(s.session_id)}>{titles.get(s.session_id)}</div>
+                        ) : (
+                          <span className="font-mono">{shortSession(s.session_id)}</span>
+                        )}
                       </td>
                       <td className="px-3 py-2">
                         <Badge color={color}>{s.classification}</Badge>
@@ -388,10 +402,22 @@ export default function SessionEfficiencyTable({ data }: SessionEfficiencyTableP
       </div>
 
       <div
-        className="mt-2 text-xs text-gray-500"
+        className="mt-2 flex items-center justify-between gap-3 text-xs text-gray-500"
         data-testid="session-efficiency-footer"
       >
-        {rows.length} sessions{summary ? `: ${summary}` : ''}
+        <span>
+          {counted(rows.length, 'session')}
+          {summary ? `: ${summary}` : ''}
+        </span>
+        {sorted.length > FIRST_ROWS && (
+          <button
+            type="button"
+            onClick={() => setShowAll((all) => !all)}
+            className="text-blue-600 dark:text-blue-400 hover:underline"
+          >
+            {showAll ? 'Show fewer' : `Show all ${sorted.length}`}
+          </button>
+        )}
       </div>
     </div>
   )
