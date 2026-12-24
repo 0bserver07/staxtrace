@@ -44,10 +44,12 @@ pub const MAX_PER_PAGE: u32 = 100;
 
 /// `routes/webhooks.ENV_GITHUB_SECRET` and its two siblings, in the order
 /// `ingest_webhook_serve_cmd` tests them — which is the order they are printed.
+/// Each is read as `STAXTRACE_<NAME>`, else the pre-rename `STACKUNDERFLOW_<NAME>`,
+/// as the server reads them.
 const SECRET_ENVS: [(&str, &str); 3] = [
-    ("github", "STACKUNDERFLOW_GITHUB_WEBHOOK_SECRET"),
-    ("gitlab", "STACKUNDERFLOW_GITLAB_WEBHOOK_SECRET"),
-    ("ci", "STACKUNDERFLOW_CI_WEBHOOK_SECRET"),
+    ("github", "GITHUB_WEBHOOK_SECRET"),
+    ("gitlab", "GITLAB_WEBHOOK_SECRET"),
+    ("ci", "CI_WEBHOOK_SECRET"),
 ];
 
 /// `stax ingest` — the verb group.
@@ -73,7 +75,7 @@ pub struct GithubArgs {
     /// The GitHub repository slug (e.g. 'octocat/hello-world').
     #[arg(long, value_name = "OWNER/REPO")]
     pub repo: String,
-    /// GitHub PAT. Falls back to $STACKUNDERFLOW_GITHUB_TOKEN, then
+    /// GitHub PAT. Falls back to $STAXTRACE_GITHUB_TOKEN, then
     /// $GITHUB_TOKEN. Public repos work without one but rate-limit much
     /// faster.
     #[arg(long)]
@@ -107,9 +109,9 @@ pub enum WebhookVerb {
     /// Serve the /api/webhooks/* endpoints on a dedicated port.
     ///
     /// The receiver verifies signatures against
-    /// $STACKUNDERFLOW_GITHUB_WEBHOOK_SECRET (HMAC-SHA256) /
-    /// $STACKUNDERFLOW_GITLAB_WEBHOOK_SECRET (token compare) /
-    /// $STACKUNDERFLOW_CI_WEBHOOK_SECRET (HMAC-SHA256). Any unset secret
+    /// $STAXTRACE_GITHUB_WEBHOOK_SECRET (HMAC-SHA256) /
+    /// $STAXTRACE_GITLAB_WEBHOOK_SECRET (token compare) /
+    /// $STAXTRACE_CI_WEBHOOK_SECRET (HMAC-SHA256). Any unset secret
     /// causes the matching endpoint to return 503 — this is opt-in by
     /// design; we never accept anonymous payloads.
     Serve(ServeArgs),
@@ -155,7 +157,9 @@ pub fn serve_banner(lookup: &dyn Fn(&str) -> Option<String>, host: &str, port: u
             // unset, and Python's `str.strip()` with no argument strips the
             // same set `char::is_whitespace` does for every byte a shell can
             // put in an environment variable.
-            lookup(env).is_some_and(|value| !value.trim().is_empty())
+            lookup(&format!("STAXTRACE_{env}"))
+                .or_else(|| lookup(&format!("STACKUNDERFLOW_{env}")))
+                .is_some_and(|value| !value.trim().is_empty())
         })
         .map(|(name, _)| *name)
         .collect();
@@ -163,7 +167,7 @@ pub fn serve_banner(lookup: &dyn Fn(&str) -> Option<String>, host: &str, port: u
     if configured.is_empty() {
         out.push_str(
             "  warn: no webhook secrets configured — every endpoint will \
-             return 503. Set $STACKUNDERFLOW_GITHUB_WEBHOOK_SECRET / \
+             return 503. Set $STAXTRACE_GITHUB_WEBHOOK_SECRET / \
              GITLAB / CI as needed and restart.\n",
         );
     } else {
@@ -238,10 +242,7 @@ pub fn auth_headers(token: Option<&str>) -> Vec<(String, String)> {
             "application/vnd.github+json".to_string(),
         ),
         ("X-GitHub-Api-Version".to_string(), "2022-11-28".to_string()),
-        (
-            "User-Agent".to_string(),
-            "stackunderflow-ingest".to_string(),
-        ),
+        ("User-Agent".to_string(), "staxtrace-ingest".to_string()),
     ];
     // `if token:` — Python truthiness, so an EMPTY token adds no header. A
     // `--token ''` therefore sends an anonymous request rather than an

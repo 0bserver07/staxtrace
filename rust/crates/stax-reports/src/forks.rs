@@ -224,8 +224,9 @@ fn load_messages(
     // `if project_ids:` — truthiness, so an empty list adds no clause (and is
     // already unreachable: the guard above returned).
     if let Some(ids) = project_ids.filter(|ids| !ids.is_empty()) {
+        // On `messages`' own column, so each monthly table is searched by it.
         sql.push_str(&format!(
-            "AND sessions.project_id IN ({}) ",
+            "AND messages.session_fk IN (SELECT id FROM sessions WHERE project_id IN ({})) ",
             vec!["?"; ids.len()].join(",")
         ));
         for id in ids {

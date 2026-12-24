@@ -31,7 +31,7 @@ set -uo pipefail
 cd "$(dirname "$0")"
 RUST_DIR="$PWD"
 REPO="$(git rev-parse --show-toplevel)"
-PY_ROOT="${STAX_PARITY_PY_ROOT:-/media/tmos-bumblebe/dev_dev/year26/jul26/StackUnderflow}"
+PY_ROOT="${STAX_PARITY_PY_ROOT:-/media/user-datadisk/dev_dev/year26/jul26/StackUnderflow}"
 PY="${STAX_PARITY_PY:-$PY_ROOT/.venv/bin/python}"
 # How many real ~/.claude project directories to sample. 0 = fixtures only.
 REAL_PROJECTS="${STAX_INGEST_REAL_PROJECTS:-6}"
@@ -75,7 +75,7 @@ fi
 #
 # WHY THIS IS SYNTHESISED AND NOT SAMPLED. The four `sessions` team columns +
 # `agent_teams` are written by the post-ingest hook, and on this machine every
-# team-tagged session lives in ONE project — the 377 MB `-Users-yadkonrad-…
+# team-tagged session lives in ONE project — the 377 MB `-Users-developer-…
 # jan26-StackUnderflow`, the largest of the 29. So `STAX_INGEST_REAL_PROJECTS`
 # has to reach 29 before a single team column is non-NULL, and every cheaper run
 # of this gate would compare four columns of NULL against four columns of NULL

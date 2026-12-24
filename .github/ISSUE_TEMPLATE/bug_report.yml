@@ -11,8 +11,8 @@ body:
   - type: dropdown
     id: version
     attributes:
-      label: StackUnderflow version
-      description: Output of `stackunderflow --version`.
+      label: staxtrace version
+      description: Output of `stax --version`.
       options:
         - 0.3.0
         - 0.2.x
@@ -49,8 +49,8 @@ body:
     id: install
     attributes:
       label: How did you install it?
-      description: pip, pipx, from source, etc.
-      placeholder: pipx install stackunderflow
+      description: Homebrew, a release archive, from source, etc.
+      placeholder: brew install 0bserver07/tap/staxtrace
     validations:
       required: true
 
@@ -60,7 +60,7 @@ body:
       label: What you did
       description: Minimal steps to reproduce. Include commands, config, and any relevant input.
       placeholder: |
-        1. Ran `stackunderflow init`
+        1. Ran `stax init`
         2. Opened the dashboard
         3. Clicked ...
     validations:

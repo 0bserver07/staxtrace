@@ -3,7 +3,7 @@
 > Working handoff doc — **untracked on purpose**. Don't `git add -A` it into a code
 > commit; move/delete when consumed.
 
-**Repo:** `/Users/yadkonrad/dev_dev/year26/jan26/StackUnderflow` · branch `main` ·
+**Repo:** `/Users/developer/dev_dev/year26/jan26/StackUnderflow` · branch `main` ·
 **9 local commits, NOT pushed** (ahead of `v0.9.2` = `59eb59a`).
 
 **Verify green:** `pytest tests/ -q` → **2939 passed, 2 skipped**. (4 perf-budget tests
@@ -44,7 +44,7 @@ are load-flaky — ignore single failures under CPU load.) Frontend:
 3. **#4 Pricing CI invariants + spec drift** — tests as gates: `sum(marts)==sum(events)`,
    nothing unpriced, no silent `unknown`-with-nonzero-cost. Resolve
    `docs/specs/session-schema-v1.md:179` (says `unknown` ⇒ `cost_usd` 0.0, but impl computes
-   a fallback cost — how opus-4-8 accrued $8,913 while flagged `unknown`).
+   a fallback cost — how opus-4-8 accrued $N,NNN while flagged `unknown`).
 4. **#6 By-model UI chart + unpriced banner** — frontend consuming `/api/cost-data/by-model`
    (already built). `DailyCostChart.tsx` currently stacks by token-type, not model. Banner
    driven by `cost_source=unknown` count. `stackunderflow-ui/src/`.
@@ -82,4 +82,4 @@ are load-flaky — ignore single failures under CPU load.) Frontend:
   → then the independent fleet (#10, #6, #11, #9, #16) which don't touch pricing/route
   internals and can be parallelized in worktrees.
 - Full distinct audit list (26 issues) + rationale: machine-local memory at
-  `~/.claude/projects/-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow/memory/roadmap.md`.
+  `~/.claude/projects/-Users-developer-dev-dev-year26-jan26-StackUnderflow/memory/roadmap.md`.

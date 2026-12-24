@@ -57,8 +57,8 @@ ADDED = HERE / "rust-campaign-added"
 MEMORY_DIR = ADDED / "memory-v1"
 RESUME_DIR = ADDED / "resume-v1"
 
-SLUG = "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow"
-PROJECT_PATH = "/Users/yadkonrad/dev/dev/year26/jan26/StackUnderflow"
+SLUG = "-Users-developer-dev-dev-year26-jan26-StackUnderflow"
+PROJECT_PATH = "/Users/developer/dev/dev/year26/jan26/StackUnderflow"
 SINCE_ERROR = (
     "Invalid since value 'notadate': expected '7d'/'1w'/'1m'/'24h' or an ISO "
     "date/datetime."
@@ -182,7 +182,7 @@ def build_memory_goldens() -> None:
 
     # 5. A path with spaces and non-ASCII, plus the `risk` extra `memory file`
     #    attaches. Escaping stress on a QUERY value, not just a snippet.
-    weird_path = "/Users/yadkonrad/dev/Mes Projets/naïve café/src/résumé_builder.py"
+    weird_path = "/Users/developer/dev/Mes Projets/naïve café/src/résumé_builder.py"
     _write(MEMORY_DIR, "file.unicode-path", ao.build_envelope(
         command="file",
         query={"path": weird_path, "project": None, "since": None, "limit": 2},
@@ -212,7 +212,7 @@ def build_memory_goldens() -> None:
     _write(MEMORY_DIR, "sessions.phrase-path", ao.build_envelope(
         command="sessions",
         query={
-            "path": "/Users/yadkonrad/dev/My Work Projects/year 26",
+            "path": "/Users/developer/dev/My Work Projects/year 26",
             "project": None,
             "since": None,
             "limit": 2,
@@ -277,7 +277,7 @@ def build_memory_goldens() -> None:
     _write(MEMORY_DIR, "context-replay.success", ao.build_envelope(
         command="context-replay",
         query={
-            "session_id": "43da8464-3633-45cc-a2a4-a056daaffb84",
+            "session_id": "00000000-0000-4000-8000-000000000005",
             "around": "the retry decision",
             "limit": 2,
         },

@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to StackUnderflow will be documented in this file.
+All notable changes to staxtrace will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -67,6 +67,19 @@ kept, deliberately and permanently:
 
 ### Fixed
 
+- **Costs for the current models.** Claude Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.1/5.2, GPT-5.4 mini/nano, GPT-5.6 and GPT-6.x, and GLM-4.7 and 5.2–5.4 had no price, so their usage was reported at $0. Sonnet 5 stays at $2/$10; the increase the rate card expected was cancelled.
+- **Usage stored before its model had a price now gets one**, at the next `stax start` or `stax etl backfill`. It used to need `etl backfill --force`.
+- **Daily, provider, model, tool and command totals no longer count messages twice** when `stax` is stopped while it is updating them. Stores that already have doubled days are recounted once at the next `stax start`.
+- **`stax memory file` finds the file.** It looked for paths where the store keeps only tool names, so it never reported past edits or failures, and read the whole history to say so. It now uses the recorded path of each tool call.
+- **Memory commands and the Claude Code hooks no longer read the whole history** to answer about one file, project or session. On a 1.5M-message store `memory worked` went from 71 s to 1, `memory ask` from 35 to under 1, and the Stop hook from 33 to 0.01.
+- **The dashboard's status badge no longer counts every event each 10 seconds**, and the Benchmark tab loads (2 s instead of never finishing on a large store).
+- **The docs, README and `--help` describe staxtrace.** In places they still taught the Python tool it replaced: a pip install, a binary called `stackunderflow`, `~/.stackunderflow` paths and `STACKUNDERFLOW_*` variables, the last of which still work.
+- **`stax backup auto --enable` works.** It looked for a program called `stackunderflow`. The webhook receivers now also read their secrets as `STAXTRACE_*`.
+- **Memory search finds new sessions again.** Nothing had been adding to the index behind the `stax memory` commands since the Rust port. The watcher and `/api/refresh` now do.
+- **`stax start` picks up sessions written while it was not running**, and session logs over 128 MB are no longer skipped.
+- **The background watcher is much lighter.** It no longer copies the message history into temp files or holds a whole project in memory. It refreshes the summaries once per batch of changes and rests between batches, so a busy session cannot keep a core and the disk occupied.
+- **The dashboard can no longer be read or driven by another website.** It answers only its own host name and accepts changes only from its own pages. Opening it to a network takes `STAX_HOST`, `STAX_ALLOWED_HOSTS` and the access token from the data folder; plain `HOST` is no longer read.
+- **`stax memory` stays in the project you are in.** Run from a folder with no recorded sessions, it used to search every project. It now finds nothing unless you pass `--project ''`.
 - **`/api/plan`'s spend memo now keys on the calendar day** — previously an answer computed before local midnight was served after it until process restart.
 - **`?per_page=0` on `/api/search` and `/api/qa`** returned a 500 (division by zero); it is now a pydantic-validated 422 (`ge=1`), with the silent 100-ceiling clamp unchanged and pinned as contract.
 - **Context-injection hooks open the session store read-only**, as their documentation always claimed; previously every hook fire opened read-write and touched WAL state.

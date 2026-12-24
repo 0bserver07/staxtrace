@@ -2,8 +2,8 @@
   "schema": "staxtrace.memory/1",
   "command": "sessions",
   "query": {
-    "path": "/Users/yadkonrad/dev/dev/year26/jan26/StackUnderflow",
-    "project": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
+    "path": "/Users/developer/dev/dev/year26/jan26/StackUnderflow",
+    "project": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
     "since": "notadate",
     "limit": 20,
     "scope": "path"

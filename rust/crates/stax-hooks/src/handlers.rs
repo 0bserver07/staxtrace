@@ -549,32 +549,33 @@ fn session_totals(session_id: Option<&Value>, env: &HookEnv) -> Value {
     }
 }
 
+/// Every time a session stops. The session is named on `messages`' own column:
+/// that is a view over monthly tables, and joined to `sessions` instead, SQLite
+/// reads the whole store before it looks at which session was asked for (33 s on
+/// 1.5M messages, 0.01 like this).
+const SESSION_TOTALS_SQL: &str = "
+    SELECT COUNT(*),
+           COALESCE(SUM(input_tokens), 0),
+           COALESCE(SUM(output_tokens), 0),
+           COALESCE(SUM(cache_read_tokens), 0),
+           COALESCE(SUM(cache_create_tokens), 0)
+      FROM messages
+     WHERE session_fk IN (SELECT id FROM sessions WHERE session_id = ?)";
+
 fn session_totals_inner(session_id: &str, env: &HookEnv) -> anyhow::Result<Value> {
     // `db.connect` — read-WRITE, like the reference (DIV-201). The totals query
     // itself is a read, but the reference reaches it through the same
     // connect-and-WAL helper the writer uses.
     let conn = open_store(env)?;
-    let row = conn.query_row(
-        "SELECT
-                    COUNT(*)                          AS message_count,
-                    COALESCE(SUM(m.input_tokens), 0)         AS input_tokens,
-                    COALESCE(SUM(m.output_tokens), 0)        AS output_tokens,
-                    COALESCE(SUM(m.cache_read_tokens), 0)    AS cache_read_tokens,
-                    COALESCE(SUM(m.cache_create_tokens), 0)  AS cache_create_tokens
-                FROM messages m
-                JOIN sessions s ON s.id = m.session_fk
-                WHERE s.session_id = ?",
-        [session_id],
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-            ))
-        },
-    )?;
+    let row = conn.query_row(SESSION_TOTALS_SQL, [session_id], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+        ))
+    })?;
 
     let mut totals = vec![
         ("available".to_string(), Value::Bool(true)),
@@ -740,6 +741,48 @@ mod tests {
                 .map(|(k, v)| ((*k).to_string(), v.clone()))
                 .collect(),
         )
+    }
+
+    /// See [`SESSION_TOTALS_SQL`]: a stop must not read the store's whole history.
+    #[test]
+    fn session_totals_seek_one_session_in_every_month() {
+        let conn = Connection::open_in_memory().unwrap();
+        for month in ["messages_202601", "messages_202602"] {
+            conn.execute_batch(&format!(
+                "CREATE TABLE {month} (id INTEGER PRIMARY KEY, session_fk INTEGER, seq INTEGER,
+                     input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
+                     cache_create_tokens INTEGER, UNIQUE (session_fk, seq));
+                 INSERT INTO {month} (session_fk, seq, input_tokens, output_tokens)
+                     VALUES (1, 0, 10, 1), (2, 0, 999, 9);"
+            ))
+            .unwrap();
+        }
+        conn.execute_batch(
+            "CREATE VIEW messages AS SELECT * FROM messages_202601
+                 UNION ALL SELECT * FROM messages_202602;
+             CREATE TABLE sessions (id INTEGER PRIMARY KEY, session_id TEXT);
+             INSERT INTO sessions VALUES (1, 'mine'), (2, 'other');",
+        )
+        .unwrap();
+
+        let totals: (i64, i64, i64) = conn
+            .query_row(SESSION_TOTALS_SQL, ["mine"], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(totals, (2, 20, 2), "both months, and only this session");
+
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {SESSION_TOTALS_SQL}"))
+            .unwrap()
+            .query_map(["mine"], |row| row.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            !plan.iter().any(|line| line.starts_with("SCAN messages_")),
+            "{plan:#?}"
+        );
     }
 
     #[test]

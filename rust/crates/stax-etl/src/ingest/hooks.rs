@@ -51,6 +51,10 @@ use rusqlite::Connection;
 pub struct HookEnv {
     /// `_claude_home()` — `$CLAUDE_CONFIG_DIR` or `$HOME/.claude`.
     pub claude_root: PathBuf,
+    /// The project slugs this pass added messages to; `None` means every
+    /// project. A hook may skip whatever touches none of them: on a machine with
+    /// 246 teams the full rescan took minutes after every ingest.
+    pub touched: Option<std::collections::BTreeSet<String>>,
 }
 
 impl HookEnv {
@@ -59,6 +63,7 @@ impl HookEnv {
     pub fn live() -> Self {
         Self {
             claude_root: stax_adapters::claude::claude_home(),
+            touched: None,
         }
     }
 
@@ -67,6 +72,7 @@ impl HookEnv {
     pub fn rooted(claude_root: impl Into<PathBuf>) -> Self {
         Self {
             claude_root: claude_root.into(),
+            touched: None,
         }
     }
 }
@@ -127,7 +133,15 @@ impl PostIngestHook for ClaudeHook {
     }
 
     fn materialize_metadata(&self, conn: &Connection, env: &HookEnv) -> Result<()> {
-        crate::ingest::teams::materialize_team_metadata(conn, &env.claude_root, self.provider())?;
+        if env.touched.as_ref().is_some_and(|slugs| slugs.is_empty()) {
+            return Ok(());
+        }
+        crate::ingest::teams::materialize_touched_teams(
+            conn,
+            &env.claude_root,
+            self.provider(),
+            env.touched.as_ref(),
+        )?;
         crate::ingest::outcomes::link_commits_to_sessions(conn)?;
         Ok(())
     }

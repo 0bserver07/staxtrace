@@ -3,7 +3,7 @@
   "command": "worked",
   "query": {
     "action": "npm run build",
-    "project": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
+    "project": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
     "since": "notadate",
     "limit": 20
   },

@@ -73,6 +73,8 @@ pub struct BackfillReport {
     pub events_skipped_duplicate: u64,
     /// `messages` rows streamed.
     pub messages_seen: u64,
+    /// Earlier events that had no price and got one ([`crate::reprice`]).
+    pub events_repriced: u64,
     /// `{mart_name: events_processed}` in registry order.
     pub marts_refreshed: Vec<(String, i64)>,
     /// `time.perf_counter()` delta across the whole call.
@@ -132,10 +134,16 @@ pub fn backfill(
         return Ok(report);
     }
 
+    crate::ingest::request_copies::remove(conn, None, &|| true)?;
+
     let pass_report = pass::run(conn, ctx)?;
     report.events_inserted = pass_report.events_inserted;
     report.events_skipped_duplicate = pass_report.events_skipped_duplicate;
     report.messages_seen = pass_report.messages_seen;
+
+    // The pass skips a message that already has an event, so an event stored
+    // before its model was on the rate card would keep its `$0`.
+    report.events_repriced = crate::reprice::reprice_unknown(conn, ctx, &|| true)?.events;
 
     report.marts_refreshed = refresh_all_marts(conn, now)?;
     report.duration_seconds = started.elapsed().as_secs_f64();

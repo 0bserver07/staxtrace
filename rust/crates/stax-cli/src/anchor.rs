@@ -131,6 +131,17 @@ pub fn run_anchor(args: &AnchorArgs) -> Result<()> {
         &cwd,
         home_dir().as_deref(),
     );
+    // Only the default is picked up without anyone naming it. `--db` and
+    // `$STAX_ANCHOR_DB` are a deliberate choice, a committed file included.
+    let named = args.db.is_some() || configured.as_ref().is_some_and(|value| !value.is_empty());
+    if !named && db_path.exists() && stax_core::anchor::is_committed(&db_path) {
+        anyhow::bail!(
+            "{} came with this repository (git tracks it), so its anchors are not yours. \
+             Pass --db {} to use it anyway, or keep your own elsewhere with $STAX_ANCHOR_DB.",
+            db_path.display(),
+            db_path.display()
+        );
+    }
 
     match &args.command {
         AnchorCommand::Set(set) => run_set(set, &db_path, &SystemClock, session_hint().as_deref()),

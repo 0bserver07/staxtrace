@@ -1,13 +1,12 @@
 //! Port of `python-legacy: etl/marts/model_day.py` — the `(day, model, speed)`
 //! rollup for the compare-across-agents view.
 //!
-//! Additive over the SUM/COUNT(*) columns; `session_count` is recomputed for
-//! affected keys after the upsert, for the reason `daily` documents at length.
+//! A refresh replaces the keys its window touched, as `daily` does.
 
 use anyhow::Result;
 use rusqlite::Connection;
 
-use super::{MartBuilder, max_event_id};
+use super::{MartBuilder, max_event_id, replace_keys};
 
 /// Per-`(day, model, speed)` rollup across all providers + projects.
 pub struct ModelDayMartBuilder;
@@ -23,9 +22,12 @@ impl MartBuilder for ModelDayMartBuilder {
             return Ok(since_event_id);
         }
 
-        conn.execute(
+        replace_keys(
+            conn,
+            "model_day_mart",
+            since_event_id,
             r"
-            INSERT INTO model_day_mart (
+            INSERT OR REPLACE INTO model_day_mart (
                 day, model, speed,
                 cost_usd, input_tokens, output_tokens,
                 cache_read, cache_create,
@@ -41,56 +43,17 @@ impl MartBuilder for ModelDayMartBuilder {
                 COUNT(*),
                 COUNT(DISTINCT session_id)
             FROM usage_events
-            WHERE id > ? AND id <= ?
-            GROUP BY day, model, speed
-            ON CONFLICT (day, model, speed) DO UPDATE SET
-                cost_usd      = cost_usd      + excluded.cost_usd,
-                input_tokens  = input_tokens  + excluded.input_tokens,
-                output_tokens = output_tokens + excluded.output_tokens,
-                cache_read    = cache_read    + excluded.cache_read,
-                cache_create  = cache_create  + excluded.cache_create,
-                message_count = message_count + excluded.message_count,
-                session_count = session_count + excluded.session_count
-            ",
-            rusqlite::params![since_event_id, max_id],
-        )?;
-
-        conn.execute(
-            r"
-            WITH affected AS (
-                SELECT DISTINCT day, model, speed
-                FROM usage_events
-                WHERE id > ? AND id <= ?
-            ),
-            recomputed AS (
-                SELECT
-                    e.day, e.model, e.speed,
-                    COUNT(DISTINCT e.session_id) AS sc
-                FROM usage_events e
-                JOIN affected a USING (day, model, speed)
-                GROUP BY e.day, e.model, e.speed
+            WHERE (day, model, speed) IN (
+                SELECT day, model, speed
+                  FROM usage_events
+                 WHERE id > ? AND id <= ?
             )
-            UPDATE model_day_mart
-               SET session_count = (
-                   SELECT sc FROM recomputed r
-                   WHERE r.day = model_day_mart.day
-                     AND r.model = model_day_mart.model
-                     AND r.speed = model_day_mart.speed
-               )
-             WHERE (day, model, speed) IN (
-                   SELECT day, model, speed FROM affected
-               )
+            GROUP BY day, model, speed
             ",
-            rusqlite::params![since_event_id, max_id],
+            max_id,
         )?;
 
         Ok(max_id)
-    }
-
-    fn rebuild_from_scratch(&self, conn: &Connection) -> Result<()> {
-        conn.execute("DELETE FROM model_day_mart", [])?;
-        self.refresh(conn, 0)?;
-        Ok(())
     }
 }
 

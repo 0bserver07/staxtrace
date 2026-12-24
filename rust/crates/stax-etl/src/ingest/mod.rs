@@ -53,6 +53,8 @@ pub mod outcomes;
 pub mod pr_ci;
 pub mod pyraw;
 pub mod reindex;
+pub mod request_copies;
+pub mod search_index;
 pub mod teams;
 pub mod writer;
 
@@ -62,12 +64,15 @@ pub mod writer;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod watcher;
 
+use std::time::Instant;
+
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 use stax_adapters::base::{SessionRef, SourceAdapter, SourceKind};
 
 use crate::normalize::NormalizeContext;
 pub use reindex::{ReindexConfig, ReindexReport};
+use writer::ingest_file_without_marts;
 pub use writer::{FileReport, ingest_file};
 
 /// The two clock reads the ingest layer makes, injected.
@@ -169,7 +174,63 @@ pub fn run_ingest(
     clock: &dyn Clock,
     reindex_config: &ReindexConfig<'_>,
 ) -> Result<IngestReport> {
+    let home = hooks::HookEnv::live();
+    run_ingest_in(conn, adapters, ctx, clock, reindex_config, home)
+}
+
+/// [`run_ingest`], with the folders the hooks read given.
+fn run_ingest_in(
+    conn: &Connection,
+    adapters: &[Box<dyn SourceAdapter>],
+    ctx: &NormalizeContext,
+    clock: &dyn Clock,
+    reindex_config: &ReindexConfig<'_>,
+    home: hooks::HookEnv,
+) -> Result<IngestReport> {
+    let mut report = ingest_changed(conn, adapters, ctx, clock)?;
+
+    let provider_names: Vec<&str> = adapters.iter().map(|a| a.name()).collect();
+    report.notes.extend(hooks::run_all(
+        conn,
+        &provider_names,
+        &hooks::HookEnv {
+            touched: Some(report.touched_slugs.iter().cloned().collect()),
+            ..home
+        },
+    ));
+
+    if !report.touched_slugs.is_empty() {
+        report.reindex =
+            reindex::auto_reindex_touched(conn, &report.touched_slugs, reindex_config)?;
+    }
+    Ok(report)
+}
+
+/// How long to leave between mart refreshes, as a multiple of what one took.
+///
+/// A refresh reads every message of a touched project the first time, which on a
+/// large one takes tens of seconds. Waiting ten times as long keeps that under a
+/// tenth of the time, on a fast machine and a slow one.
+pub(crate) const REST: u32 = 10;
+
+/// The file half of [`run_ingest`]: read every changed file and bring the marts
+/// up to them, nothing after.
+///
+/// One refresh covers every file since the last, so they are spaced by [`REST`]
+/// instead of running after each file. A long first import still shows up as it
+/// goes.
+///
+/// # Errors
+/// As [`run_ingest`]'s per-file step.
+pub fn ingest_changed(
+    conn: &Connection,
+    adapters: &[Box<dyn SourceAdapter>],
+    ctx: &NormalizeContext,
+    clock: &dyn Clock,
+) -> Result<IngestReport> {
     let mut report = IngestReport::default();
+    let mut refresh_at = Instant::now();
+    let mut marts_behind = false;
 
     for session in enumerate::iter_refs(adapters) {
         let Some(since) = resume_offset(conn, &session, &mut report)? else {
@@ -178,15 +239,11 @@ pub fn run_ingest(
         };
 
         let adapter = enumerate::lookup(adapters, &session.provider)?;
-        // The pre/post `COUNT(*)` is Python's own measurement of what the writer
-        // did, and it is ported rather than replaced by `FileReport::
-        // messages_added` because it is what fills the counts dict — including
-        // the case where the two could disagree (they cannot today; if they ever
-        // do, the port should disagree the same way).
-        let pre = message_count(conn)?;
-        let file_report = ingest_file(conn, adapter, &session, since, ctx, clock)?;
-        let post = message_count(conn)?;
-        let added = post - pre;
+        // The writer's own count. The reference took `COUNT(*)` of the whole
+        // messages view before and after each file instead, which on a store of
+        // 1.5 million messages cost more than reading most of the files.
+        let file_report = ingest_file_without_marts(conn, adapter, &session, since, ctx, clock)?;
+        let added = i64::try_from(file_report.messages_added).unwrap_or(i64::MAX);
         report.files_processed += 1;
         report.events_inserted += file_report.events_inserted;
         report.notes.extend(file_report.notes);
@@ -202,25 +259,28 @@ pub fn run_ingest(
         if added > 0 && !report.touched_slugs.contains(&session.project_slug) {
             report.touched_slugs.push(session.project_slug.clone());
         }
+        marts_behind |= added > 0;
+        if marts_behind && Instant::now() >= refresh_at {
+            let started = Instant::now();
+            refresh_marts(conn, clock, &mut report);
+            refresh_at = Instant::now() + started.elapsed() * REST;
+            marts_behind = false;
+        }
     }
-
-    // Per-adapter post-ingest hook. Claude uses it to materialise agent-team
-    // metadata so the Agents tab JOINs instead of re-parsing `raw_json` on every
-    // render. Each call is fenced — a hook hiccup must never break the pass.
-    // `HookEnv::live()` is `_claude_home()`, read here rather than inside the
-    // hook so a test can point it somewhere small — see [`hooks::HookEnv`].
-    let provider_names: Vec<&str> = adapters.iter().map(|a| a.name()).collect();
-    report.notes.extend(hooks::run_all(
-        conn,
-        &provider_names,
-        &hooks::HookEnv::live(),
-    ));
-
-    if !report.touched_slugs.is_empty() {
-        report.reindex =
-            reindex::auto_reindex_touched(conn, &report.touched_slugs, reindex_config)?;
+    if marts_behind {
+        refresh_marts(conn, clock, &mut report);
     }
     Ok(report)
+}
+
+/// A failure is a note, not an error: the messages are committed, and the marts
+/// are watermarked, so the next refresh covers them.
+fn refresh_marts(conn: &Connection, clock: &dyn Clock, report: &mut IngestReport) {
+    if let Err(err) = crate::marts::watermark::refresh_all_marts(conn, &clock.iso_utc()) {
+        report
+            .notes
+            .push(format!("ingest: refresh_all_marts failed: {err}"));
+    }
 }
 
 /// The skip / tail-read / full-reparse decision.
@@ -304,11 +364,6 @@ fn is_unchanged(mtime: f64, size: i64, session: &SessionRef) -> bool {
     mtime == session.file_mtime && size == session.file_size as i64
 }
 
-/// `SELECT COUNT(*) FROM messages` — over the UNION-ALL view, as Python's is.
-fn message_count(conn: &Connection) -> Result<i64> {
-    Ok(conn.query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))?)
-}
-
 /// The store's write-side open.
 ///
 /// Through the port campaign this module also carried a path fence: any path
@@ -328,6 +383,7 @@ pub mod guard {
 
     use anyhow::{Context, Result};
     use rusqlite::Connection;
+    use rusqlite::config::DbConfig;
 
     /// Open `path` read-write with the store's standard PRAGMAs.
     ///
@@ -352,6 +408,12 @@ pub mod guard {
              PRAGMA synchronous = NORMAL; \
              PRAGMA foreign_keys = ON;",
         )?;
+        // Plans must not depend on bound values. Since SQLite 3.54 they may, for
+        // nearly every `x = ?`, and clearing the values then makes the statement
+        // plan again. rusqlite clears them whenever it takes a statement back
+        // into its cache, so a cached statement was planned on every use: 0.17 ms
+        // instead of 0.016 for one lookup over the monthly tables.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
         Ok(conn)
     }
 
@@ -386,6 +448,28 @@ pub mod guard {
         }
 
         #[test]
+        fn a_cached_statement_is_planned_once() {
+            let dir =
+                std::env::temp_dir().join(format!("stax-planned-once-{}", std::process::id()));
+            let conn = open_read_write(&dir.join("store.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE t (a INTEGER, b INTEGER); CREATE INDEX i ON t (a, b);",
+            )
+            .unwrap();
+            let sql = "SELECT b FROM t WHERE a = ? AND b < ?";
+            for a in 0..5 {
+                assert!(!conn.prepare_cached(sql).unwrap().exists([a, 9]).unwrap());
+            }
+            let replanned = conn
+                .prepare_cached(sql)
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::RePrepare);
+            assert_eq!(replanned, 0);
+            drop(conn);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
         fn a_scratch_path_opens_with_the_stores_pragmas() {
             let dir =
                 std::env::temp_dir().join(format!("stax-ingest-guard-{}", std::process::id()));
@@ -411,6 +495,19 @@ pub(crate) mod testdb;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`super::run_ingest`], away from the transcripts of whoever runs the
+    /// tests: the team hook reads all of them.
+    fn run_ingest(
+        conn: &Connection,
+        adapters: &[Box<dyn SourceAdapter>],
+        ctx: &NormalizeContext,
+        clock: &dyn Clock,
+        reindex_config: &ReindexConfig<'_>,
+    ) -> Result<IngestReport> {
+        let nowhere = hooks::HookEnv::rooted(std::env::temp_dir().join("stax-no-claude-home"));
+        run_ingest_in(conn, adapters, ctx, clock, reindex_config, nowhere)
+    }
 
     #[test]
     fn an_unchanged_file_is_skipped_and_a_grown_one_tail_reads() {
@@ -452,6 +549,34 @@ mod tests {
         assert_eq!(second.files_processed, 0);
         assert!(second.counts.is_empty(), "a skipped ref adds no counts key");
         assert_eq!(testdb::count(&conn, "messages"), 2);
+    }
+
+    /// The later files land while the refresh after the first one is still being
+    /// rested from, so the pass has to refresh once more before it returns.
+    #[test]
+    fn the_marts_hold_every_file_of_a_pass_when_it_returns() {
+        let conn = testdb::store();
+        let clock = FixedClock::new(1_700_000_100.0, "2026-07-31T00:00:00+00:00");
+        let adapters: Vec<Box<dyn SourceAdapter>> = ["s1", "s2", "s3"]
+            .into_iter()
+            .map(|id| -> Box<dyn SourceAdapter> {
+                Box::new(testdb::FakeAdapter::new_with_ref(
+                    "claude",
+                    testdb::session_ref("claude", "-a-proj", id, 1_700_000_000.0, 240),
+                    vec![testdb::billable_record(0)],
+                ))
+            })
+            .collect();
+
+        ingest_changed(&conn, &adapters, &testdb::ctx(), &clock).unwrap();
+        assert_eq!(testdb::count(&conn, "usage_events"), 3);
+        assert_eq!(testdb::count(&conn, "session_mart"), 3);
+        let counted: i64 = conn
+            .query_row("SELECT SUM(message_count) FROM daily_mart", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(counted, 3);
     }
 
     #[test]

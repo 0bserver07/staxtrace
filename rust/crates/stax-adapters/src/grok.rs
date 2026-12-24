@@ -253,7 +253,7 @@ pub fn project_slug(encoded_dir_name: &str) -> String {
 /// Every non-alphanumeric character becomes `-`, one dash per *character*: the
 /// catch-all transform, not the separators-only one that
 /// [`crate::pyval::slug_for`] applies. Verified against the real
-/// `~/.claude/projects/-Users-yadkonrad--claude`, where the leading `.` of
+/// `~/.claude/projects/-Users-developer--claude`, where the leading `.` of
 /// `.claude` is itself a dash.
 #[must_use]
 pub fn slug_for_path(path: &str) -> String {
@@ -426,8 +426,8 @@ mod tests {
         // The real directory that proved the transform is catch-all, not
         // separators-only: the leading `.` of `.claude` becomes a dash too.
         assert_eq!(
-            project_slug("%2FUsers%2Fyadkonrad%2F.claude"),
-            "-Users-yadkonrad--claude"
+            project_slug("%2FUsers%2Fdeveloper%2F.claude"),
+            "-Users-developer--claude"
         );
         assert_eq!(project_slug("%2Fa%2Fmy_project"), "-a-my-project");
         // A run of escapes decodes as one UTF-8 sequence.

@@ -116,11 +116,35 @@ fn sort_by_string(paths: &mut [PathBuf]) {
 /// back to the filename stem" branch.
 #[must_use]
 pub fn first_line(path: &Path) -> Option<Vec<u8>> {
-    use std::io::BufRead;
+    first_line_capped(path, FIRST_LINE_CAP)
+}
+
+/// The most [`first_line`] reads (the session-file cap): past it there is no
+/// first line worth parsing.
+const FIRST_LINE_CAP: u64 = crate::jsonl::MAX_SESSION_FILE_BYTES;
+
+/// [`first_line`] with the cap injectable.
+///
+/// L4 of the 2026-11-13 review: this ran before any size check and read to the
+/// first `\n` with no bound, so an 8 GB newline-free file in a watched
+/// directory exhausted memory, a FIFO blocked ingest forever, and a symlink to
+/// `/dev/zero` never ended. Only a regular file is opened, and never more than
+/// `cap` bytes are read.
+fn first_line_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    use std::io::{BufRead as _, Read as _};
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
     let file = std::fs::File::open(path).ok()?;
-    let mut reader = std::io::BufReader::new(file);
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut reader = std::io::BufReader::new(file.take(cap.saturating_add(1)));
     let mut line = Vec::new();
     reader.read_until(b'\n', &mut line).ok()?;
+    if u64::try_from(line.len()).unwrap_or(u64::MAX) > cap {
+        return None;
+    }
     Some(line)
 }
 
@@ -157,6 +181,39 @@ pub fn with_suffix(path: &Path, new_suffix: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    /// L4 of the 2026-11-13 review: a FIFO, an endless device and an
+    /// over-long first line all answer `None` instead of hanging or growing.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_bounded_regular_file_is_read() {
+        let dir = std::env::temp_dir().join(format!(
+            "stax-l4-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zero = dir.join("zero.jsonl");
+        std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+        assert_eq!(super::first_line(&zero), None);
+        assert_eq!(crate::jsonl::stat_or_skip(&zero), None);
+
+        let fifo = dir.join("pipe.jsonl");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if made.is_ok_and(|status| status.success()) {
+            assert_eq!(super::first_line(&fifo), None, "a FIFO must not be opened");
+            assert_eq!(crate::jsonl::stat_or_skip(&fifo), None);
+        }
+
+        let long = dir.join("long.jsonl");
+        std::fs::write(&long, "x".repeat(100)).unwrap();
+        assert_eq!(super::first_line_capped(&long, 16), None);
+        std::fs::write(&long, "{}\nrest").unwrap();
+        assert_eq!(super::first_line_capped(&long, 16), Some(b"{}\n".to_vec()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     struct Scratch(PathBuf);

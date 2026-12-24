@@ -2,17 +2,17 @@
   "schema": "staxtrace.memory/1",
   "command": "sessions",
   "query": {
-    "path": "/Users/yadkonrad/dev/dev/year26/jan26/StackUnderflow",
-    "project": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
+    "path": "/Users/developer/dev/dev/year26/jan26/StackUnderflow",
+    "project": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
     "since": null,
     "limit": 2,
     "scope": "path"
   },
   "results": [
     {
-      "session_id": "49e02802-6f8f-4cca-a9fb-9f7efeae9095",
-      "project_slug": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
-      "project_path": "/Users/yadkonrad/dev/dev/year26/jan26/StackUnderflow",
+      "session_id": "00000000-0000-4000-8000-000000000006",
+      "project_slug": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
+      "project_path": "/Users/developer/dev/dev/year26/jan26/StackUnderflow",
       "provider": "claude",
       "first_ts": "2026-07-02T02:45:04.247Z",
       "last_ts": "2026-07-02T02:54:38.182Z",
@@ -21,9 +21,9 @@
       "snippet": null
     },
     {
-      "session_id": "019e7bf3-04d8-7570-a348-853eaf9c7fe6",
-      "project_slug": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
-      "project_path": "/Users/yadkonrad/dev/dev/year26/jan26/StackUnderflow",
+      "session_id": "00000000-0000-4000-8000-000000000002",
+      "project_slug": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
+      "project_path": "/Users/developer/dev/dev/year26/jan26/StackUnderflow",
       "provider": "codex",
       "first_ts": "2026-05-31T02:54:44.404Z",
       "last_ts": "2026-05-31T02:54:44.404Z",

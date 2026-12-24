@@ -32,7 +32,7 @@
 # rebuild. The isolated procedure is where a validation probe for a writer
 # belongs.
 
-P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 
 # ── GET /api/etl/status — RS-5-071 ───────────────────────────────────────────
 #

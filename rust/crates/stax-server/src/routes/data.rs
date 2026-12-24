@@ -237,14 +237,8 @@ fn compute_stats(state: &AppState, log_path: &str, tz_offset: i64) -> Result<Val
         },
         |err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         |tz_offset| {
-            stax_etl::stats::dataset::get_project_stats_with(
-                &conn,
-                &project_ids,
-                tz_offset,
-                &engine,
-            )
-            .map(|(_messages, stats)| stats)
-            .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+            stax_etl::stats::dataset::project_stats(&conn, &project_ids, tz_offset, &engine)
+                .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
         },
     )
 }
@@ -556,7 +550,7 @@ fn get_project_mart_row(
                 total_command_tools, total_command_steps \
          FROM project_mart WHERE project_id = ?",
     )?;
-    let names: Vec<String> = stmt.column_names().into_iter().map(str::to_owned).collect();
+    let names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
     let mut rows = stmt.query([project_id])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
@@ -1895,7 +1889,7 @@ fn project_messages_page(
     let mut dataset = stax_etl::stats::enricher::build_detailed(tagged);
     // `EnrichedDataset(records=records, interactions=[], sessions={})`.
     dataset.interactions.clear();
-    Ok(stax_etl::stats::formatter::to_dicts(&dataset, None))
+    Ok(stax_etl::stats::formatter::to_dicts(dataset, None))
 }
 
 // ── GET /api/messages/summary ────────────────────────────────────────────────
@@ -1927,13 +1921,8 @@ fn summarise_messages(state: &AppState, log_path: &str) -> Result<Value, HttpErr
         return messages_summary_from_marts(&conn, &project_ids).map_err(sql_500);
     }
 
-    // The slow path runs the whole pipeline — including an `aggregator.summarise`
-    // whose result this route then DISCARDS. Ported as written: the discard is
-    // free here, and narrowing it would change which rows the classifier sees.
-    let engine = crate::pricing::engine(&conn, state.package_dir()).map_err(|err| any_500(&err))?;
-    let (messages, _stats) =
-        stax_etl::stats::dataset::get_project_stats_with(&conn, &project_ids, 0, &engine)
-            .map_err(|err| any_500(&err))?;
+    let messages = stax_etl::stats::dataset::project_messages(&conn, &project_ids)
+        .map_err(|err| any_500(&err))?;
     Ok(messages_api::get_messages_summary(&messages))
 }
 
@@ -2109,6 +2098,12 @@ fn run_refresh(state: &AppState, per_project: bool) -> Result<Value, HttpError> 
         &ctx,
         &stax_etl::ingest::SystemClock,
         &stax_etl::ingest::ReindexConfig::default(),
+    )
+    .map_err(|err| any_500(&err))?;
+    // What the memory verbs search; a lag here is a silently incomplete answer.
+    stax_etl::ingest::search_index::refresh(
+        &conn,
+        &state.store_path().with_file_name("search_index.db"),
     )
     .map_err(|err| any_500(&err))?;
     drop(conn);

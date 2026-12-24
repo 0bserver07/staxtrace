@@ -81,7 +81,7 @@ pub enum EtlVerb {
     ///
     /// Reads the live store and renders a one-screen snapshot — the same
     /// payload ``GET /api/etl/status`` returns. Works without a running
-    /// server (the CLI opens its own connection to ``~/.stackunderflow/store.db``).
+    /// server (the CLI opens its own connection to ``~/.staxtrace/store.db``).
     Status(StatusArgs),
 }
 
@@ -161,6 +161,12 @@ fn run_backfill(args: &BackfillArgs) -> Result<Output> {
         "  events skipped (duplicate): {}\n",
         py_thousands(i64::try_from(report.events_skipped_duplicate).unwrap_or(i64::MAX))
     ));
+    if report.events_repriced > 0 {
+        out.push_str(&format!(
+            "  events newly priced:        {}\n",
+            py_thousands(i64::try_from(report.events_repriced).unwrap_or(i64::MAX))
+        ));
+    }
     if report.marts_refreshed.is_empty() {
         out.push_str("  marts refreshed:            (none registered)\n");
     } else {

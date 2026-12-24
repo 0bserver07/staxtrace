@@ -46,6 +46,7 @@
 //! cutoff by the offset on a store written from a non-UTC machine.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 
 use rusqlite::Connection;
 use serde_json::{Map, Value};
@@ -53,8 +54,7 @@ use stax_etl::stats::pydatetime::PyDateTime;
 use stax_etl::stats::pytext::{is_py_space, py_strip, py_truthy};
 
 use crate::services::playback::{
-    MessageRow, content_blocks, envelope, loads, parse_iso, read_rows, resolve_session,
-    stringify_result_content,
+    content_blocks, each_message, envelope, find_results, loads, parse_iso, resolve_session,
 };
 
 /// `_FS_TOOLS` — everything else (Bash, Glob, Grep, …) is read-only or off-FS.
@@ -125,43 +125,6 @@ impl FileState {
         };
         format!("{tool_name}#{index}")
     }
-}
-
-// ── tool-result index ───────────────────────────────────────────────────────
-
-/// `_index_results` — the stripped-down twin of v1's: text only, no error flag.
-///
-/// Deliberately *not* the v1 function. Python declares its own here and the two
-/// disagree on one thing that matters: this one stores an entry for every
-/// `tool_use_id` it sees with no `is_error` bookkeeping and no timestamp, so it
-/// cannot be expressed as a projection of the other without carrying dead work
-/// through every fs request.
-fn index_results(rows: &[MessageRow]) -> HashMap<String, String> {
-    let mut out: HashMap<String, String> = HashMap::new();
-    for row in rows {
-        if row.role != "user" {
-            continue;
-        }
-        let env = envelope(row.raw_json.as_deref());
-        for block in content_blocks(&env) {
-            let Value::Object(map) = block else { continue };
-            if map.get("type").and_then(Value::as_str) != Some("tool_result") {
-                continue;
-            }
-            let Some(tuid) = map
-                .get("tool_use_id")
-                .and_then(Value::as_str)
-                .filter(|tuid| !tuid.is_empty())
-            else {
-                continue;
-            };
-            out.insert(
-                tuid.to_owned(),
-                stringify_result_content(map.get("content")),
-            );
-        }
-    }
-    out
 }
 
 /// `_strip_read_line_numbers` — drop Claude Code's `     N\t` prefix.
@@ -330,6 +293,25 @@ fn apply_edit(
             state.path
         )];
     }
+    // L24 of the 2026-11-13 review: `replace_all` with a short `old_string`
+    // and a longer `new_string`, repeated, doubles the content each time, so a
+    // crafted session could exhaust memory on replay. The growth is computed
+    // BEFORE allocating; past the cap the content is dropped, not built.
+    if replace_all && new_string.len() > old_string.len() {
+        let hits = content.matches(old_string).count();
+        let grown = content
+            .len()
+            .saturating_add(hits.saturating_mul(new_string.len() - old_string.len()));
+        if grown > MAX_RECONSTRUCTED_BYTES {
+            state.content = None;
+            state.reconstruction_complete = false;
+            return vec![format!(
+                "{}: {op_label} would grow the file past {MAX_RECONSTRUCTED_BYTES} bytes \
+                 — reconstruction stopped",
+                state.path
+            )];
+        }
+    }
     state.content = Some(if replace_all {
         content.replace(old_string, new_string)
     } else {
@@ -337,6 +319,9 @@ fn apply_edit(
     });
     Vec::new()
 }
+
+/// The most a replayed file may grow to (64 MiB) before reconstruction stops.
+const MAX_RECONSTRUCTED_BYTES: usize = 64 << 20;
 
 /// `_apply_multi_edit` — each edit in order, warnings aggregated.
 ///
@@ -534,45 +519,48 @@ fn ts_le(ts: Option<&str>, cutoff: PyDateTime) -> bool {
     }
 }
 
-/// `_replay_session` — walk seq-ordered messages and build the per-file states.
-///
-/// Returns `(states in first-touch order, warnings in emission order)`.
-fn replay_session(
-    rows: &[MessageRow],
+/// One call to a file tool.
+struct Op {
+    tool: String,
+    path: String,
+    input: Map<String, Value>,
+    ts: String,
+    /// What a `Read` returned. The other tools say all in their input.
+    result: Option<String>,
+}
+
+/// The file tools a session called up to `cutoff`, in order.
+fn read_ops(
+    conn: &Connection,
+    session_fk: i64,
     cutoff: PyDateTime,
     path_filter: Option<&[String]>,
-) -> (Vec<FileState>, Vec<String>) {
-    let results = index_results(rows);
-    // `states` is a plain dict: insertion-ordered by first touch, and that
-    // order becomes the `files` object's key order in the response.
-    let mut states: Vec<FileState> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
-
-    for row in rows {
-        if row.role != "assistant" {
-            continue;
-        }
+) -> rusqlite::Result<Vec<Op>> {
+    let mut ops: Vec<Op> = Vec::new();
+    let mut reads: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut from = None;
+    each_message(conn, session_fk, |mut row| {
         if !ts_le(row.timestamp.as_deref(), cutoff) {
-            continue;
+            return ControlFlow::Continue(());
         }
         let env = envelope(row.raw_json.as_deref());
-        let ts = row.timestamp.clone().unwrap_or_default();
+        let ts = row.timestamp.take().unwrap_or_default();
         for block in content_blocks(&env) {
             let Value::Object(map) = block else { continue };
             if map.get("type").and_then(Value::as_str) != Some("tool_use") {
                 continue;
             }
-            let Some(tname) = map.get("name").and_then(Value::as_str) else {
+            let Some(tool) = map.get("name").and_then(Value::as_str) else {
                 continue;
             };
-            if !FS_TOOLS.contains(&tname) {
+            if !FS_TOOLS.contains(&tool) {
                 continue;
             }
-            let Some(Value::Object(tinput)) = map.get("input") else {
+            let Some(Value::Object(input)) = map.get("input") else {
                 continue;
             };
             // `if not path: continue` — truthiness, so a blank path is skipped.
-            let Some(path) = tool_file_path(tname, tinput) else {
+            let Some(path) = tool_file_path(tool, input) else {
                 continue;
             };
             // `if path_filter is not None and path not in path_filter` — an
@@ -580,69 +568,98 @@ fn replay_session(
             if path_filter.is_some_and(|filter| !filter.contains(&path)) {
                 continue;
             }
-
-            let index = match states.iter().position(|state| state.path == path) {
-                Some(index) => index,
-                None => {
-                    states.push(FileState::new(&path));
-                    states.len() - 1
-                }
-            };
-            let op_label = states[index].next_op_label(tname);
-            let state = &mut states[index];
-
             // `results.get(tuid) if isinstance(tuid, str) and tuid else None`.
-            let result_text = map
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|tuid| !tuid.is_empty())
-                .and_then(|tuid| results.get(tuid))
-                .map(String::as_str);
-
-            match tname {
-                "Read" => warnings.extend(apply_read(state, result_text, &op_label, &ts)),
-                "Write" => match tinput.get("content") {
-                    Some(Value::String(content)) => {
-                        apply_write(state, content, &op_label, &ts);
-                    }
-                    _ => {
-                        warnings.push(format!("{path}: Write missing content string — skipped"));
-                        // The op is still recorded, for visibility.
-                        state.operations_applied.push(op_label.clone());
-                        state.last_modified_ts = Some(ts.clone());
-                    }
-                },
-                "Edit" => {
-                    let old = tinput.get("old_string");
-                    let new = tinput.get("new_string");
-                    // `bool(tinput.get("replace_all", False))` — evaluated
-                    // BEFORE the type check, though it cannot matter.
-                    let replace_all = tinput.get("replace_all").is_some_and(py_truthy);
-                    if let (Some(Value::String(old)), Some(Value::String(new))) = (old, new) {
-                        warnings.extend(apply_edit(state, old, new, &op_label, &ts, replace_all));
-                    } else {
-                        warnings.push(format!(
-                            "{path}: {op_label} missing old_string/new_string — skipped"
-                        ));
-                        state.operations_applied.push(op_label.clone());
-                        state.last_modified_ts = Some(ts.clone());
-                    }
-                }
-                "MultiEdit" => match tinput.get("edits") {
-                    Some(Value::Array(edits)) => {
-                        warnings.extend(apply_multi_edit(state, edits, &op_label, &ts));
-                    }
-                    _ => {
-                        warnings.push(format!("{path}: {op_label} missing edits list — skipped"));
-                        state.operations_applied.push(op_label.clone());
-                        state.last_modified_ts = Some(ts.clone());
-                    }
-                },
-                "NotebookEdit" => {
-                    warnings.extend(apply_notebook_edit(state, tinput, &op_label, &ts));
-                }
-                _ => {}
+            let id = map.get("id").and_then(Value::as_str);
+            if let Some(id) = id.filter(|id| tool == "Read" && !id.is_empty()) {
+                reads.entry(id.to_owned()).or_default().push(ops.len());
+                from.get_or_insert(row.seq);
             }
+            ops.push(Op {
+                tool: tool.to_owned(),
+                path,
+                input: input.clone(),
+                ts: ts.clone(),
+                result: None,
+            });
+        }
+        ControlFlow::Continue(())
+    })?;
+    if let Some(from) = from {
+        find_results(conn, session_fk, from, reads, |indexes, found| {
+            for index in indexes {
+                ops[index].result = Some(found.text.clone());
+            }
+        })?;
+    }
+    Ok(ops)
+}
+
+/// `_replay_session` — go through the calls and build the per-file states.
+///
+/// Returns `(states in first-touch order, warnings in emission order)`.
+fn replay(ops: &[Op]) -> (Vec<FileState>, Vec<String>) {
+    // `states` is a plain dict: insertion-ordered by first touch, and that
+    // order becomes the `files` object's key order in the response.
+    let mut states: Vec<FileState> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    for op in ops {
+        let (path, input, ts) = (&op.path, &op.input, op.ts.as_str());
+        let index = match states.iter().position(|state| &state.path == path) {
+            Some(index) => index,
+            None => {
+                states.push(FileState::new(path));
+                states.len() - 1
+            }
+        };
+        let op_label = states[index].next_op_label(&op.tool);
+        let state = &mut states[index];
+
+        match op.tool.as_str() {
+            "Read" => {
+                warnings.extend(apply_read(state, op.result.as_deref(), &op_label, ts));
+            }
+            "Write" => match input.get("content") {
+                Some(Value::String(content)) => {
+                    apply_write(state, content, &op_label, ts);
+                }
+                _ => {
+                    warnings.push(format!("{path}: Write missing content string — skipped"));
+                    // The op is still recorded, for visibility.
+                    state.operations_applied.push(op_label.clone());
+                    state.last_modified_ts = Some(ts.to_owned());
+                }
+            },
+            "Edit" => {
+                let old = input.get("old_string");
+                let new = input.get("new_string");
+                // `bool(tinput.get("replace_all", False))` — evaluated
+                // BEFORE the type check, though it cannot matter.
+                let replace_all = input.get("replace_all").is_some_and(py_truthy);
+                if let (Some(Value::String(old)), Some(Value::String(new))) = (old, new) {
+                    warnings.extend(apply_edit(state, old, new, &op_label, ts, replace_all));
+                } else {
+                    warnings.push(format!(
+                        "{path}: {op_label} missing old_string/new_string — skipped"
+                    ));
+                    state.operations_applied.push(op_label.clone());
+                    state.last_modified_ts = Some(ts.to_owned());
+                }
+            }
+            "MultiEdit" => match input.get("edits") {
+                Some(Value::Array(edits)) => {
+                    warnings.extend(apply_multi_edit(state, edits, &op_label, ts));
+                }
+                _ => {
+                    warnings.push(format!("{path}: {op_label} missing edits list — skipped"));
+                    state.operations_applied.push(op_label.clone());
+                    state.last_modified_ts = Some(ts.to_owned());
+                }
+            },
+            "NotebookEdit" => {
+                warnings.extend(apply_notebook_edit(state, input, &op_label, ts));
+            }
+            _ => {}
         }
     }
 
@@ -711,15 +728,9 @@ pub fn reconstruct_fs_at(
     };
 
     // ── load + replay ───────────────────────────────────────────────────
-    let rows = read_rows(
-        conn,
-        "SELECT id, session_fk, seq, timestamp, role, raw_json \
-         FROM messages WHERE session_fk = ? ORDER BY seq",
-        &[&session_fk],
-    )
-    .map_err(store_error)?;
     let path_filter = normalize_paths(paths);
-    let (states, warnings) = replay_session(&rows, cutoff, path_filter.as_deref());
+    let ops = read_ops(conn, session_fk, cutoff, path_filter.as_deref()).map_err(store_error)?;
+    let (states, warnings) = replay(&ops);
 
     // ── pack response ───────────────────────────────────────────────────
     let mut files = Map::new();
@@ -776,6 +787,30 @@ fn store_error(err: rusqlite::Error) -> ReconstructError {
 
 #[cfg(test)]
 mod tests {
+    /// L24 of the 2026-11-13 review: a `replace_all` that would blow the file
+    /// past the cap is refused BEFORE the result is allocated, and a normal one
+    /// still applies.
+    #[test]
+    fn a_replace_all_that_would_explode_the_file_is_refused() {
+        let mut state = super::FileState::new("/x/big.txt");
+        state.content = Some("a".repeat(1_000_000));
+        let grow = "b".repeat(100); // 1 M hits × 99 extra bytes ≈ 99 MB
+        let warnings = super::apply_edit(&mut state, "a", &grow, "Edit#1", "t", true);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("reconstruction stopped"),
+            "{warnings:?}"
+        );
+        assert!(state.content.is_none());
+        assert!(!state.reconstruction_complete);
+
+        let mut small = super::FileState::new("/x/small.txt");
+        small.content = Some("a-a".into());
+        let warnings = super::apply_edit(&mut small, "a", "bb", "Edit#1", "t", true);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(small.content.as_deref(), Some("bb-bb"));
+    }
+
     use super::*;
     use serde_json::json;
 

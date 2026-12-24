@@ -72,8 +72,8 @@ use rusqlite::Connection;
 use serde_json::{Map, Value};
 use stax_etl::pricing::PricingEngine;
 use stax_etl::stats::aggregator::{jf, ji, summarise_session_costs};
-use stax_etl::stats::classifier::{RawEntry, tag};
-use stax_etl::stats::enricher::build_detailed;
+use stax_etl::stats::classifier::RawEntry;
+use stax_etl::stats::enricher::{Builder, Detail};
 
 /// One row of `SELECT id, session_id, project_id FROM sessions …`.
 #[derive(Debug, Clone)]
@@ -188,10 +188,9 @@ pub fn not_found_detail(missing: &[String]) -> String {
 ///
 /// Reconstructs pipeline `RawEntry` values from just these sessions' `raw_json`
 /// (driven off `session_fk`, so the partitioned `messages` view stays on its
-/// per-partition index), then runs `classifier::tag` →
-/// `enricher::build_detailed` → `aggregator::summarise_session_costs`.
-///
-/// `classifier::tag` and the enricher are not skippable: the collector's
+/// per-partition index), then runs each message through the classifier and the
+/// enricher as it is read, and `aggregator::summarise_session_costs` over the
+/// result. Neither is skippable: the collector's
 /// `commands` tally comes from `ds.interactions`, which only the enricher
 /// produces.
 ///
@@ -235,7 +234,7 @@ pub fn session_costs_for_sessions(
          WHERE session_fk IN ({})",
         placeholders(fks.len())
     );
-    let mut raw_entries: Vec<RawEntry> = Vec::new();
+    let mut builder = Builder::new(Detail::Stats);
     {
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(fks.iter()))?;
@@ -266,7 +265,7 @@ pub fn session_costs_for_sessions(
             {
                 obj.insert("timestamp".to_owned(), Value::String(ts));
             }
-            raw_entries.push(RawEntry {
+            builder.push(RawEntry {
                 payload,
                 session_id: sid.to_owned(),
                 provider: fk_to_provider
@@ -279,10 +278,10 @@ pub fn session_costs_for_sessions(
     }
 
     // `if not raw_entries: return []`.
-    if raw_entries.is_empty() {
+    let dataset = builder.finish();
+    if dataset.records.is_empty() {
         return Ok(Value::Array(Vec::new()));
     }
-    let dataset = build_detailed(tag(raw_entries));
     Ok(summarise_session_costs(&dataset, engine))
 }
 

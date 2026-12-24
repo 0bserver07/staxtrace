@@ -3,15 +3,15 @@
   "command": "worked",
   "query": {
     "action": "npm run build",
-    "project": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
+    "project": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
     "since": null,
     "limit": 2
   },
   "results": [
     {
       "session_id": "858b49d9-034c-4d5b-a7b0-b9814c8f7d88",
-      "project_slug": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
-      "project_path": "/Users/yadkonrad/dev/dev/year26/jan26/StackUnderflow",
+      "project_slug": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
+      "project_path": "/Users/developer/dev/dev/year26/jan26/StackUnderflow",
       "provider": "claude",
       "first_ts": "2026-04-24T05:03:49.871Z",
       "last_ts": "2026-04-24T05:06:24.776Z",
@@ -25,8 +25,8 @@
     },
     {
       "session_id": "5915aa3e-1ac0-42a9-9837-e9363111ce31",
-      "project_slug": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
-      "project_path": "/Users/yadkonrad/dev/dev/year26/jan26/StackUnderflow",
+      "project_slug": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
+      "project_path": "/Users/developer/dev/dev/year26/jan26/StackUnderflow",
       "provider": "claude",
       "first_ts": "2026-04-24T05:01:08.271Z",
       "last_ts": "2026-04-24T05:06:22.659Z",

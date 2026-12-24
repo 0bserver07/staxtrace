@@ -33,7 +33,7 @@
 # only SELECTs. Nothing under `$STACKUNDERFLOW_HOME` is written.
 
 # ── the state row this file needs first (integrator strips it) ───────────────
-P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 
 # ── the happy path and the timezone legs ────────────────────────────────────
 # DIV-141 / finding 1: `burn.ts` is a clock stamp, so these can never go green.

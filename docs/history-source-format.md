@@ -51,8 +51,16 @@ The value is resolved in order:
 
 1. an existing file (the manifest itself);
 2. an existing directory containing `stackunderflow-history-plugin.json`;
-3. a named source under `./.stackunderflow/history-plugins/<name>/` (project-local),
-   then `~/.stackunderflow/history-plugins/<name>/`.
+3. a bare name (no `/`, not starting with `~`) is looked up **only** under
+   `~/.staxtrace/history-plugins/<name>/`. It is never tried as a path relative
+   to the current directory, and a repo's `./.stackunderflow/history-plugins/`
+   is not searched: a repo you stand in must not be able to shadow your own
+   plugin, because a manifest's `command` runs without a prompt. To use a
+   repo's own plugin, pass its path:
+   `--history-source ./.stackunderflow/history-plugins/<name>`.
+
+Forms 1 and 2 apply to values that look like a path (`./x`, `/abs/x`,
+`~/x`, `dir/x`).
 
 ---
 

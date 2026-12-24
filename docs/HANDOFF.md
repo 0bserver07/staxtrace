@@ -342,4 +342,4 @@ node --test tests/services/*.test.ts      # 168 tests
 
 ---
 
-That's the picture. Paths are relative to `/Users/yadkonrad/dev_dev/year26/jan26/staxtrace/`. Welcome — read the campaign doc before writing code.
+That's the picture. Paths are relative to `/Users/developer/dev_dev/year26/jan26/staxtrace/`. Welcome — read the campaign doc before writing code.

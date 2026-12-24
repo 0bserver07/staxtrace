@@ -40,7 +40,7 @@ So `_indexed_teams_available` is **true** on the harness home and the indexed
 path has real content on both sides. What DIV-042 costs is *where* the coverage
 lands, not whether it exists:
 
-* The project the harness selects — `-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow`,
+* The project the harness selects — `-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow`,
   id **314** — has **zero** `agent_teams` rows and **zero** sidechain messages.
   So the two pre-existing rows scoped to it (`A-list-scoped`, `A-graph`) can
   only ever exercise the *heuristic* fall-throughs: the task-tool rollup and the
@@ -81,7 +81,7 @@ Six payloads, **byte-identical**: `A-list[0:2]` (n=46 both), `A-list-scoped`
 (n=1, `agent_count` 37), `A-list-scan` (n=1, `agent_count` 2 /
 `sub_agent_message_count` 4 — the heuristic's `set(agent ids)` branch),
 `A-graph` (`"agents":[]`, `cost_usd` **568.5959**), `A-graph-member` (re-rooted
-to `b29f314f…`, three sub-agents in `first_ts` order, costs 37.8969 / 48.3436 /
+to `00000000…`, three sub-agents in `first_ts` order, costs 37.8969 / 48.3436 /
 21.3415) and the first row of `A-transcript-real` (all 16 keys in SELECT order).
 
 **One near-miss worth recording.** The first Python run answered `557.3336` for

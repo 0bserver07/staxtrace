@@ -247,7 +247,7 @@ impl AnchorDb {
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(sqlite_uri(path), flags)
+        let mut conn = Connection::open_with_flags(sqlite_uri(path), flags)
             .with_context(|| format!("opening the anchor db at {}", path.display()))?;
         conn.busy_handler(Some(busy_retry))
             .with_context(|| format!("installing the busy handler on {}", path.display()))?;
@@ -574,6 +574,33 @@ pub fn resolve_db_path(
     }
 }
 
+/// `true` when git tracks `path`: the anchors came WITH the repository.
+///
+/// L8 of the 2026-11-13 review. Anchors are what an agent wrote down for
+/// itself, and the default sidecar is picked up from the working directory, so
+/// a repository that commits its own `.stax-anchors.db` could feed an agent
+/// instructions dressed as its own notes. A clone can only deliver the file by
+/// tracking it, which is what this asks. No git, or not a repository, is
+/// "not committed". The flags keep the repository's own config from running
+/// anything.
+#[must_use]
+pub fn is_committed(path: &Path) -> bool {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    std::process::Command::new("git")
+        .args(["-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null"])
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-files", "--error-unmatch", "--"])
+        .arg(name)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// SQLite's busy callback: retry a locked sidecar on a short, jittered
 /// interval until [`BUSY_TIMEOUT_MS`] has passed.
 ///
@@ -844,6 +871,41 @@ fn sqlite_uri(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// L8 of the 2026-11-13 review, against the real `git`.
+    #[test]
+    fn only_a_sidecar_git_tracks_counts_as_committed() {
+        let dir = std::env::temp_dir().join(format!(
+            "stax-l8-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        let sidecar = dir.join(super::DEFAULT_DB_FILE);
+        std::fs::write(&sidecar, b"x").expect("sidecar");
+        assert!(!super::is_committed(&sidecar), "no repository");
+        if git(&["init", "-q"]) {
+            assert!(!super::is_committed(&sidecar), "untracked: the agent's own");
+            assert!(git(&["add", "-f", super::DEFAULT_DB_FILE]));
+            assert!(
+                super::is_committed(&sidecar),
+                "tracked: it came with the repo"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use std::fs;
     use std::sync::atomic::{AtomicU32, Ordering};
 

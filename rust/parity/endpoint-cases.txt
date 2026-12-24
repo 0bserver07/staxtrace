@@ -72,7 +72,7 @@ P-by-dir-missing    | POST | /api/project-by-dir               | {}
 P-by-dir-empty      | POST | /api/project-by-dir               | {"dir_name": ""}
 P-by-dir-unknown    | POST | /api/project-by-dir               | {"dir_name": "-no-such-project-anywhere"}
 P-by-dir-traversal  | POST | /api/project-by-dir               | {"dir_name": "../../etc"}
-P-by-dir-known      | POST | /api/project-by-dir               | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+P-by-dir-known      | POST | /api/project-by-dir               | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 P-current-after     | GET  | /api/project                      | -
 
 # ── /api/stats — needs the full collector pipeline (RS-3-062 / RS-5-066) ─────
@@ -279,10 +279,10 @@ CD-interaction-hit  | GET | /api/interaction/8f2bd929023b5151 | -
 # from the home after a run; both are absent in the pristine state.
 #
 # Fixtures this file names, all measured on `.parity-state/fresh`:
-#   -media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow   claude, 2 sessions
+#   -media-user-datadisk-dev-dev-year26-jul26-StackUnderflow   claude, 2 sessions
 #   04a86c63-4cfd-4929-91a3-3edfe80e3e2f                       3 messages
-#   -Users-yadkonrad-dev-dev-year26-jun26-worldcup             claude, 19-msg session
-#   927a29a6-9409-411d-ac6b-f2e7b44abdb5                       2 inline base64 images
+#   -Users-developer-dev-dev-year26-jun26-worldcup             claude, 19-msg session
+#   00000000-0000-4000-8000-000000000009                       2 inline base64 images
 #
 # Group provenance:
 #   J-*  routes/sessions.py  (RS-5-104..106)
@@ -295,29 +295,29 @@ CD-interaction-hit  | GET | /api/interaction/8f2bd929023b5151 | -
 J-files-noproject   | GET | /api/jsonl-files                    | -
 J-content-noproject | GET | /api/jsonl-content?file=x.jsonl     | -
 # ── /api/jsonl-files, explicitly scoped ──────────────────────────────────────
-J-files-project     | GET | /api/jsonl-files?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+J-files-project     | GET | /api/jsonl-files?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 J-files-unknown     | GET | /api/jsonl-files?project=-no-such-project-anywhere | -
 J-files-empty-proj  | GET | /api/jsonl-files?project=            | -
-J-files-worldcup    | GET | /api/jsonl-files?project=-Users-yadkonrad-dev-dev-year26-jun26-worldcup | -
+J-files-worldcup    | GET | /api/jsonl-files?project=-Users-developer-dev-dev-year26-jun26-worldcup | -
 # The provider filter has three distinct empty shapes; all three are here.
-J-files-provider    | GET | /api/jsonl-files?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&provider=claude | -
-J-files-prov-case   | GET | /api/jsonl-files?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&provider=CLAUDE | -
-J-files-prov-multi  | GET | /api/jsonl-files?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&provider=claude&provider=codex | -
-J-files-prov-none   | GET | /api/jsonl-files?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&provider=nosuchprovider | -
-J-files-prov-blank  | GET | /api/jsonl-files?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&provider= | -
+J-files-provider    | GET | /api/jsonl-files?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&provider=claude | -
+J-files-prov-case   | GET | /api/jsonl-files?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&provider=CLAUDE | -
+J-files-prov-multi  | GET | /api/jsonl-files?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&provider=claude&provider=codex | -
+J-files-prov-none   | GET | /api/jsonl-files?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&provider=nosuchprovider | -
+J-files-prov-blank  | GET | /api/jsonl-files?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&provider= | -
 # ── /api/jsonl-content ───────────────────────────────────────────────────────
-J-content-small     | GET | /api/jsonl-content?file=04a86c63-4cfd-4929-91a3-3edfe80e3e2f.jsonl&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
-J-content-no-ext    | GET | /api/jsonl-content?file=04a86c63-4cfd-4929-91a3-3edfe80e3e2f&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
-J-content-bad-stem  | GET | /api/jsonl-content?file=&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+J-content-small     | GET | /api/jsonl-content?file=04a86c63-4cfd-4929-91a3-3edfe80e3e2f.jsonl&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
+J-content-no-ext    | GET | /api/jsonl-content?file=04a86c63-4cfd-4929-91a3-3edfe80e3e2f&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
+J-content-bad-stem  | GET | /api/jsonl-content?file=&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 J-content-no-proj   | GET | /api/jsonl-content?file=x.jsonl&project=-no-such-project-anywhere | -
-J-content-no-sess   | GET | /api/jsonl-content?file=00000000-0000-0000-0000-000000000000.jsonl&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+J-content-no-sess   | GET | /api/jsonl-content?file=00000000-0000-0000-0000-000000000000.jsonl&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 # The base64 elision — the reason this endpoint is affordable. The `raw_media`
 # row is two orders of magnitude larger and proves the stub is the ONLY thing
 # that differs between them.
-J-content-media     | GET | /api/jsonl-content?file=927a29a6-9409-411d-ac6b-f2e7b44abdb5.jsonl&project=-Users-yadkonrad-dev-dev-year26-jun26-worldcup | -
-J-content-raw-media | GET | /api/jsonl-content?file=927a29a6-9409-411d-ac6b-f2e7b44abdb5.jsonl&project=-Users-yadkonrad-dev-dev-year26-jun26-worldcup&raw_media=1 | -
+J-content-media     | GET | /api/jsonl-content?file=00000000-0000-4000-8000-000000000009.jsonl&project=-Users-developer-dev-dev-year26-jun26-worldcup | -
+J-content-raw-media | GET | /api/jsonl-content?file=00000000-0000-4000-8000-000000000009.jsonl&project=-Users-developer-dev-dev-year26-jun26-worldcup&raw_media=1 | -
 # ── the state mutation, then the two default-project reads ───────────────────
-J-select            | POST | /api/project-by-dir                | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+J-select            | POST | /api/project-by-dir                | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 J-files-default     | GET  | /api/jsonl-files                   | -
 J-content-default   | GET  | /api/jsonl-content?file=04a86c63-4cfd-4929-91a3-3edfe80e3e2f.jsonl | -
 # ── sessions: validation + the unported endpoint ─────────────────────────────
@@ -326,7 +326,7 @@ J-content-default   | GET  | /api/jsonl-content?file=04a86c63-4cfd-4929-91a3-3ed
 # come out byte-identical against the reference, so the caveat is narrower than
 # it was written. What remains unpinned is the wording pydantic may change
 # between releases — see `ci_dep_drift_fastapi_routes`.
-J-content-no-file   | GET | /api/jsonl-content?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+J-content-no-file   | GET | /api/jsonl-content?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 J-content-bad-bool  | GET | /api/jsonl-content?file=04a86c63-4cfd-4929-91a3-3edfe80e3e2f.jsonl&raw_media=maybe | -
 # ── search ───────────────────────────────────────────────────────────────────
 X-stats             | GET | /api/search/stats                   | -
@@ -339,7 +339,7 @@ X-page2             | GET | /api/search?q=sqlite&page=2&per_page=5 | -
 X-page-clamp-hi     | GET | /api/search?q=sqlite&page=99999&per_page=5 | -
 X-page-clamp-lo     | GET | /api/search?q=sqlite&page=-4&per_page=5 | -
 X-perpage-clamp     | GET | /api/search?q=sqlite&per_page=9999   | -
-X-filter-project    | GET | /api/search?q=sqlite&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+X-filter-project    | GET | /api/search?q=sqlite&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 X-filter-role       | GET | /api/search?q=sqlite&role=user&per_page=5 | -
 X-filter-model      | GET | /api/search?q=sqlite&model=claude-opus-4-20250514&per_page=5 | -
 X-filter-dates      | GET | /api/search?q=sqlite&date_from=2026-01-01&date_to=2026-06-30&per_page=5 | -
@@ -387,7 +387,7 @@ Q-search            | GET | /api/qa?search=index                 | -
 Q-search-operator   | GET | /api/qa?search=index+AND+scan        | -
 Q-status            | GET | /api/qa?resolution_status=looped     | -
 Q-status-open       | GET | /api/qa?resolution_status=open       | -
-Q-project           | GET | /api/qa?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+Q-project           | GET | /api/qa?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 Q-dates             | GET | /api/qa?date_from=2026-01-01&date_to=2026-06-30 | -
 Q-stats             | GET | /api/qa/stats                        | -
 Q-byid-missing      | GET | /api/qa/no-such-qa-pair              | -
@@ -539,8 +539,8 @@ B-put-missing       | PUT | /api/bookmarks/no-such-bookmark      | {"notes": "x"
 # which is inside the differ's 300 s timeout with room to spare.
 #
 # Fixtures, measured on `.parity-state/fresh`:
-#   -media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow   claude, 1,279 messages
-#   -Users-yadkonrad-dev-dev-year26-jun26-worldcup             claude, 32 messages
+#   -media-user-datadisk-dev-dev-year26-jul26-StackUnderflow   claude, 1,279 messages
+#   -Users-developer-dev-dev-year26-jun26-worldcup             claude, 32 messages
 #   providers present: claude, codex, cursor, gemini, grok, antigravity, …
 
 
@@ -551,12 +551,12 @@ X-csv-prov-none     | GET | /api/export?format=csv&period=today&provider=nosuchp
 # `if provider:` — the EMPTY string is falsy and must filter nothing, rather
 # than becoming `WHERE projects.provider = ''` and emptying the export.
 X-csv-prov-blank    | GET | /api/export?format=csv&period=today&provider= | -
-X-csv-project       | GET | /api/export?format=csv&period=today&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
-X-csv-project-multi | GET | /api/export?format=csv&period=today&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&project=-Users-yadkonrad-dev-dev-year26-jun26-worldcup | -
+X-csv-project       | GET | /api/export?format=csv&period=today&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
+X-csv-project-multi | GET | /api/export?format=csv&period=today&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&project=-Users-developer-dev-dev-year26-jun26-worldcup | -
 X-csv-project-none  | GET | /api/export?format=csv&period=today&project=-no-such-project-anywhere | -
-X-csv-exclude       | GET | /api/export?format=csv&period=today&exclude=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+X-csv-exclude       | GET | /api/export?format=csv&period=today&exclude=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 # include AND exclude naming the same slug: exclude is applied second and wins.
-X-csv-both-filters  | GET | /api/export?format=csv&period=today&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&exclude=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+X-csv-both-filters  | GET | /api/export?format=csv&period=today&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&exclude=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 
 # ── CSV, the full sweep and the rolling windows ──────────────────────────────
 # The flagship: four unbounded passes over the whole messages table, every
@@ -568,7 +568,7 @@ X-csv-all           | GET | /api/export?format=csv&period=all | -
 # so the single `projects` entry reports the first-seen provider with the counts
 # summed across all three. If the port had keyed that map on `(provider, slug)`
 # — the obvious "fix" — this row is where it would show.
-X-csv-multiprov     | GET | /api/export?format=csv&period=all&project=-Users-yadkonrad-dev-dev-year26-feb26-chimera | -
+X-csv-multiprov     | GET | /api/export?format=csv&period=all&project=-Users-developer-dev-dev-year26-feb26-chimera | -
 # Rolling instants. The CSV body does not render `since`/`until`, so these are
 # expected GREEN — a red here means a message landed in the clock gap.
 # DIV-379: the three rows below are CLOCK-BEARING — the rolling window's row set sweeps with `now` even though no timestamp prints. A SOLITARY divergence here must be re-run before it is believed (measured drifting live 2026-08-02); a reproducing divergence is real. Pinning is impossible (the endpoint has no absolute-window params); the principled fix is a retry-once row marker, filed as a harness improvement in TASKS-RS.
@@ -584,8 +584,8 @@ X-csv-rollup        | GET | /api/export?format=csv | -
 # name ships ESCAPED here while `/api/projects` ships it raw. If this row is
 # byte-identical the port picked the right one of the two writers.
 X-json-today        | GET | /api/export?format=json&period=today | -
-X-json-project      | GET | /api/export?format=json&period=all&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
-X-json-small-proj   | GET | /api/export?format=json&period=all&project=-Users-yadkonrad-dev-dev-year26-jun26-worldcup | -
+X-json-project      | GET | /api/export?format=json&period=all&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
+X-json-small-proj   | GET | /api/export?format=json&period=all&project=-Users-developer-dev-dev-year26-jun26-worldcup | -
 # Zero candidates: the deep pass produces four empty lists and the daily /
 # projects / models sections are empty too. The `totals` block is the literal's
 # int/float mix (`cost_usd: 0.0`, everything else `0`) — DIV-057's split.
@@ -598,9 +598,9 @@ X-json-last-wins    | GET | /api/export?format=csv&format=json&period=today | -
 # `since` / `until` carry the microsecond of each server's own clock read, so
 # these two are structurally undiffable. Safe to execute (read-only, and both
 # are project-scoped so the deep pass runs once per window, not 300 times).
-!X-json-week        | GET | /api/export?format=json&period=week&project=-Users-yadkonrad-dev-dev-year26-jun26-worldcup | -
+!X-json-week        | GET | /api/export?format=json&period=week&project=-Users-developer-dev-dev-year26-jun26-worldcup | -
 # The rollup additionally embeds `generated`, a full ISO instant.
-!X-json-rollup      | GET | /api/export?format=json&project=-Users-yadkonrad-dev-dev-year26-jun26-worldcup | -
+!X-json-rollup      | GET | /api/export?format=json&project=-Users-developer-dev-dev-year26-jun26-worldcup | -
 
 # ── validation: the 422 and the two 400 shapes ───────────────────────────────
 # `format` is `Query(...)`, i.e. REQUIRED — an absent one is pydantic's
@@ -701,10 +701,10 @@ OPT-all-after-force | GET | /api/optimize?period=all            | -
 OPT-all-force-false | GET | /api/optimize?period=all&force=false | -
 
 # ── project / exclude scoping, all on the stable `all` window ───────────────
-OPT-project-self    | GET | /api/optimize?period=all&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+OPT-project-self    | GET | /api/optimize?period=all&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 OPT-project-unknown | GET | /api/optimize?period=all&project=-no-such-project-anywhere | -
-OPT-exclude-self    | GET | /api/optimize?period=all&exclude=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
-OPT-both-filters    | GET | /api/optimize?period=all&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&exclude=-no-such-project-anywhere | -
+OPT-exclude-self    | GET | /api/optimize?period=all&exclude=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
+OPT-both-filters    | GET | /api/optimize?period=all&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&exclude=-no-such-project-anywhere | -
 
 # ── the sorted-key collision: `?project=b&project=a` == `?project=a&project=b`
 # `tuple(sorted(project))` means the SECOND of these is a cache HIT on the
@@ -731,7 +731,7 @@ PRE-default         | GET | /api/optimize/prescriptions          | -
 PRE-all             | GET | /api/optimize/prescriptions?period=all | -
 PRE-today           | GET | /api/optimize/prescriptions?period=today | -
 PRE-month           | GET | /api/optimize/prescriptions?period=month | -
-PRE-project-self    | GET | /api/optimize/prescriptions?period=all&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+PRE-project-self    | GET | /api/optimize/prescriptions?period=all&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 PRE-project-unknown | GET | /api/optimize/prescriptions?period=all&project=-no-such-project-anywhere | -
 # An EMPTY `?project=` is falsy in Python and falls back to the active project,
 # exactly as if the parameter were absent.
@@ -1000,13 +1000,13 @@ CMP-bad-last-wins   | GET | /api/compare?period=today&period=nonsense | -
 # `model_day_mart` carries no `project_id`. These rows are the only ones in the
 # file that exercise the pricing seam (DIV-056), which is why the miss case is
 # here too: it proves the fallback returns `[]` rather than falling back again.
-!CMP-proj-1         | GET | /api/compare?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
-!CMP-proj-all       | GET | /api/compare?period=all&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
-!CMP-proj-today     | GET | /api/compare?period=today&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
-!CMP-proj-multi     | GET | /api/compare?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&project=-home-u-nope | -
+!CMP-proj-1         | GET | /api/compare?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
+!CMP-proj-all       | GET | /api/compare?period=all&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
+!CMP-proj-today     | GET | /api/compare?period=today&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
+!CMP-proj-multi     | GET | /api/compare?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&project=-home-u-nope | -
 !CMP-proj-miss      | GET | /api/compare?project=-no-such-project-anywhere | -
-!CMP-proj-prov      | GET | /api/compare?period=all&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&provider=claude | -
-!CMP-proj-prov-empty | GET | /api/compare?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&provider= | -
+!CMP-proj-prov      | GET | /api/compare?period=all&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&provider=claude | -
+!CMP-proj-prov-empty | GET | /api/compare?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&provider= | -
 
 # ── method + unknown-parameter shapes ────────────────────────────────────────
 # Deterministic: no body from the handler at all.
@@ -1074,14 +1074,14 @@ Y-all               | GET | /api/yield?period=all              | -
 # field and agree in every other. Both rows are here for that reason.
 
 # ── the project filter (a repeatable query parameter) ────────────────────────
-Y-project           | GET | /api/yield?period=all&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
-Y-project-multi     | GET | /api/yield?period=all&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&project=-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow | -
+Y-project           | GET | /api/yield?period=all&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
+Y-project-multi     | GET | /api/yield?period=all&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&project=-Users-developer-dev-dev-year26-jan26-StackUnderflow | -
 # A slug nothing matches: the empty-entries shape again, this time reached
 # through the SQL `IN (…)` rather than through an empty window.
 Y-project-miss      | GET | /api/yield?period=month&project=-no-such-project-anywhere | -
 # The filter narrows a period that WOULD have had rows — `jan26` has no July
 # sessions, so this must come back empty while `Y-month` does not.
-Y-project-narrows   | GET | /api/yield?period=month&project=-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow | -
+Y-project-narrows   | GET | /api/yield?period=month&project=-Users-developer-dev-dev-year26-jan26-StackUnderflow | -
 
 # ── validation: every 400 shape ──────────────────────────────────────────────
 # The detail joins `_VALID_PERIODS` in TUPLE order, so `week` and `all` sit in
@@ -1152,12 +1152,12 @@ Y-unknown-param     | GET | /api/yield?period=today&nope=1     | -
 CB-global           | GET | /api/context-budget | -
 
 # ── a known slug — 200 with the GLOBAL shape, because `path IS NULL` ─────────
-CB-known-slug       | GET | /api/context-budget?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+CB-known-slug       | GET | /api/context-budget?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 
 # DIV-101's row: this slug names FOUR provider rows (claude, codex, antigravity,
 # grok) and `get_project` is a `fetchone` with no ORDER BY, so exactly one of
 # them decides the answer. Both sides must pick the same one.
-CB-multi-provider   | GET | /api/context-budget?project=-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow | -
+CB-multi-provider   | GET | /api/context-budget?project=-Users-developer-dev-dev-year26-jan26-StackUnderflow | -
 
 # A non-claude provider's slug, to prove the branch is provider-blind.
 CB-gemini-slug      | GET | /api/context-budget?project=stackunderflow | -
@@ -1172,10 +1172,10 @@ CB-slug-empty       | GET | /api/context-budget?project= | -
 CB-slug-traversal   | GET | /api/context-budget?project=../../etc/passwd | -
 # Percent-decoding happens before the lookup, so this is the SAME query as
 # CB-known-slug and must answer identically.
-CB-slug-encoded     | GET | /api/context-budget?project=%2Dmedia%2Dtmos%2Dbumblebe%2Ddev%2Ddev%2Dyear26%2Djul26%2DStackUnderflow | -
+CB-slug-encoded     | GET | /api/context-budget?project=%2Dmedia%2Duser%2Ddatadisk%2Ddev%2Ddev%2Dyear26%2Djul26%2DStackUnderflow | -
 # starlette scalars take the LAST occurrence, so this 404s on `nope` even though
 # a valid slug came first. First-wins would answer 200.
-CB-slug-last-wins   | GET | /api/context-budget?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&project=nope | -
+CB-slug-last-wins   | GET | /api/context-budget?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&project=nope | -
 
 # ── the shapes a happy-path matrix never sees ────────────────────────────────
 # An undeclared query parameter is ignored, not a 422.
@@ -1253,9 +1253,9 @@ CR-no-segment     | GET | /api/context-replay/ | -
 CR-fence-current  | GET | /api/context-replay/3cf184ca-83e0-4c6c-8f8a-9b49bcfc89e5 | -
 # An explicit `?project=` overrides the current project, and now the SAME
 # session is in scope and serves its full timeline.
-CR-scope-explicit | GET | /api/context-replay/3cf184ca-83e0-4c6c-8f8a-9b49bcfc89e5?project=-Users-yadkonrad-dev-dev-year26-feb26-chimera--worktrees-all-issues | -
+CR-scope-explicit | GET | /api/context-replay/3cf184ca-83e0-4c6c-8f8a-9b49bcfc89e5?project=-Users-developer-dev-dev-year26-feb26-chimera--worktrees-all-issues | -
 # …which fences the StackUnderflow session in the same breath.
-CR-fence-project  | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f?project=-Users-yadkonrad-dev-dev-year26-feb26-chimera--worktrees-all-issues | -
+CR-fence-project  | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f?project=-Users-developer-dev-dev-year26-feb26-chimera--worktrees-all-issues | -
 # A slug naming no project is the EMPTY scope `[]`, which fences everything —
 # distinct from "no scope", which fences nothing. Getting these two confused is
 # the whole reason the resolver returns `list | None`.
@@ -1265,12 +1265,12 @@ CR-scope-nomatch  | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e
 CR-scope-blank    | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f?project= | -
 CR-scope-space    | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f?project=%20 | -
 # `?log_path=`'s BASENAME is the slug; the directory part is ignored.
-CR-log-path       | GET | /api/context-replay/3cf184ca-83e0-4c6c-8f8a-9b49bcfc89e5?log_path=/anywhere/-Users-yadkonrad-dev-dev-year26-feb26-chimera--worktrees-all-issues | -
-CR-log-path-fence | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f?log_path=/anywhere/-Users-yadkonrad-dev-dev-year26-feb26-chimera--worktrees-all-issues | -
+CR-log-path       | GET | /api/context-replay/3cf184ca-83e0-4c6c-8f8a-9b49bcfc89e5?log_path=/anywhere/-Users-developer-dev-dev-year26-feb26-chimera--worktrees-all-issues | -
+CR-log-path-fence | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f?log_path=/anywhere/-Users-developer-dev-dev-year26-feb26-chimera--worktrees-all-issues | -
 # Precedence: an explicit `project` beats `log_path` beats the current project.
-CR-scope-both     | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&log_path=/anywhere/-Users-yadkonrad-dev-dev-year26-feb26-chimera--worktrees-all-issues | -
+CR-scope-both     | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&log_path=/anywhere/-Users-developer-dev-dev-year26-feb26-chimera--worktrees-all-issues | -
 # A trailing slash on `log_path`: `PurePath(...).name` ignores it.
-CR-log-path-slash | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f?log_path=/anywhere/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow/ | -
+CR-log-path-slash | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f?log_path=/anywhere/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow/ | -
 
 # ── validation: the only non-200 this endpoint can produce ──────────────────
 # `at: int | None` — FastAPI's own 422, raised before the handler body runs.
@@ -1489,8 +1489,8 @@ MS-summary          | GET | /api/messages/summary              | -
 # USD walks into DIV-052. Its two 400 legs are here.
 #
 # Fixtures this file names, all measured on `.parity-state/fresh`:
-#   37c6275a-ff92-4da8-916d-9097b6da1cc9   the ONE static_analysis_findings row
-#   -media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow   claude, 2 sessions
+#   00000000-0000-4000-8000-000000000004   the ONE static_analysis_findings row
+#   -media-user-datadisk-dev-dev-year26-jul26-StackUnderflow   claude, 2 sessions
 #
 # ID PREFIXES: `P-`, `Q-` and `Y-` are ALREADY TAKEN in `endpoint-cases.txt`
 # (projects, qa, yield_route). An id names the dumped body under
@@ -1543,7 +1543,7 @@ K-alias-del-missing | DELETE | /api/cfg/model-aliases?from=no-such-alias | -
 # NULL `delta`. So `avg_delta` is null, `_classify_delta` returns "unknown", and
 # the metric reports `files: 1` with improved/regressed/neutral all zero — the
 # case a summary written from the happy path would get wrong.
-SA-session-real     | GET | /api/static-analysis/session/37c6275a-ff92-4da8-916d-9097b6da1cc9 | -
+SA-session-real     | GET | /api/static-analysis/session/00000000-0000-4000-8000-000000000004 | -
 # An unanalyzed session is 200 with empty findings, NOT a 404.
 SA-session-unknown  | GET | /api/static-analysis/session/no-such-session-anywhere | -
 SA-session-empty    | GET | /api/static-analysis/session/    | -
@@ -1586,7 +1586,7 @@ SY-overview-last-wins | GET | /api/sync/overview?scope=all-devices&scope=this-de
 # entire token volume against 10 candidates. A 2% rate difference between the
 # manifest and the primed `price_book` shows up here first (DIV-056).
 WI-whatif-all        | GET | /api/whatif                       | -
-WI-whatif-project    | GET | /api/whatif?log_path=/x/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+WI-whatif-project    | GET | /api/whatif?log_path=/x/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 WI-whatif-unknown    | GET | /api/whatif?log_path=/x/-no-such-project-anywhere | -
 # An empty `log_path` is falsy and falls back to the (unset) current project.
 WI-whatif-blank      | GET | /api/whatif?log_path=             | -
@@ -1752,7 +1752,7 @@ E-404-etl-unknown   | GET    | /api/etl/nosuchthing            | -
 #       `file_path`. Ingested 2026-03-13 from a project nothing in this
 #       campaign writes to, so it is stable. This is the fixture that actually
 #       exercises the extractor, the excerpt builder and the fs replay.
-#   -media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow  projects.id 314,
+#   -media-user-datadisk-dev-dev-year26-jul26-StackUnderflow  projects.id 314,
 #       two sessions, 1,279 messages. One provider, so `get_project`'s
 #       first-row-wins narrowing is not observable here (see DIV finding 8).
 
@@ -1809,31 +1809,31 @@ PB-session-bad-bool | GET | /api/playback/4f6cb3a7-a786-4fe2-8c40-66c5ec02d933?i
 PB-session-two-errors | GET | /api/playback/4f6cb3a7-a786-4fe2-8c40-66c5ec02d933?include_payload=maybe&limit=0 | -
 
 # ── RS-5-093  GET /api/playback/project/{project_slug} ───────────────────────
-PB-project          | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+PB-project          | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 PB-project-unknown  | GET | /api/playback/project/-no-such-project-anywhere | -
 # `include_payload` defaults OFF here — this row turns it on over a small window
 # so the excerpt builder is measured on the cross-session path too.
-PB-project-payload  | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow?include_payload=1&limit=5 | -
-PB-project-filter   | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow?tool_filter=Bash&limit=50 | -
+PB-project-payload  | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow?include_payload=1&limit=5 | -
+PB-project-filter   | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow?tool_filter=Bash&limit=50 | -
 # `since` — an ISO literal above every stamp, so the stream is empty.
-PB-project-since-iso | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow?since=2027-01-01 | -
+PB-project-since-iso | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow?since=2027-01-01 | -
 # The RELATIVE grammar (`^\s*(\d+)\s*([dhm])\s*$`). 9,999 days lands the bound
 # in 1999, so the millisecond gap between the two servers' `datetime.now(UTC)`
 # calls cannot move a row. A `?since=7d` row would be a coin flip on any
 # message written in that gap and is deliberately NOT here — finding 2.
-PB-project-since-rel | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow?since=9999d | -
+PB-project-since-rel | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow?since=9999d | -
 # The regex allows internal whitespace and is case-insensitive.
-PB-project-since-rel2 | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow?since=%20999999%20H%20 | -
+PB-project-since-rel2 | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow?since=%20999999%20H%20 | -
 # Unrecognised → passed through as a LITERAL, and `'7 days' >= '2026-…'`
 # lexically, so the SQL matches nothing. Harmless by design, and measurable.
-PB-project-since-junk | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow?since=7%20days | -
+PB-project-since-junk | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow?since=7%20days | -
 # Blank `since` is `None`, NOT an empty lower bound — no clause is added at all.
-PB-project-since-blank | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow?since= | -
+PB-project-since-blank | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow?since= | -
 # The project endpoint's bounds are a DIFFERENT pair (`ge=1, le=20_000`) and the
 # `le` message carries `20000`, not `10000`.
-PB-project-limit-ge | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow?limit=0 | -
-PB-project-limit-le | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow?limit=20001 | -
-PB-project-limit1   | GET | /api/playback/project/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow?limit=1 | -
+PB-project-limit-ge | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow?limit=0 | -
+PB-project-limit-le | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow?limit=20001 | -
+PB-project-limit1   | GET | /api/playback/project/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow?limit=1 | -
 
 # ── RS-5-091  GET /api/playback/{session_id}/fs ──────────────────────────────
 # `at: str = Query(...)` — absent is FastAPI's `missing`, with a null `input`.
@@ -2271,7 +2271,7 @@ F-forks-all         | GET | /api/forks?period=all             | -
 # is still the same key — a present-but-empty param that must not widen scope.
 F-forks-empty-log   | GET | /api/forks?period=all&log_path=   | -
 # The same project named explicitly: same slug, same ids, same key.
-F-forks-log-path    | GET | /api/forks?period=all&log_path=/x/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+F-forks-log-path    | GET | /api/forks?period=all&log_path=/x/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 
 # ── the day-aligned periods, one cold computation each ───────────────────────
 F-forks-today       | GET | /api/forks?period=today           | -
@@ -2450,7 +2450,7 @@ BM-intent-unknown   | GET | /api/benchmark?intent=nosuchintent | -
 # `Path(log_path).name` as a slug, and an unknown one yields `[]`, which
 # `_load_facts` reads as "no sessions". `routes/cost.py`'s resolver raises a 404
 # on the same input. The asymmetry is real and this pair measures both sides.
-BM-log-path-known   | GET | /api/benchmark?log_path=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+BM-log-path-known   | GET | /api/benchmark?log_path=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 BM-log-path-unknown | GET | /api/benchmark?log_path=/nope/-no-such-project-anywhere | -
 
 # An EMPTY `?log_path=` is falsy, so it falls back to `deps.current_log_path`
@@ -2578,7 +2578,7 @@ BM-recommend-delete | DELETE | /api/benchmark/recommend       | -
 #
 # `!PT-patterns` runs AFTER the selection row, so `project` resolves through
 # `deps.current_log_path` and the body opens
-# `{"project":"-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnd…` — proof the
+# `{"project":"-media-user-datadisk-dev-dev-year26-jul26-StackUnd…` — proof the
 # basename-as-slug fallback fires. Everything after `report.window.since` in that
 # body is deterministic; only that one string moves.
 !PT-patterns         | GET | /api/patterns                     | -
@@ -2607,7 +2607,7 @@ PT-bad-since         | GET | /api/patterns?since=nonsense      | -
 !PT-since-padded     | GET | /api/patterns?since=%20%207d%20   | -
 # An explicit `?project=` wins over `deps.current_log_path`. This one names the
 # selected project itself, so it must agree with `!PT-patterns` field for field.
-!PT-project-self     | GET | /api/patterns?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+!PT-project-self     | GET | /api/patterns?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 # An unknown slug resolves to an EMPTY id list, which `mine_patterns` reads as
 # "a filter matched nothing" — an empty report, NOT a 404. The feature is
 # advisory and this is the row that says so.
@@ -2725,11 +2725,11 @@ PT-subpath           | GET | /api/patterns/status              | -
 # `path = log_path or deps.current_log_path`, and the whole-store branch needs
 # BOTH to be falsy. The shared file selects a project early
 # (`P-by-dir-known`), which sets `deps.current_log_path` to
-# `/home/tmos/.claude/projects/-media-…-StackUnderflow` — a directory that is
+# `/home/user/.claude/projects/-media-…-StackUnderflow` — a directory that is
 # not a git repo. So `W-worktrees` and `W-blank` below are the SCOPED-to-a-
 # non-repo case, and their body is the empty scan:
 #
-#   {"scope":"/home/tmos/.claude/projects/-media-…","worktrees":[],
+#   {"scope":"/home/user/.claude/projects/-media-…","worktrees":[],
 #    "summary":{"total":0,…,"attributed_cost_usd":0.0},"scanned_at":…}
 #
 # (measured, and the same prefix the pre-existing `!W-worktrees` row recorded).
@@ -2769,7 +2769,7 @@ PT-subpath           | GET | /api/patterns/status              | -
 # agent-…`, and a detached one under /tmp). ~1.4 s end to end — comfortably
 # inside the differ's 300 s per-case timeout. This is where a `dirty_count`
 # difference will show up if an agent is writing while the matrix runs.
-!W-scoped           | GET | /api/worktrees?log_path=/media/tmos-bumblebe/dev_dev/year26/jul26/StackUnderflow | -
+!W-scoped           | GET | /api/worktrees?log_path=/media/user-datadisk/dev_dev/year26/jul26/StackUnderflow | -
 
 # A path that is not a directory short-circuits at the stat, so NO git process
 # is spawned at all — and `scope` still echoes the requested path verbatim
@@ -2865,13 +2865,13 @@ A-list              | GET | /api/agent-teams                     | -
 # sidechain message either, so `_list_team_sessions_scan` returns `[]`, which is
 # FALSY and falls through. The answer is the `tools_json LIKE '%"Task"%'` rollup:
 # one row, 37 invocations, with the interpolated `description` f-string.
-A-list-scoped       | GET | /api/agent-teams?limit=5&project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+A-list-scoped       | GET | /api/agent-teams?limit=5&project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 
 # (1) INDEXED, FILTERED. A slug that DOES have `agent_teams` rows, so the same
 # path as `A-list` but with the `WHERE p.slug = ?` arm — 14 teams. This is the
 # only row that proves the filtered branch of the indexed SQL builder; without
 # it a port that ignored `project` entirely would still pass `A-list`.
-A-list-scoped-idx   | GET | /api/agent-teams?limit=20&project=-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow | -
+A-list-scoped-idx   | GET | /api/agent-teams?limit=20&project=-Users-developer-dev-dev-year26-jan26-StackUnderflow | -
 
 # (2) SIDECHAIN SCAN. The only row that reaches it. This project has sidechain
 # messages but NO `agent_teams` row, so gate 2 fails and the scan finds one
@@ -2879,7 +2879,7 @@ A-list-scoped-idx   | GET | /api/agent-teams?limit=20&project=-Users-yadkonrad-d
 # `agentId` extraction (the `agent_count` is `len(set(agent ids))`, 2, not
 # `len(other_subs)`), the `sum(...)` of sub-message counts (4), and that
 # `team_name` stays null when no blob carries `teamName`.
-A-list-scan         | GET | /api/agent-teams?limit=5&project=-Users-yadkonrad-dev-dev-year25-dec25-mycelium-ecosystem | -
+A-list-scan         | GET | /api/agent-teams?limit=5&project=-Users-developer-dev-dev-year25-dec25-mycelium-ecosystem | -
 
 # `?project=` — the EMPTY string. `_indexed_teams_match_project` tests
 # `project_slug is None`, an IDENTITY test, so `""` does not short-circuit: it
@@ -2942,13 +2942,13 @@ A-graph             | GET | /api/agent-teams/44b8f238-3609-4445-97a9-37a5a99f1c9
 # `spawned_by_session_id` reaching `parent_session_id`, the `agent_role`
 # passthrough, and — the byte contract the brief flags — that the `agents` array
 # order is the SQL's insertion order and not a re-sort.
-A-graph-indexed     | GET | /api/agent-teams/b29f314f-3f98-46cd-aebc-f4d085f7aef4 | -
+A-graph-indexed     | GET | /api/agent-teams/00000000-0000-4000-8000-000000000011 | -
 
 # INDEXED GRAPH, entered by a SUB-AGENT's id. `t.lead_session_id = ?` misses, so
 # the second lookup resolves `sessions.team_id` and re-roots the graph at the
-# team's lead: the response's `session_id` is `b29f314f…`, NOT the id in the
+# team's lead: the response's `session_id` is `00000000…`, NOT the id in the
 # URL. The only row that proves the member-resolution branch.
-A-graph-member      | GET | /api/agent-teams/15f6a8d0-3e55-4867-b662-93b83a38484f | -
+A-graph-member      | GET | /api/agent-teams/00000000-0000-4000-8000-000000000003 | -
 
 # Neither a lead, nor a member, nor a session — 404 with the id interpolated
 # verbatim into the detail string.
@@ -3076,7 +3076,7 @@ A-agent-too-deep    | GET | /api/agent-teams/44b8f238-3609-4445-97a9-37a5a99f1c9
 # at the SAME project by its log dir, so the body must equal `!J-compare`'s
 # modulo the token order — i.e. this row and that one diverge in exactly the
 # same place or the override is broken.
-!J-compare-logpath  | GET | /api/sessions/compare?a=04a86c63-4cfd-4929-91a3-3edfe80e3e2f&b=44b8f238-3609-4445-97a9-37a5a99f1c9a&log_path=/home/u/.claude/projects/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow | -
+!J-compare-logpath  | GET | /api/sessions/compare?a=04a86c63-4cfd-4929-91a3-3edfe80e3e2f&b=44b8f238-3609-4445-97a9-37a5a99f1c9a&log_path=/home/u/.claude/projects/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow | -
 
 # ── 422: the two required parameters (law 5) ─────────────────────────────────
 # `a: str` and `b: str` have no defaults, so FastAPI's dependency solver 422s
@@ -3117,16 +3117,16 @@ J-compare-a-repeat  | GET | /api/sessions/compare?a=04a86c63-4cfd-4929-91a3-3edf
 # The session lookup is scoped to the resolved project's ids. Both ids are real
 # sessions — of a DIFFERENT project — so a handler that forgot the
 # `project_id IN (…)` predicate would answer 200 here.
-J-compare-wrong-prj | GET | /api/sessions/compare?a=04a86c63-4cfd-4929-91a3-3edfe80e3e2f&b=44b8f238-3609-4445-97a9-37a5a99f1c9a&log_path=/home/u/.claude/projects/-Users-yadkonrad-dev-dev-year26-jun26-worldcup | -
+J-compare-wrong-prj | GET | /api/sessions/compare?a=04a86c63-4cfd-4929-91a3-3edfe80e3e2f&b=44b8f238-3609-4445-97a9-37a5a99f1c9a&log_path=/home/u/.claude/projects/-Users-developer-dev-dev-year26-jun26-worldcup | -
 
 # ── 404 (ii): the SECOND session 404, which is not the first one ─────────────
-# `2c0af9c7-…` is a real `sessions` row of `-home-tmos` with zero `messages`
+# `2c0af9c7-…` is a real `sessions` row of `-home-user` with zero `messages`
 # rows, so it clears the id check and then produces no `session_costs` entry —
 # `sa is None` at `routes/sessions.py:398`. This is the only row that reaches
 # that branch; without it the second 404 is an unported leg wearing a green
 # tick. `b` is a 7-message session of the same project, so the OTHER side does
 # resolve and the detail names exactly one id.
-J-compare-no-costs  | GET | /api/sessions/compare?a=2c0af9c7-b01c-45ea-9404-8de61fcb363c&b=02b9d902-3c4c-4553-a47a-5e090d1a8d60&log_path=/home/u/.claude/projects/-home-tmos | -
+J-compare-no-costs  | GET | /api/sessions/compare?a=2c0af9c7-b01c-45ea-9404-8de61fcb363c&b=02b9d902-3c4c-4553-a47a-5e090d1a8d60&log_path=/home/u/.claude/projects/-home-user | -
 
 # ── 404 (iii): the project 404, which spells the slug ────────────────────────
 # `f"Project '{slug}' not found in store"` — note this handler interpolates the

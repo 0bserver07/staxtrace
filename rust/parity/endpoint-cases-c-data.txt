@@ -13,7 +13,7 @@
 # a `!` known-open row would still ISSUE the request (DIV-059). Its own
 # procedure is `rust/REFRESH-DIFFER.md`, on a throwaway state copy.
 
-P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 
 # ── /api/dashboard-data ──────────────────────────────────────────────────────
 # Both timezone signs, for the same §6b divergence-5 reason the D-stats rows

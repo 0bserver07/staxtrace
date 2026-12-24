@@ -1,22 +1,15 @@
 //! Port of `python-legacy: etl/marts/daily.py` — the
 //! `(day, project_id, provider, model, speed)` rollup.
 //!
-//! Additive: tokens, `message_count` and cost are summed into the existing row
-//! by `ON CONFLICT DO UPDATE`, which is safe because the watermark guarantees no
-//! `event_id` is processed twice.
-//!
-//! `session_count` is the exception, and the reason the second statement
-//! exists. `COUNT(DISTINCT session_id)` is not additive across refresh windows:
-//! a session producing events on day D in two windows would be counted twice
-//! (1 + 1 = 2 instead of 1). Python follows option (a) from the spec — after the
-//! additive upsert, recompute `session_count` from the *full* events table for
-//! the keys this window touched. Both statements are ported verbatim, including
-//! the row-value `IN` predicate in the UPDATE's WHERE.
+//! A refresh replaces the row of every key its window touched, from all of that
+//! key's events (see [`super::replace_keys`]). Python added the window to the
+//! row instead and then re-read the same events to recount `session_count`,
+//! which is not additive. Replacing is that one read without the addition.
 
 use anyhow::Result;
 use rusqlite::Connection;
 
-use super::{MartBuilder, max_event_id};
+use super::{MartBuilder, max_event_id, replace_keys};
 
 /// Per-`(day, project, provider, model, speed)` cost + token rollup.
 pub struct DailyMartBuilder;
@@ -32,10 +25,12 @@ impl MartBuilder for DailyMartBuilder {
             return Ok(since_event_id);
         }
 
-        // ── additive upsert for SUM/COUNT(*) columns ──────────────────────
-        conn.execute(
+        replace_keys(
+            conn,
+            "daily_mart",
+            since_event_id,
             r"
-            INSERT INTO daily_mart (
+            INSERT OR REPLACE INTO daily_mart (
                 day, project_id, provider, model, speed,
                 input_tokens, output_tokens, cache_read, cache_create,
                 message_count, session_count, cost_usd
@@ -50,59 +45,17 @@ impl MartBuilder for DailyMartBuilder {
                 COUNT(DISTINCT session_id),
                 SUM(cost_usd)
             FROM usage_events
-            WHERE id > ? AND id <= ?
-            GROUP BY day, project_id, provider, model, speed
-            ON CONFLICT (day, project_id, provider, model, speed) DO UPDATE SET
-                input_tokens  = input_tokens  + excluded.input_tokens,
-                output_tokens = output_tokens + excluded.output_tokens,
-                cache_read    = cache_read    + excluded.cache_read,
-                cache_create  = cache_create  + excluded.cache_create,
-                message_count = message_count + excluded.message_count,
-                session_count = session_count + excluded.session_count,
-                cost_usd      = cost_usd      + excluded.cost_usd
-            ",
-            rusqlite::params![since_event_id, max_id],
-        )?;
-
-        // ── recompute session_count for affected keys ─────────────────────
-        conn.execute(
-            r"
-            WITH affected AS (
-                SELECT DISTINCT day, project_id, provider, model, speed
-                FROM usage_events
-                WHERE id > ? AND id <= ?
-            ),
-            recomputed AS (
-                SELECT
-                    e.day, e.project_id, e.provider, e.model, e.speed,
-                    COUNT(DISTINCT e.session_id) AS sc
-                FROM usage_events e
-                JOIN affected a USING (day, project_id, provider, model, speed)
-                GROUP BY e.day, e.project_id, e.provider, e.model, e.speed
+            WHERE (day, project_id, provider, model, speed) IN (
+                SELECT day, project_id, provider, model, speed
+                  FROM usage_events
+                 WHERE id > ? AND id <= ?
             )
-            UPDATE daily_mart
-               SET session_count = (
-                   SELECT sc FROM recomputed r
-                   WHERE r.day = daily_mart.day
-                     AND r.project_id = daily_mart.project_id
-                     AND r.provider = daily_mart.provider
-                     AND r.model = daily_mart.model
-                     AND r.speed = daily_mart.speed
-               )
-             WHERE (day, project_id, provider, model, speed) IN (
-                   SELECT day, project_id, provider, model, speed FROM affected
-               )
+            GROUP BY day, project_id, provider, model, speed
             ",
-            rusqlite::params![since_event_id, max_id],
+            max_id,
         )?;
 
         Ok(max_id)
-    }
-
-    fn rebuild_from_scratch(&self, conn: &Connection) -> Result<()> {
-        conn.execute("DELETE FROM daily_mart", [])?;
-        self.refresh(conn, 0)?;
-        Ok(())
     }
 }
 

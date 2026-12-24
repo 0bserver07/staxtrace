@@ -248,14 +248,8 @@ fn cost_data_stats(
         },
         sql_500,
         |tz_offset| {
-            stax_etl::stats::dataset::get_project_stats_with(
-                &conn,
-                &project_ids,
-                tz_offset,
-                &engine,
-            )
-            .map(|(_messages, stats)| stats)
-            .map_err(|err| any_500(&err))
+            stax_etl::stats::dataset::project_stats(&conn, &project_ids, tz_offset, &engine)
+                .map_err(|err| any_500(&err))
         },
     )?;
     let mut stats: Map<String, Value> = match stats {
@@ -1348,24 +1342,17 @@ async fn get_interaction(
     tokio::task::spawn_blocking(move || {
         let conn = state.connect().map_err(|err| any_500(&err))?;
         let project_ids = project_ids_for(&conn, &path)?;
-        let built = stax_etl::stats::dataset::build_enriched_dataset(&conn, &project_ids)
-            .map_err(|err| any_500(&err))?;
-        drop(conn);
         // `if dataset is None: raise HTTPException(404, "Project has no data")`.
-        let Some((dataset, _log_dir)) = built else {
+        if project_ids.is_empty() {
             return Err(HttpError::not_found("Project has no data"));
-        };
-        // A LINEAR scan, and deliberately so: the Python memo exists because the
-        // rebuild is ~2.5 s / ~740 MB and the scan is 0.2 ms, not because the
-        // scan is slow. The FIRST match wins.
-        for ix in &dataset.interactions {
-            if ix.interaction_id == interaction_id {
-                return Ok(JsonBody::ok(serialise_interaction(&dataset, ix)));
-            }
         }
-        Err(HttpError::not_found(format!(
-            "Interaction '{interaction_id}' not found"
-        )))
+        match stax_etl::stats::dataset::interaction(&conn, &project_ids, &interaction_id) {
+            Ok(Some((dataset, ix))) => Ok(JsonBody::ok(serialise_interaction(&dataset, &ix))),
+            Ok(None) => Err(HttpError::not_found(format!(
+                "Interaction '{interaction_id}' not found"
+            ))),
+            Err(err) => Err(any_500(&err)),
+        }
     })
     .await
     .map_err(|err| join_failure(&err))?
@@ -1384,7 +1371,10 @@ fn serialise_interaction(dataset: &EnrichedDataset, ix: &Interaction) -> Value {
         "interaction_id".to_owned(),
         Value::from(ix.interaction_id.clone()),
     );
-    obj.insert("session_id".to_owned(), Value::from(ix.session_id.clone()));
+    obj.insert(
+        "session_id".to_owned(),
+        Value::from(ix.session_id.to_string()),
+    );
     obj.insert("start_time".to_owned(), Value::from(ix.start_time.clone()));
     obj.insert("end_time".to_owned(), Value::from(ix.end_time.clone()));
     obj.insert("model".to_owned(), ix.model.clone());
@@ -1414,12 +1404,14 @@ fn serialise_interaction(dataset: &EnrichedDataset, ix: &Interaction) -> Value {
     Value::Object(obj)
 }
 
-/// `_serialise_record` — fields listed explicitly, and `raw_data` is NOT one of
-/// them (it holds non-JSON-native fragments from some adapters).
+/// `_serialise_record` — fields listed explicitly.
 fn serialise_record(rec: &Record) -> Value {
     let mut obj = Map::new();
-    obj.insert("session_id".to_owned(), Value::from(rec.session_id.clone()));
-    obj.insert("kind".to_owned(), Value::from(rec.kind.clone()));
+    obj.insert(
+        "session_id".to_owned(),
+        Value::from(rec.session_id.to_string()),
+    );
+    obj.insert("kind".to_owned(), Value::from(rec.kind));
     obj.insert("timestamp".to_owned(), Value::from(rec.timestamp.clone()));
     obj.insert("model".to_owned(), rec.model.clone());
     obj.insert("content".to_owned(), Value::from(rec.content.clone()));
@@ -1441,19 +1433,20 @@ fn serialise_record(rec: &Record) -> Value {
         "has_tool_result".to_owned(),
         Value::Bool(rec.has_tool_result),
     );
-    obj.insert("uuid".to_owned(), rec.uuid.clone());
-    obj.insert("parent_uuid".to_owned(), rec.parent_uuid.clone());
-    obj.insert("is_sidechain".to_owned(), rec.is_sidechain.clone());
-    obj.insert("message_id".to_owned(), rec.message_id.clone());
-    obj.insert("cwd".to_owned(), rec.cwd.clone());
+    let wire = rec.wire.as_deref().cloned().unwrap_or_default();
+    obj.insert("uuid".to_owned(), wire.uuid);
+    obj.insert("parent_uuid".to_owned(), wire.parent_uuid);
+    obj.insert("is_sidechain".to_owned(), wire.is_sidechain);
+    obj.insert("message_id".to_owned(), wire.message_id);
+    obj.insert("cwd".to_owned(), wire.cwd);
     Value::Object(obj)
 }
 
 /// `_tools_from`'s `{"name", "id", "input"}` dict, in that key order.
 ///
-/// A `ToolRef` with no block cannot occur on this path — `build_enriched_dataset`
-/// builds at `Detail::Full` — but the empty object is the honest answer for the
-/// lean builds where it can.
+/// A `ToolRef` with no block cannot occur on this path, which reads at
+/// `Detail::Full`, but the empty object is the honest answer for the lean builds
+/// where it can.
 fn tool_to_json(tool: &stax_etl::stats::enricher::ToolRef) -> Value {
     let mut obj = Map::new();
     if let Some(block) = &tool.block {

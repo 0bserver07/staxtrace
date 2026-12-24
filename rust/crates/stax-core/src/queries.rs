@@ -449,7 +449,7 @@ pub mod pyjson {
     pub fn loads(text: &str) -> Option<Value> {
         let bytes: Vec<char> = text.chars().collect();
         let mut cursor = 0usize;
-        let value = parse_value(&bytes, &mut cursor)?;
+        let value = parse_value(&bytes, &mut cursor, 0)?;
         skip_whitespace(&bytes, &mut cursor);
         (cursor == bytes.len()).then_some(value)
     }
@@ -460,11 +460,18 @@ pub mod pyjson {
         }
     }
 
-    fn parse_value(chars: &[char], cursor: &mut usize) -> Option<Value> {
+    /// How deep arrays and objects may nest before [`loads`] gives up (L2 of
+    /// the 2026-11-13 review). The parser recurses, so a crafted file of a
+    /// million `[` overflowed the watcher thread's stack and aborted every
+    /// `stax start`/`ingest` until it was removed. CPython's decoder stops near
+    /// 1,000 with `RecursionError`; real data never comes close.
+    const MAX_DEPTH: usize = 512;
+
+    fn parse_value(chars: &[char], cursor: &mut usize, depth: usize) -> Option<Value> {
         skip_whitespace(chars, cursor);
         match chars.get(*cursor)? {
-            '{' => parse_object(chars, cursor),
-            '[' => parse_array(chars, cursor),
+            '{' => parse_object(chars, cursor, depth + 1),
+            '[' => parse_array(chars, cursor, depth + 1),
             '"' => parse_string(chars, cursor).map(Value::Str),
             't' => parse_literal(chars, cursor, "true", Value::Bool(true)),
             'f' => parse_literal(chars, cursor, "false", Value::Bool(false)),
@@ -488,7 +495,10 @@ pub mod pyjson {
         Some(value)
     }
 
-    fn parse_object(chars: &[char], cursor: &mut usize) -> Option<Value> {
+    fn parse_object(chars: &[char], cursor: &mut usize, depth: usize) -> Option<Value> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
         *cursor += 1; // '{'
         let mut entries: Vec<(String, Value)> = Vec::new();
         skip_whitespace(chars, cursor);
@@ -504,7 +514,7 @@ pub mod pyjson {
                 return None;
             }
             *cursor += 1;
-            let value = parse_value(chars, cursor)?;
+            let value = parse_value(chars, cursor, depth)?;
             // Python keeps the LAST value for a duplicate key, at the original
             // key's position.
             match entries.iter_mut().find(|(name, _)| *name == key) {
@@ -523,7 +533,10 @@ pub mod pyjson {
         }
     }
 
-    fn parse_array(chars: &[char], cursor: &mut usize) -> Option<Value> {
+    fn parse_array(chars: &[char], cursor: &mut usize, depth: usize) -> Option<Value> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
         *cursor += 1; // '['
         let mut items: Vec<Value> = Vec::new();
         skip_whitespace(chars, cursor);
@@ -532,7 +545,7 @@ pub mod pyjson {
             return Some(Value::Array(items));
         }
         loop {
-            items.push(parse_value(chars, cursor)?);
+            items.push(parse_value(chars, cursor, depth)?);
             skip_whitespace(chars, cursor);
             match chars.get(*cursor) {
                 Some(',') => *cursor += 1,
@@ -2215,6 +2228,16 @@ pub mod outcome {
         format!("{}…", clipped.trim_end())
     }
 
+    /// The tools `mode` asks about.
+    #[must_use]
+    pub fn tool_names(mode: Mode) -> Vec<&'static str> {
+        match mode {
+            Mode::Read => READ_TOOL_NAMES.to_vec(),
+            Mode::Write => WRITE_TOOL_NAMES.to_vec(),
+            Mode::Any => [READ_TOOL_NAMES, WRITE_TOOL_NAMES].concat(),
+        }
+    }
+
     /// `discovery._tools_json_mentions_file`.
     #[must_use]
     pub fn tools_json_mentions_file(tools_json: Option<&str>, file_path: &str, mode: Mode) -> bool {
@@ -2224,15 +2247,7 @@ pub mod outcome {
         let Some(pyjson::Value::Array(tools)) = pyjson::loads(tools_json) else {
             return false;
         };
-        let wanted: Vec<&str> = match mode {
-            Mode::Read => READ_TOOL_NAMES.to_vec(),
-            Mode::Write => WRITE_TOOL_NAMES.to_vec(),
-            Mode::Any => READ_TOOL_NAMES
-                .iter()
-                .chain(WRITE_TOOL_NAMES.iter())
-                .copied()
-                .collect(),
-        };
+        let wanted = tool_names(mode);
         for entry in &tools {
             if !matches!(entry, pyjson::Value::Object(_)) {
                 continue;
@@ -2315,6 +2330,42 @@ pub mod outcome {
         None
     }
 
+    /// Leading markers of user-ROLE rows that no human typed: agent-team
+    /// messages, harness notifications, hook and command output, the context
+    /// compactor's summary, and the framing Codex injects (M6 of the 2026-11-13
+    /// review). `<bash-input>` is absent on purpose: the human typed that one.
+    const INJECTED_USER_PREFIXES: [&str; 18] = [
+        "<teammate-message",
+        "<task-notification",
+        "<system-reminder",
+        "<command-name",
+        "<command-message",
+        "<command-args",
+        "<local-command-stdout",
+        "<local-command-stderr",
+        "<local-command-caveat",
+        "Caveat: The messages below were generated by the user while running local commands",
+        "<bash-stdout",
+        "<bash-stderr",
+        "<user-prompt-submit-hook",
+        "This session is being continued from a previous conversation",
+        "<codex_internal_context",
+        "<environment_context",
+        "<user_instructions",
+        "<turn_context",
+    ];
+
+    /// `true` for a user-role row whose text a harness, a hook or another agent
+    /// wrote rather than the human.
+    #[must_use]
+    pub fn is_injected_user_text(text: &str) -> bool {
+        let text = text.trim_start();
+        INJECTED_USER_PREFIXES
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
+            || text.starts_with("# AGENTS.md instructions")
+    }
+
     /// One transcript row, as `_classify_outcome` reads it.
     #[derive(Debug, Clone)]
     pub struct MessageRow {
@@ -2331,31 +2382,34 @@ pub mod outcome {
     }
 
     /// `discovery._classify_outcome` — `(outcome, evidence, msg_id, confidence)`.
-    #[must_use]
-    pub fn classify_outcome(messages: &[MessageRow], anchor_idx: usize) -> OutcomeFields {
-        let anchor_id = messages.get(anchor_idx).map_or(0, |row| row.id);
-        let tail: Vec<&MessageRow> = messages
-            .iter()
-            .skip(anchor_idx + 1)
-            .filter(|row| !row.is_sidechain)
-            .collect();
-        if tail.is_empty() {
-            return OutcomeFields {
-                outcome: "uncertain".into(),
-                outcome_evidence:
-                    "action is the last recorded turn in the session — no follow-up to judge".into(),
-                outcome_msg_id: anchor_id,
-                outcome_confidence: CONF_NONE,
-            };
-        }
-
+    ///
+    /// `messages` are the action and what came after it, in order; `None` when
+    /// there are none. The first clear answer ends it, so nothing after that is
+    /// read: a session can go on for tens of thousands of messages.
+    ///
+    /// # Errors
+    /// The first one `messages` yields.
+    pub fn classify_outcome(
+        mut messages: impl Iterator<Item = rusqlite::Result<MessageRow>>,
+    ) -> rusqlite::Result<Option<OutcomeFields>> {
+        let Some(anchor_id) = messages.next().transpose()?.map(|row| row.id) else {
+            return Ok(None);
+        };
+        let mut followed = false;
+        let mut last_id = anchor_id;
         let mut user_turns_seen = 0usize;
         let mut last_user_id = anchor_id;
-        for row in tail {
+        for row in messages {
+            let row = row?;
+            last_id = row.id;
+            if row.is_sidechain {
+                continue;
+            }
+            followed = true;
             let role = row.role.to_lowercase();
             if role == "assistant" {
                 if let Some(command) = revert_command_in_tools(row.tools_json.as_deref()) {
-                    return OutcomeFields {
+                    return Ok(Some(OutcomeFields {
                         outcome: "reverted".into(),
                         outcome_evidence: format!(
                             "agent ran `{}` after the action",
@@ -2363,7 +2417,7 @@ pub mod outcome {
                         ),
                         outcome_msg_id: row.id,
                         outcome_confidence: CONF_TOOL_REVERT,
-                    };
+                    }));
                 }
                 continue;
             }
@@ -2373,6 +2427,13 @@ pub mod outcome {
             let text = row.content_text.trim();
             if text.is_empty() {
                 continue; // a tool-result user message — not a real turn
+            }
+            // M6 of the 2026-11-13 review: a user-ROLE row is not always the
+            // user. Quoting a teammate's message as "user wrote:" put another
+            // agent's words in the human's mouth and let them decide the
+            // outcome at the "explicit" confidence. Not a turn at all.
+            if is_injected_user_text(text) {
+                continue;
             }
             let Some(class) = classify_user_text(text) else {
                 user_turns_seen += 1;
@@ -2388,31 +2449,40 @@ pub mod outcome {
                 "negative" => "failed",
                 _ => "worked",
             };
-            return OutcomeFields {
+            return Ok(Some(OutcomeFields {
                 outcome: outcome.into(),
                 outcome_evidence: format!("user wrote: '{excerpt}'"),
                 outcome_msg_id: row.id,
                 outcome_confidence: CONF_EXPLICIT,
-            };
+            }));
         }
 
+        if !followed {
+            return Ok(Some(OutcomeFields {
+                outcome: "uncertain".into(),
+                outcome_evidence:
+                    "action is the last recorded turn in the session — no follow-up to judge".into(),
+                outcome_msg_id: anchor_id,
+                outcome_confidence: CONF_NONE,
+            }));
+        }
         if user_turns_seen == 0 {
-            return OutcomeFields {
+            return Ok(Some(OutcomeFields {
                 outcome: "worked".into(),
                 outcome_evidence:
                     "session continued after the action with no user complaint or revert".into(),
-                outcome_msg_id: messages.last().map_or(anchor_id, |row| row.id),
+                outcome_msg_id: last_id,
                 outcome_confidence: CONF_SILENCE,
-            };
+            }));
         }
-        OutcomeFields {
+        Ok(Some(OutcomeFields {
             outcome: "uncertain".into(),
             outcome_evidence: format!(
                 "{user_turns_seen} follow-up user turn(s) but none confirmed or rejected the action"
             ),
             outcome_msg_id: last_user_id,
             outcome_confidence: CONF_NONE,
-        }
+        }))
     }
 
     /// `discovery._outcome_matches_for` — the back half both outcome queries share.
@@ -2482,8 +2552,8 @@ pub mod outcome {
         )?;
         for (session_fk, mut session_match) in meta_rows {
             let anchor_seq = anchors.get(&session_fk).copied().unwrap_or(0);
-            let msg_rows = messages_stmt
-                .query_map(rusqlite::params![session_fk, anchor_seq], |row| {
+            let messages =
+                messages_stmt.query_map(rusqlite::params![session_fk, anchor_seq], |row| {
                     Ok(MessageRow {
                         id: row.get::<_, Option<i64>>(0)?.unwrap_or(0),
                         role: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
@@ -2491,12 +2561,10 @@ pub mod outcome {
                         tools_json: row.get::<_, Option<String>>(4)?,
                         is_sidechain: row.get::<_, Option<i64>>(5)?.unwrap_or(0) != 0,
                     })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            if msg_rows.is_empty() {
+                })?;
+            let Some(fields) = classify_outcome(messages)? else {
                 continue;
-            }
-            let fields = classify_outcome(&msg_rows, 0);
+            };
             if !wanted_outcomes.contains(&fields.outcome.as_str()) {
                 continue;
             }
@@ -2584,6 +2652,15 @@ pub(crate) fn row_to_match(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionM
 fn project_filter(project: Option<&str>) -> Option<&str> {
     project.filter(|slug| !slug.is_empty())
 }
+
+/// `messages m` limited to one project's sessions.
+///
+/// Not `p.slug = ?` on a joined `projects p`: `messages` is a view over monthly
+/// tables, and a filter on what it is joined to is only tested after every
+/// message in the store has been read. One on its own column is pushed into each
+/// table and seeks, 0.2 s against 28 on a 1.5M-message store.
+pub(crate) const IN_PROJECT: &str = "m.session_fk IN (SELECT s2.id FROM sessions s2 \
+    JOIN projects p2 ON p2.id = s2.project_id WHERE p2.slug = ?)";
 
 /// `",?,?,…"` — one placeholder per element, the idiom every list-scoped query
 /// in the reference uses (§6b: the list-subquery shape is load-bearing).
@@ -2760,21 +2837,36 @@ fn touching_file(
     } else {
         vec![rusqlite::types::Value::Text(pattern)]
     };
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(params.iter()), |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // `read` / `write` ask about calls only, and those are on record.
+    let calls = if any_mode {
+        None
+    } else {
+        file_calls(conn, &resolved, None, mode)?
+    };
+    let rows = if calls.is_some() {
+        Vec::new()
+    } else {
+        conn.prepare(sql)?
+            .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
 
     let mut matched_session_fks: Vec<i64> = Vec::new();
     let mut seen_fks: HashSet<i64> = HashSet::new();
     let mut match_kind_by_sid: HashMap<String, &'static str> = HashMap::new();
+    for call in calls.into_iter().flatten() {
+        if seen_fks.insert(call.session_fk) {
+            matched_session_fks.push(call.session_fk);
+            match_kind_by_sid.insert(call.session_id, "tool");
+        }
+    }
     for (sfk, sid, tools_json, content_text) in &rows {
         if seen_fks.contains(sfk) {
             continue;
@@ -2920,7 +3012,7 @@ fn search_past_decisions_scored(
     let mut params: Vec<rusqlite::types::Value> =
         vec![rusqlite::types::Value::Text(format!("%{needle}%"))];
     if let Some(slug) = project_filter(project) {
-        sql.push_str(" AND p.slug = ?");
+        sql.push_str(&format!(" AND {IN_PROJECT}"));
         params.push(rusqlite::types::Value::Text(slug.to_string()));
     }
     if let Some(iso) = &since_iso {
@@ -3077,7 +3169,7 @@ pub fn find_sessions_where_action_worked(
         rusqlite::types::Value::Text(format!("%{needle}%")),
     ];
     if let Some(slug) = project_filter(filters.project) {
-        where_clauses.push("p.slug = ?".to_string());
+        where_clauses.push(IN_PROJECT.to_string());
         params.push(rusqlite::types::Value::Text(slug.to_string()));
     }
     if let Some(iso) = &since_iso {
@@ -3170,6 +3262,137 @@ pub fn find_failure_modes_for_file(
     )
 }
 
+/// Where a message sits: `sessions.id` and its place in the session.
+const POSITION_SQL: &str = "SELECT session_fk, seq FROM messages WHERE id = ?";
+
+/// Whether the store records single tool calls (`message_tool_mart`). One made
+/// before that table existed, or never refreshed, does not.
+fn calls_recorded(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM message_tool_mart)",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap_or(false)
+}
+
+/// One tool call that was given a file.
+struct FileCall {
+    session_fk: i64,
+    session_id: String,
+    seq: i64,
+}
+
+/// The `+`s leave the index on the path as the only one to use. SQLite preferred
+/// the one on the tool, and read every edit in the store to find one file's.
+fn file_calls_sql(tools: usize) -> String {
+    format!(
+        "SELECT message_id, session_id FROM message_tool_mart \
+         WHERE (file_path = ? OR (file_path >= ? AND file_path < ?)) \
+           AND +ts >= ? AND +tool_name IN ({}) \
+         ORDER BY ts DESC, id DESC",
+        placeholders(tools)
+    )
+}
+
+/// The calls in `mode` that were given `resolved` or a file under it, newest
+/// first. `None` when the store keeps no record of single calls.
+///
+/// `message_tool_mart` holds each call's path and is indexed on it. The
+/// reference looked in `messages.tools_json` instead, which holds tool names and
+/// no paths: it read every message in the store, several times for one question,
+/// and never found the file.
+fn file_calls(
+    conn: &Connection,
+    resolved: &str,
+    since_iso: Option<&str>,
+    mode: outcome::Mode,
+) -> Result<Option<Vec<FileCall>>> {
+    use rusqlite::OptionalExtension as _;
+    use rusqlite::types::Value;
+
+    if !calls_recorded(conn) {
+        return Ok(None);
+    }
+
+    let tools = outcome::tool_names(mode);
+    // Everything under a directory sorts between `dir/` and `dir0`.
+    let mut params = vec![
+        Value::Text(resolved.to_owned()),
+        Value::Text(format!("{resolved}/")),
+        Value::Text(format!("{resolved}0")),
+        Value::Text(since_iso.unwrap_or_default().to_owned()),
+    ];
+    params.extend(tools.iter().map(|name| Value::Text((*name).to_owned())));
+    let mut stmt = conn.prepare(&file_calls_sql(tools.len()))?;
+    let calls = stmt
+        .query_map(rusqlite::params_from_iter(params), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut position = conn.prepare(POSITION_SQL)?;
+    let mut out = Vec::with_capacity(calls.len());
+    for (message_id, session_id) in calls {
+        let found = position
+            .query_row([message_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        if let Some((session_fk, seq)) = found {
+            out.push(FileCall {
+                session_fk,
+                session_id,
+                seq,
+            });
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The last call per session to a tool whose name contains `needle`, as
+/// `(sessions.id, seq)`. `None` when the store keeps no record of single calls.
+fn last_tool_calls(
+    conn: &Connection,
+    needle: &str,
+    project: Option<&str>,
+    since_iso: Option<&str>,
+) -> Result<Option<Vec<(i64, i64)>>> {
+    use rusqlite::OptionalExtension as _;
+    use rusqlite::types::Value;
+
+    if !calls_recorded(conn) {
+        return Ok(None);
+    }
+    let mut sql = String::from(
+        "SELECT t.message_id, MAX(t.ts) FROM message_tool_mart t \
+         JOIN projects p ON p.id = t.project_id WHERE t.tool_name LIKE ? AND t.ts >= ?",
+    );
+    let mut params = vec![
+        Value::Text(format!("%{needle}%")),
+        Value::Text(since_iso.unwrap_or_default().to_owned()),
+    ];
+    if let Some(slug) = project_filter(project) {
+        sql.push_str(" AND p.slug = ?");
+        params.push(Value::Text(slug.to_owned()));
+    }
+    sql.push_str(" GROUP BY t.session_id");
+    let last = conn
+        .prepare(&sql)?
+        .query_map(rusqlite::params_from_iter(params), |row| {
+            row.get::<_, i64>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut position = conn.prepare(POSITION_SQL)?;
+    let mut out = Vec::with_capacity(last.len());
+    for message_id in last {
+        let found = position
+            .query_row([message_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        out.extend(found);
+    }
+    Ok(Some(out))
+}
+
 /// The "last write-mode mention per session" anchor pass shared by
 /// `find_failure_modes_for_file` and `risk.file_risk_summary`.
 fn write_mode_anchors(
@@ -3177,6 +3400,14 @@ fn write_mode_anchors(
     resolved: &str,
     since_iso: Option<&str>,
 ) -> Result<Vec<(i64, i64)>> {
+    if let Some(calls) = file_calls(conn, resolved, since_iso, outcome::Mode::Write)? {
+        let mut last: HashMap<i64, i64> = HashMap::new();
+        for call in calls {
+            let seq = last.entry(call.session_fk).or_insert(call.seq);
+            *seq = (*seq).max(call.seq);
+        }
+        return Ok(last.into_iter().collect());
+    }
     let mut sql = String::from(
         "SELECT s.id AS sfk, m.seq AS seq, m.tools_json AS tools_json \
          FROM messages m JOIN sessions s ON s.id = m.session_fk \
@@ -3290,58 +3521,52 @@ pub fn file_risk_summary(
     let resolved = paths::resolve_input_path(path);
     let pattern = format!("%{resolved}%");
 
-    let mut sql = String::from(
-        "SELECT DISTINCT s.id AS sfk \
-         FROM messages m JOIN sessions s ON s.id = m.session_fk \
-         WHERE (m.tools_json LIKE ? OR m.content_text LIKE ?)",
-    );
-    let mut params: Vec<rusqlite::types::Value> = vec![
-        rusqlite::types::Value::Text(pattern.clone()),
-        rusqlite::types::Value::Text(pattern.clone()),
-    ];
-    if let Some(iso) = &since_iso {
-        sql.push_str(" AND m.timestamp >= ?");
-        params.push(rusqlite::types::Value::Text(iso.clone()));
-    }
-    let mut stmt = conn.prepare(&sql)?;
-    let total_sessions = stmt
-        .query_map(rusqlite::params_from_iter(params.iter()), |row| {
-            row.get::<_, i64>(0)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .len();
+    let calls = file_calls(conn, &resolved, since_iso.as_deref(), outcome::Mode::Any)?;
+    let total_sessions = if let Some(calls) = calls {
+        let sessions: HashSet<i64> = calls.iter().map(|call| call.session_fk).collect();
+        sessions.len()
+    } else {
+        let mut sql = String::from(
+            "SELECT DISTINCT s.id AS sfk \
+             FROM messages m JOIN sessions s ON s.id = m.session_fk \
+             WHERE (m.tools_json LIKE ? OR m.content_text LIKE ?)",
+        );
+        let mut params: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Text(pattern.clone()),
+            rusqlite::types::Value::Text(pattern.clone()),
+        ];
+        if let Some(iso) = &since_iso {
+            sql.push_str(" AND m.timestamp >= ?");
+            params.push(rusqlite::types::Value::Text(iso.clone()));
+        }
+        conn.prepare(&sql)?
+            .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+                row.get::<_, i64>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .len()
+    };
 
-    // The Python helper re-enters `find_failure_modes_for_file` with the raw
-    // `since` (not the parsed ISO) and an unbounded limit.
-    let fail_mode = find_failure_modes_for_file(
+    let anchors = write_mode_anchors(conn, &resolved, since_iso.as_deref())?;
+    let judged = outcome::outcome_matches_for(
         conn,
-        &resolved,
-        since,
+        &anchors,
+        &["failed", "reverted", "worked"],
         0,
         outcome::DEFAULT_MIN_OUTCOME_CONFIDENCE,
     )?;
-    let reverted = fail_mode
-        .iter()
-        .filter(|m| m.outcome.as_ref().is_some_and(|o| o.outcome == "reverted"))
-        .count();
-    let failed = fail_mode
-        .iter()
-        .filter(|m| m.outcome.as_ref().is_some_and(|o| o.outcome == "failed"))
-        .count();
-
-    let anchors = write_mode_anchors(conn, &resolved, since_iso.as_deref())?;
-    let worked = outcome::outcome_matches_for(
-        conn,
-        &anchors,
-        &["worked"],
-        0,
-        outcome::DEFAULT_MIN_OUTCOME_CONFIDENCE,
-    )?
-    .len();
+    let was = |session: &SessionMatch, wanted: &str| {
+        session
+            .outcome
+            .as_ref()
+            .is_some_and(|fields| fields.outcome == wanted)
+    };
+    let count = |wanted: &str| judged.iter().filter(|m| was(m, wanted)).count();
+    let (reverted, failed, worked) = (count("reverted"), count("failed"), count("worked"));
 
     let mut recent: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for session_match in &fail_mode {
+    for session_match in judged.iter().filter(|m| !was(m, "worked")) {
         if seen.contains(&session_match.session_id) {
             continue;
         }
@@ -3366,16 +3591,28 @@ pub fn file_risk_summary(
 /// `cli._detect_cwd_project_slug` — which project does `cwd` belong to?
 ///
 /// This is the cwd-scoping the `memory` verbs apply when `--project` is absent.
-/// It is a **ledgered behavior**: on a store whose slugs came from a different
-/// machine nothing matches, the scope stays `None`, and the query silently runs
-/// unscoped. Ported as-is.
+/// `None` means no recorded project contains `cwd`; the verbs then answer with
+/// nothing and say so (they used to search every project — M5 of the
+/// 2026-11-13 review).
+///
+/// A slug-only project (no stored path) matches when its slug IS the slug of
+/// `cwd` or of one of its ancestor directories — whole path components. The
+/// reference tested a string prefix (`slug + "-"`), so `/x/app-v2` (slug
+/// `-x-app-v2`) matched the project at `/x/app` (slug `-x-app`). The
+/// filesystem root never counts as an ancestor.
 ///
 /// # Errors
 /// Never — a failing query yields `None`, as the Python `except` does.
 pub fn detect_cwd_project_slug(conn: &Connection, cwd: &str) -> Option<String> {
-    let cwd_slug: String = cwd
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+    let mangle = |path: &str| -> String {
+        path.chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+            .collect()
+    };
+    let ancestor_slugs: Vec<String> = std::path::Path::new(cwd)
+        .ancestors()
+        .filter(|dir| dir.parent().is_some())
+        .map(|dir| mangle(&dir.to_string_lossy()))
         .collect();
     let mut stmt = conn
         .prepare("SELECT DISTINCT slug, path FROM projects")
@@ -3406,7 +3643,7 @@ pub fn detect_cwd_project_slug(conn: &Connection, cwd: &str) -> Option<String> {
                 )
             }
             None => (
-                cwd_slug == slug || cwd_slug.starts_with(&format!("{slug}-")),
+                ancestor_slugs.contains(&slug),
                 i64::try_from(slug.chars().count()).unwrap_or(i64::MAX),
             ),
         };
@@ -3723,25 +3960,32 @@ fn touching_file_fts(
 ) -> Result<Option<(Vec<SessionMatch>, Option<BudgetedResult>)>> {
     let pattern = format!("%{resolved}%");
 
-    // Exact tool-arg half — one store scan, refined in Rust. Note this query
-    // selects `s.session_id`, not `s.id`: the FTS half speaks session ids, so
-    // the union is keyed on them.
-    let mut stmt = conn.prepare(
-        "SELECT s.session_id AS sid, m.tools_json AS tools_json \
-         FROM messages m JOIN sessions s ON s.id = m.session_fk \
-         WHERE m.tools_json LIKE ?",
-    )?;
-    let tool_rows = stmt
+    // Exact tool-arg half. Keyed on `session_id`, not `sessions.id`: the FTS half
+    // speaks session ids, so the union is keyed on them.
+    let mut tool_sids: Vec<String> = Vec::new();
+    let mut tool_seen: HashSet<String> = HashSet::new();
+    let calls = file_calls(conn, resolved, None, outcome::Mode::Any)?;
+    let tool_rows = if calls.is_some() {
+        Vec::new()
+    } else {
+        conn.prepare(
+            "SELECT s.session_id AS sid, m.tools_json AS tools_json \
+             FROM messages m JOIN sessions s ON s.id = m.session_fk \
+             WHERE m.tools_json LIKE ?",
+        )?
         .query_map([&pattern], |row| {
             Ok((
                 row.get::<_, Option<String>>(0)?.unwrap_or_default(),
                 row.get::<_, Option<String>>(1)?,
             ))
         })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let mut tool_sids: Vec<String> = Vec::new();
-    let mut tool_seen: HashSet<String> = HashSet::new();
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for call in calls.into_iter().flatten() {
+        if tool_seen.insert(call.session_id.clone()) {
+            tool_sids.push(call.session_id);
+        }
+    }
     for (sid, tools_json) in &tool_rows {
         if tool_seen.contains(sid) {
             continue;
@@ -3880,12 +4124,12 @@ fn action_worked_fts(
         return Ok(None); // index unpopulated → caller runs the combined scan
     };
 
-    // ── exact tool-arg half (unchanged: LIKE + MAX(seq) anchor) ──
+    // ── exact tool half: the recorded calls, else LIKE + MAX(seq) anchor ──
     let mut where_clauses = vec!["m.tools_json LIKE ?".to_string()];
     let mut params: Vec<rusqlite::types::Value> =
         vec![rusqlite::types::Value::Text(format!("%{needle}%"))];
     if let Some(slug) = project_filter(project) {
-        where_clauses.push("p.slug = ?".to_string());
+        where_clauses.push(IN_PROJECT.to_string());
         params.push(rusqlite::types::Value::Text(slug.to_owned()));
     }
     if let Some(iso) = since_iso {
@@ -3900,12 +4144,15 @@ fn action_worked_fts(
          WHERE {} GROUP BY s.id",
         where_clauses.join(" AND ")
     );
-    let mut stmt = conn.prepare(&tool_sql)?;
-    let tool_anchors = stmt
-        .query_map(rusqlite::params_from_iter(params.iter()), |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let tool_anchors = match last_tool_calls(conn, needle, project, since_iso)? {
+        Some(anchors) => anchors,
+        None => conn
+            .prepare(&tool_sql)?
+            .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+    };
 
     // A dict in Python: insertion-ordered, and `d[k] = max(...)` on an existing
     // key does not move it. A Vec plus a position index reproduces both.
@@ -3933,7 +4180,11 @@ fn action_worked_fts(
 
     for chunk in content_sids.chunks(500) {
         let mut clauses = vec![
-            format!("s.session_id IN ({})", placeholders(chunk.len())),
+            // On `messages`' own column, for the reason [`IN_PROJECT`] gives.
+            format!(
+                "m.session_fk IN (SELECT id FROM sessions WHERE session_id IN ({}))",
+                placeholders(chunk.len())
+            ),
             "m.content_text LIKE ?".to_string(),
         ];
         let mut chunk_params: Vec<rusqlite::types::Value> = chunk
@@ -4127,6 +4378,13 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    /// What is made of an action and the messages after it.
+    fn judge(messages: &[outcome::MessageRow]) -> OutcomeFields {
+        outcome::classify_outcome(messages.iter().cloned().map(Ok))
+            .expect("no read can fail")
+            .expect("an action to judge")
     }
 
     /// The real schema, trimmed to the columns the discovery path reads.
@@ -5024,7 +5282,7 @@ mod tests {
     #[test]
     fn outcome_confidence_follows_the_reference_ladder() {
         let anchor_only = vec![message(1, "assistant", "", "[]", false)];
-        let fields = outcome::classify_outcome(&anchor_only, 0);
+        let fields = judge(&anchor_only);
         assert_eq!(fields.outcome, "uncertain");
         assert!((fields.outcome_confidence - 0.0).abs() < 1e-12);
 
@@ -5032,7 +5290,7 @@ mod tests {
             message(1, "assistant", "", "[]", false),
             message(2, "user", "that worked, thanks", "[]", false),
         ];
-        let fields = outcome::classify_outcome(&explicit, 0);
+        let fields = judge(&explicit);
         assert_eq!(fields.outcome, "worked");
         assert_eq!(fields.outcome_evidence, "user wrote: 'that worked, thanks'");
         assert!((fields.outcome_confidence - 0.8).abs() < 1e-12);
@@ -5047,7 +5305,7 @@ mod tests {
                 false,
             ),
         ];
-        let fields = outcome::classify_outcome(&tool_revert, 0);
+        let fields = judge(&tool_revert);
         assert_eq!(fields.outcome, "reverted");
         assert_eq!(
             fields.outcome_evidence,
@@ -5059,7 +5317,7 @@ mod tests {
             message(1, "assistant", "", "[]", false),
             message(2, "assistant", "still working", "[]", false),
         ];
-        let fields = outcome::classify_outcome(&silence, 0);
+        let fields = judge(&silence);
         assert_eq!(fields.outcome, "worked");
         assert!((fields.outcome_confidence - 0.3).abs() < 1e-12);
         assert_eq!(fields.outcome_msg_id, 2);
@@ -5069,9 +5327,61 @@ mod tests {
             message(1, "assistant", "", "[]", false),
             message(2, "user", "that broke", "[]", true),
         ];
-        let fields = outcome::classify_outcome(&sidechain_only, 0);
+        let fields = judge(&sidechain_only);
         assert_eq!(fields.outcome, "uncertain");
         assert_eq!(fields.outcome_msg_id, 1);
+    }
+
+    /// M6 of the 2026-11-13 review: a teammate's message arrives in the user
+    /// role (the shipped `worked.success.json` fixture quotes one as "user
+    /// wrote:"). It must never be attributed to the user or decide the outcome.
+    #[test]
+    fn injected_user_role_rows_are_not_the_user() {
+        let teammate = vec![
+            message(1, "assistant", "", "[]", false),
+            message(
+                2,
+                "user",
+                r#"<teammate-message teammate_id="team-lead"> {"reason":"G4 done. Thanks"}"#,
+                "[]",
+                false,
+            ),
+        ];
+        let fields = judge(&teammate);
+        assert!(
+            !fields.outcome_evidence.contains("user wrote"),
+            "{}",
+            fields.outcome_evidence
+        );
+        // No human turn followed: the silence rung, not the explicit one.
+        assert!((fields.outcome_confidence - 0.3).abs() < 1e-12);
+
+        // A real reply after an injected row still counts.
+        let then_human = vec![
+            message(1, "assistant", "", "[]", false),
+            message(
+                2,
+                "user",
+                "<task-notification>done</task-notification>",
+                "[]",
+                false,
+            ),
+            message(3, "user", "that broke the build", "[]", false),
+        ];
+        let fields = judge(&then_human);
+        assert_eq!(fields.outcome, "failed");
+        assert_eq!(fields.outcome_msg_id, 3);
+
+        assert!(outcome::is_injected_user_text(
+            "  <system-reminder>x</system-reminder>"
+        ));
+        assert!(outcome::is_injected_user_text(
+            "# AGENTS.md instructions for /x"
+        ));
+        assert!(!outcome::is_injected_user_text(
+            "<bash-input>git status</bash-input>"
+        ));
+        assert!(!outcome::is_injected_user_text("that worked, thanks"));
     }
 
     // ── the queries, against the fixture store ───────────────────────────────
@@ -5455,11 +5765,128 @@ mod tests {
     }
 
     #[test]
+    fn one_files_calls_are_looked_up_by_the_file() {
+        let conn = Connection::open_in_memory().expect("in memory");
+        crate::schema::apply(&conn).expect("the real schema");
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", file_calls_sql(3)))
+            .expect("prepares")
+            .query_map(
+                ["/a/b", "/a/b/", "/a/b0", "", "Edit", "Read", "Write"],
+                |r| r.get(3),
+            )
+            .expect("explains")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows");
+        let searches: Vec<&String> = plan.iter().filter(|p| p.contains("SEARCH")).collect();
+        assert_eq!(searches.len(), 2, "{plan:?}");
+        assert!(searches.iter().all(|p| p.contains("mart_file")), "{plan:?}");
+    }
+
+    /// What a real store looks like: `tools_json` is a list of names, and the
+    /// paths are in `message_tool_mart`. The reference's scan found nothing here.
+    #[test]
+    fn a_files_history_comes_from_the_recorded_calls() {
+        let (_scratch, conn) = seeded();
+        conn.execute_batch(
+            r#"UPDATE messages_202601 SET tools_json = '["Edit"]' WHERE tools_json <> '[]';
+               UPDATE messages_202602 SET tools_json = '["Edit"]' WHERE tools_json <> '[]';
+               CREATE TABLE IF NOT EXISTS message_tool_mart (
+                   id INTEGER PRIMARY KEY, message_id INTEGER NOT NULL,
+                   project_id INTEGER NOT NULL, session_id TEXT NOT NULL, ts TEXT NOT NULL,
+                   day TEXT NOT NULL, tool_name TEXT NOT NULL, file_path TEXT,
+                   byte_count INTEGER, call_index INTEGER NOT NULL);"#,
+        )
+        .expect("the real shape");
+        let blind = file_risk_summary(&conn, "/srv/alpha/src/lib.rs", None, 5).expect("runs");
+        assert_eq!(blind.total_sessions, 0);
+
+        // The seeded edit of main.py, recorded as a call on a path of its own.
+        conn.execute(
+            "INSERT INTO message_tool_mart
+                 (message_id, project_id, session_id, ts, day, tool_name, file_path, call_index)
+             SELECT m.id, s.project_id, s.session_id, m.timestamp, substr(m.timestamp, 1, 10),
+                    'Edit', '/srv/alpha/src/lib.rs', 0
+               FROM messages m JOIN sessions s ON s.id = m.session_fk
+              WHERE s.session_id = 'aaaaaaaa-1111-4111-8111-111111111111'
+                AND m.tools_json <> '[]'",
+            [],
+        )
+        .expect("record the call");
+        // The file, and the folder it is in; not a file that only shares the prefix.
+        for path in ["/srv/alpha/src/lib.rs", "/srv/alpha/src"] {
+            let risk = file_risk_summary(&conn, path, None, 5).expect("runs");
+            assert_eq!((risk.total_sessions, risk.failed), (1, 1), "{path}");
+        }
+        let other = file_risk_summary(&conn, "/srv/alpha/src/lib.r", None, 5).expect("runs");
+        assert_eq!(other.total_sessions, 0);
+        let later = file_risk_summary(&conn, "/srv/alpha/src/lib.rs", Some("2099-01-01"), 5);
+        assert_eq!(later.expect("runs").total_sessions, 0);
+
+        let ids = |mode: outcome::Mode| {
+            let path = "/srv/alpha/src/lib.rs";
+            find_sessions_touching_file_budgeted_mode(&conn, path, 20_i64, mode, &budget(0))
+                .expect("runs")
+                .sessions
+                .len()
+        };
+        assert_eq!(
+            (ids(outcome::Mode::Write), ids(outcome::Mode::Read)),
+            (1, 0)
+        );
+
+        // `memory worked` looks for tools by name, on the same record.
+        let named = |tool: &str, project: Option<&str>| {
+            last_tool_calls(&conn, tool, project, None)
+                .expect("runs")
+                .expect("recorded")
+                .len()
+        };
+        assert_eq!((named("edi", None), named("bash", None)), (1, 0));
+        assert_eq!(named("edit", Some("-no-such-project")), 0);
+    }
+
+    /// The scope has to reach the monthly tables. Tested on the joined project
+    /// instead, every message in the store is read first.
+    #[test]
+    fn a_project_scoped_search_seeks_in_every_month() {
+        let (_scratch, conn) = seeded();
+        let whole_months_read = |scope: &str| -> usize {
+            conn.prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT m.id FROM messages m \
+                 JOIN sessions s ON s.id = m.session_fk \
+                 JOIN projects p ON p.id = s.project_id \
+                 WHERE m.content_text LIKE ? AND {scope}"
+            ))
+            .expect("prepares")
+            .query_map(["%x%", "-home-dev-alpha"], |row| row.get::<_, String>(3))
+            .expect("explains")
+            .filter(|line| line.as_ref().is_ok_and(|l| l.starts_with("SCAN messages_")))
+            .count()
+        };
+        assert_eq!(whole_months_read(IN_PROJECT), 0);
+        assert!(
+            whole_months_read("p.slug = ?") > 0,
+            "the shape this replaced is still the slow one"
+        );
+    }
+
+    #[test]
     fn risk_echoes_the_raw_since_string_not_the_parsed_one() {
         let (_scratch, conn) = seeded();
         let risk = file_risk_summary(&conn, "/home/dev/alpha/main.py", Some("30d"), 5)
             .expect("query runs");
         assert_eq!(risk.since.as_deref(), Some("30d"));
+    }
+
+    /// L2 of the 2026-11-13 review: nesting past the cap is a decode failure,
+    /// not a stack overflow; ordinary nesting still parses.
+    #[test]
+    fn absurd_nesting_is_rejected_without_overflowing_the_stack() {
+        assert!(pyjson::loads(&"[".repeat(1_000_000)).is_none());
+        assert!(pyjson::loads(&"{\"a\":".repeat(100_000)).is_none());
+        let deep_but_fine = format!("{}1{}", "[".repeat(100), "]".repeat(100));
+        assert!(pyjson::loads(&deep_but_fine).is_some());
     }
 
     #[test]
@@ -5473,8 +5900,31 @@ mod tests {
             detect_cwd_project_slug(&conn, "/home/dev/beta"),
             Some("-home-dev-beta".to_string())
         );
-        // The ledgered behavior: a cwd no slug covers scopes to nothing, and the
-        // caller then queries every project.
+        // A cwd no project covers scopes to nothing; the memory verbs then
+        // answer with nothing rather than querying every project (M5).
+        assert_eq!(detect_cwd_project_slug(&conn, "/opt/elsewhere"), None);
+    }
+
+    /// M5 of the 2026-11-13 review: a sibling whose name merely starts with a
+    /// project's name is a different directory, not a subdirectory.
+    #[test]
+    fn a_sibling_directory_is_not_inside_a_project() {
+        let (_scratch, conn) = seeded();
+        assert_eq!(detect_cwd_project_slug(&conn, "/home/dev/alpha-v2"), None);
+        assert_eq!(
+            detect_cwd_project_slug(&conn, "/home/dev/alpha-v2/src"),
+            None
+        );
+        assert_eq!(
+            detect_cwd_project_slug(&conn, "/home/dev/alpha"),
+            Some("-home-dev-alpha".to_string())
+        );
+        // A project recorded at the filesystem root never adopts every cwd.
+        conn.execute(
+            "UPDATE projects SET slug = '-' WHERE slug = '-home-dev-beta'",
+            [],
+        )
+        .expect("relabel");
         assert_eq!(detect_cwd_project_slug(&conn, "/opt/elsewhere"), None);
     }
 

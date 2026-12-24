@@ -21,7 +21,7 @@ Companion specs: `docs/specs/rust-port.md` (the plan), `docs/specs/agent-remotes
  MAINTAINER (one human, often asleep)
     │ desk rulings · pastes · vetoes
     ▼
- MAC AGENT (observer/relay, this repo)          TMOS-HQ FLEET (in tmux)
+ MAC AGENT (observer/relay, this repo)          USER-HQ FLEET (in tmux)
  · stax-observe skill (read-only ssh checks)     · Fable 5 = chief architect
  · directive/nudge file-drops                    · 10-20 Opus 5 subagents/wave
  · git remote over ssh (the teleporter)          · implementer/verifier pairs
@@ -124,11 +124,11 @@ the "Agent Telephone — wiring" artifact, 2026-08-02.)
 ```mermaid
 flowchart TB
   H(["YAD — the only true interrupt"])
-  subgraph MAC["MAC yk-m2"]
+  subgraph MAC["MAC mac-1"]
     ME["Mac agent"]
     INBOX_M[("~/.stackunderflow/inbox/")]
   end
-  subgraph TMOS["TMOS-HQ (tmux)"]
+  subgraph USER["USER-HQ (tmux)"]
     FLEET["Fable orchestrator + Opus fleet"]
     LEDGER[("TASKS-RS / ARCHITECT-STATE<br/>survives context resets")]
     INBOX_T[("dataset/inbox/")]
@@ -152,9 +152,9 @@ sequenceDiagram
   participant M as Mac agent
   participant F as inbox file (ssh)
   participant H as hook (PreToolUse/UserPromptSubmit)
-  participant T as tmos fleet
+  participant T as user fleet
   Note over M,T: Mac → fleet
-  M->>F: stax msg send — inbox/YK-M2/id.json
+  M->>F: stax msg send — inbox/MAC-1/id.json
   H-->>T: next tool call — "[StackUnderflow inbox] …"
   H->>F: rename .json → .seen.json (once-only)
   Note over M,T: fleet → Mac

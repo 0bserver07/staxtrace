@@ -1,0 +1,329 @@
+//! Keeping `search_index.db` current: the full-text index every `stax memory`
+//! verb searches.
+//!
+//! The Python build re-indexed a project after each ingest. The Rust port left
+//! that slot empty ([`super::reindex`] registers no sink), and the memory verbs
+//! trust an index that has any rows at all, so on a store that came from
+//! Python every search silently stopped at the day of the switch.
+//!
+//! This appends instead of re-indexing. Existing rows stay as they are, because
+//! `embeddings.db` points at their ids. New rows come from the store in id
+//! order up to a watermark kept in `index_metadata`, so a pass costs what is
+//! new. An index without a watermark (written by Python, or new) is brought up
+//! to date once: a session it already knows continues after its last indexed
+//! timestamp, and every other session goes in whole.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use anyhow::{Context as _, Result};
+use rusqlite::{Connection, OptionalExtension as _, params};
+
+/// The `index_metadata` row holding the last store message id indexed.
+const WATERMARK: &str = ".store-watermark";
+/// Store ids read per transaction: bounded memory, and progress that survives
+/// an interrupted first pass.
+const WINDOW: i64 = 20_000;
+
+/// The newest message id in the store. Not `MAX(id)`: `messages` is a view over
+/// monthly tables, and SQLite answers `MAX` over it by reading every row (39 s
+/// for 1.5M messages). This stops at the first.
+const NEWEST_ID_SQL: &str = "SELECT id FROM messages ORDER BY id DESC LIMIT 1";
+/// One window of messages. `id` is selected so SQLite can merge the monthly
+/// tables in order instead of copying and sorting them.
+const WINDOW_SQL: &str = "SELECT id, session_fk, role, content_text, \
+        COALESCE(timestamp, ''), COALESCE(model, '') \
+   FROM messages WHERE id > ?1 AND id <= ?2 \
+    AND role IN ('user', 'assistant') AND content_text <> '' ORDER BY id";
+
+/// The schema Python's `SearchService` creates, verbatim: `messages_fts` is an
+/// external-content index the triggers keep in step with `messages`.
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    project TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    timestamp TEXT,
+    model TEXT,
+    tokens_input INTEGER DEFAULT 0,
+    tokens_output INTEGER DEFAULT 0
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    content, content='messages', content_rowid='id', tokenize='porter unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
+    INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+END;
+CREATE TABLE IF NOT EXISTS index_metadata (
+    project TEXT PRIMARY KEY,
+    indexed_at TEXT,
+    message_count INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_messages_project ON messages(project);
+CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
+CREATE INDEX IF NOT EXISTS idx_messages_role ON messages(role);
+CREATE INDEX IF NOT EXISTS idx_messages_model ON messages(model);
+";
+
+/// Drop what the index holds without a time from these sessions; how many rows.
+///
+/// # Errors
+/// The index cannot be opened or written.
+pub fn remove_untimed<'a>(
+    index_path: &Path,
+    sessions: impl Iterator<Item = &'a str>,
+) -> Result<usize> {
+    let index = open(index_path)?;
+    let sessions = serde_json::to_string(&sessions.collect::<Vec<_>>())?;
+    Ok(index.execute(
+        "DELETE FROM messages WHERE timestamp = '' \
+            AND session_id IN (SELECT value FROM json_each(?))",
+        [sessions],
+    )?)
+}
+
+fn open(index_path: &Path) -> Result<Connection> {
+    let index = Connection::open(index_path)
+        .with_context(|| format!("opening {}", index_path.display()))?;
+    index.busy_timeout(std::time::Duration::from_secs(10))?;
+    index.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+    index.execute_batch(SCHEMA)?;
+    Ok(index)
+}
+
+/// Index every user and assistant message `store` gained since the last call;
+/// the number added.
+///
+/// # Errors
+/// The index cannot be opened or written, or the store cannot be read. What
+/// earlier windows added stays: the next call continues from there.
+pub fn refresh(store: &Connection, index_path: &Path) -> Result<u64> {
+    let mut index = open(index_path)?;
+
+    let last: i64 = store
+        .query_row(NEWEST_ID_SQL, [], |row| row.get(0))
+        .optional()?
+        .unwrap_or(0);
+    let watermark: Option<i64> = index
+        .query_row(
+            "SELECT message_count FROM index_metadata WHERE project = ?1",
+            [WATERMARK],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if watermark.is_some_and(|mark| mark >= last) {
+        return Ok(0);
+    }
+    // Only the first pass over an index without a watermark needs this.
+    let already: HashMap<String, String> = match watermark {
+        Some(_) => HashMap::new(),
+        None => {
+            let mut stmt = index.prepare(
+                "SELECT session_id, COALESCE(MAX(timestamp), '') FROM messages GROUP BY session_id",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        }
+    };
+    // Loaded up front: joining the partitioned `messages` view would copy it.
+    let sessions: HashMap<i64, (String, String)> = {
+        let mut stmt = store.prepare(
+            "SELECT s.id, s.session_id, COALESCE(p.slug, '') FROM sessions s \
+             LEFT JOIN projects p ON p.id = s.project_id",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+
+    let mut added = 0_u64;
+    let mut from = watermark.unwrap_or(0);
+    while from < last {
+        let to = from.saturating_add(WINDOW).min(last);
+        let tx = index.transaction()?;
+        {
+            let mut read = store.prepare_cached(WINDOW_SQL)?;
+            let mut write = tx.prepare_cached(
+                "INSERT INTO messages (session_id, project, role, content, timestamp, model) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            let mut rows = read.query([from, to])?;
+            while let Some(row) = rows.next()? {
+                let fk: i64 = row.get(1)?;
+                let Some((session, project)) = sessions.get(&fk) else {
+                    continue;
+                };
+                let timestamp: String = row.get(4)?;
+                if already.get(session).is_some_and(|seen| timestamp <= *seen) {
+                    continue;
+                }
+                let (role, content, model): (String, String, String) =
+                    (row.get(2)?, row.get(3)?, row.get(5)?);
+                if content.trim().is_empty() {
+                    continue;
+                }
+                write.execute(params![session, project, role, content, timestamp, model])?;
+                added += 1;
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO index_metadata (project, indexed_at, message_count) \
+             VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?2)",
+            params![WATERMARK, to],
+        )?;
+        tx.commit()?;
+        from = to;
+    }
+    Ok(added)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT);
+             CREATE TABLE sessions (id INTEGER PRIMARY KEY, session_id TEXT, project_id INTEGER);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, session_fk INTEGER, role TEXT,
+                                    content_text TEXT, timestamp TEXT, model TEXT);
+             INSERT INTO projects VALUES (1, '-x-app');
+             INSERT INTO sessions VALUES (1, 'old', 1), (2, 'new', 1);
+             INSERT INTO messages VALUES
+               (1, 1, 'user',      'fix the cache watermark', '2026-05-01T10:00:00Z', NULL),
+               (2, 1, 'assistant', 'done, watermark moved',   '2026-05-01T10:01:00Z', 'm'),
+               (3, 1, 'user',      'now the dns rebinding',   '2026-06-01T10:00:00Z', NULL),
+               (4, 2, 'tool',      'rebinding tool output',   '2026-06-02T10:00:00Z', NULL),
+               (5, 2, 'assistant', 'rebinding blocked',       '2026-06-02T10:01:00Z', 'm'),
+               (6, 2, 'assistant', '',                        '2026-06-02T10:02:00Z', 'm');",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "stax-search-index-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("search_index.db")
+    }
+
+    fn matches(path: &Path, word: &str) -> Vec<(i64, String)> {
+        let conn = Connection::open(path).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.id, m.session_id FROM messages_fts \
+                 JOIN messages m ON messages_fts.rowid = m.id \
+                 WHERE messages_fts MATCH ?1 ORDER BY m.id",
+            )
+            .unwrap();
+        let rows = stmt.query_map([word], |row| Ok((row.get(0)?, row.get(1)?)));
+        rows.unwrap().map(Result::unwrap).collect()
+    }
+
+    /// A real store's `messages` is a view over monthly tables. Both reads have to
+    /// walk those by id: this runs after every cycle that adds a message.
+    #[test]
+    fn neither_store_read_scans_or_sorts_the_whole_history() {
+        let store = store();
+        store
+            .execute_batch(
+                "ALTER TABLE messages RENAME TO messages_202605;
+                 CREATE TABLE messages_202606 (id INTEGER PRIMARY KEY, session_fk INTEGER,
+                     role TEXT, content_text TEXT, timestamp TEXT, model TEXT);
+                 CREATE VIEW messages AS SELECT * FROM messages_202605
+                     UNION ALL SELECT * FROM messages_202606;",
+            )
+            .unwrap();
+        let plan = |sql: &str| -> String {
+            let mut stmt = store.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            for i in 1..=stmt.parameter_count() {
+                stmt.raw_bind_parameter(i, 1).unwrap();
+            }
+            let mut rows = stmt.raw_query();
+            let mut lines = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                lines.push(row.get::<_, String>(3).unwrap());
+            }
+            lines.join("\n")
+        };
+        let copies = |plan: &str| plan.contains("CO-ROUTINE") || plan.contains("TEMP B-TREE");
+        for sql in [NEWEST_ID_SQL, WINDOW_SQL] {
+            let plan = plan(sql);
+            assert!(plan.starts_with("MERGE") && !copies(&plan), "{sql}\n{plan}");
+        }
+        assert!(
+            copies(&plan("SELECT MAX(id) FROM messages")),
+            "the shape this replaced is still the slow one"
+        );
+        assert_eq!(refresh(&store, &scratch("partitioned")).unwrap(), 4);
+    }
+
+    /// The case on every machine that came from Python: an index that stops in
+    /// May. Its rows keep their ids; a known session continues after its last
+    /// timestamp, a new one goes in whole, and nothing is indexed twice.
+    #[test]
+    fn a_python_index_is_caught_up_once_and_keeps_its_rows() {
+        let store = store();
+        let path = scratch("python");
+        {
+            let index = Connection::open(&path).unwrap();
+            index.execute_batch(SCHEMA).unwrap();
+            index
+                .execute_batch(
+                    "INSERT INTO messages (id, session_id, project, role, content, timestamp) VALUES
+                       (7, 'old', '-x-app', 'user', 'fix the cache watermark', '2026-05-01T10:00:00Z'),
+                       (8, 'old', '-x-app', 'assistant', 'done, watermark moved', '2026-05-01T10:01:00Z');",
+                )
+                .unwrap();
+        }
+        assert_eq!(refresh(&store, &path).unwrap(), 2);
+        assert_eq!(
+            matches(&path, "watermark"),
+            [(7, "old".to_owned()), (8, "old".to_owned())]
+        );
+        let rebinding = matches(&path, "rebinding");
+        assert_eq!(
+            rebinding.len(),
+            2,
+            "user and assistant text, not tool output"
+        );
+        assert_eq!(refresh(&store, &path).unwrap(), 0, "nothing new");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn later_passes_add_only_what_the_store_gained() {
+        let store = store();
+        let path = scratch("fresh");
+        assert_eq!(
+            refresh(&store, &path).unwrap(),
+            4,
+            "a missing index is created"
+        );
+        store
+            .execute_batch(
+                "INSERT INTO messages VALUES (7, 1, 'user', 'rebinding again', '2025-01-01T00:00:00Z', NULL)",
+            )
+            .unwrap();
+        // Once there is a watermark, only the id decides: a late-arriving old
+        // session is new to the index whatever its timestamp says.
+        assert_eq!(refresh(&store, &path).unwrap(), 1);
+        assert_eq!(matches(&path, "rebinding").len(), 3);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}

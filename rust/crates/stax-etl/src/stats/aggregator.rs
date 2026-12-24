@@ -310,7 +310,7 @@ impl ModelBucket {
     fn of(rec: &Record) -> Self {
         Self {
             model: rec.model.clone(),
-            speed: rec.speed.clone(),
+            speed: rec.speed.to_string(),
             tokens: TokenBag::default(),
         }
     }
@@ -384,10 +384,7 @@ pub fn summarise(
 ) -> Value {
     // All records in a single dataset come from one project, so they share a
     // provider. Resolved once, exactly as Python resolves it.
-    let provider: &str = ds
-        .records
-        .first()
-        .map_or("anthropic", |r| r.provider.as_str());
+    let provider: &str = ds.records.first().map_or("anthropic", |r| &*r.provider);
 
     let mut tools_c = ToolsCollector::default();
     let mut models_c = ModelsCollector::default();
@@ -482,10 +479,7 @@ pub fn summarise(
 pub fn summarise_session_costs(ds: &EnrichedDataset, engine: &PricingEngine) -> Value {
     // `ds.records[0].provider if ds.records else "anthropic"` — resolved once
     // for the whole dataset, exactly as `summarise` resolves it.
-    let provider: &str = ds
-        .records
-        .first()
-        .map_or("anthropic", |r| r.provider.as_str());
+    let provider: &str = ds.records.first().map_or("anthropic", |r| &*r.provider);
 
     let mut sess_cost_c = SessionCostCollector::default();
     for rec in &ds.records {
@@ -523,12 +517,12 @@ fn build_overview(
 
     let mut kind_counts: OrderMap<i64> = OrderMap::new();
     for r in recs {
-        kind_counts.incr(&r.kind, 1);
+        kind_counts.incr(r.kind, 1);
     }
 
     let mut sessions: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for r in recs {
-        sessions.insert(r.session_id.as_str());
+        sessions.insert(&*r.session_id);
     }
 
     let mut map = Map::new();
@@ -834,11 +828,11 @@ impl ErrorsCollector {
             return;
         }
         self.total += 1;
-        self.by_kind.incr(&r.kind, 1);
+        self.by_kind.incr(r.kind, 1);
         if !r.timestamp.is_empty() {
             let mut d = Map::new();
             d.insert("timestamp".into(), Value::String(r.timestamp.clone()));
-            d.insert("session_id".into(), Value::String(r.session_id.clone()));
+            d.insert("session_id".into(), Value::String(r.session_id.to_string()));
             d.insert("model".into(), r.model.clone());
             self.details.push(Value::Object(d));
         }
@@ -1033,7 +1027,10 @@ impl CommandCostCollector {
             "interaction_id".into(),
             Value::String(ix.interaction_id.clone()),
         );
-        row.insert("session_id".into(), Value::String(ix.session_id.clone()));
+        row.insert(
+            "session_id".into(),
+            Value::String(ix.session_id.to_string()),
+        );
         row.insert("timestamp".into(), Value::String(ix.start_time.clone()));
         row.insert(
             "prompt_preview".into(),
@@ -1112,7 +1109,7 @@ impl ToolCostCollector {
                     &r.tokens.raw(),
                     &py_dict_key(&r.model),
                     provider,
-                    &r.speed,
+                    r.speed,
                     None,
                 )
                 .total_cost;
@@ -1284,7 +1281,10 @@ fn interaction_to_outlier_command(
         "interaction_id".into(),
         Value::String(ix.interaction_id.clone()),
     );
-    row.insert("session_id".into(), Value::String(ix.session_id.clone()));
+    row.insert(
+        "session_id".into(),
+        Value::String(ix.session_id.to_string()),
+    );
     row.insert("timestamp".into(), Value::String(ix.start_time.clone()));
     row.insert(
         "prompt_preview".into(),
@@ -1333,7 +1333,7 @@ impl RetryCollector {
                 if failed {
                     per_tool_wasted
                         .entry(&name, OrderMap::new)
-                        .incr(&r.speed, out_tok);
+                        .incr(r.speed, out_tok);
                 }
             }
         }
@@ -1375,7 +1375,10 @@ impl RetryCollector {
                 "interaction_id".into(),
                 Value::String(ix.interaction_id.clone()),
             );
-            row.insert("session_id".into(), Value::String(ix.session_id.clone()));
+            row.insert(
+                "session_id".into(),
+                Value::String(ix.session_id.to_string()),
+            );
             row.insert("timestamp".into(), Value::String(ix.start_time.clone()));
             row.insert("tool".into(), Value::String(name.to_string()));
             row.insert("consecutive_failures".into(), ji(max_run));
@@ -1395,13 +1398,12 @@ impl RetryCollector {
 fn next_record_signals_error(events: &[&Record], idx: usize) -> bool {
     for r in &events[idx + 1..] {
         if r.kind == "assistant" {
-            return r.content.starts_with(INTERRUPT_API) || r.content.starts_with(INTERRUPT_PREFIX);
+            return r.content_is_interrupt;
         }
         if r.is_error {
             return true;
         }
-        let stripped = super::pytext::py_lstrip(&r.content);
-        if stripped.starts_with("Error") || stripped.starts_with("failed") {
+        if r.content_opens_with_error {
             return true;
         }
     }
@@ -1596,32 +1598,11 @@ impl ErrorCostCollector {
 
     /// `_ErrorCostCollector._tool_names_for_error`.
     fn tool_names_for_error(&self, r: &Record) -> Vec<String> {
-        let Some(content) = r
-            .raw_data
-            .get("message")
-            .filter(|m| m.is_object())
-            .and_then(|m| m.get("content"))
-            .and_then(Value::as_array)
-        else {
-            return Vec::new();
-        };
-        let mut names = Vec::new();
-        for block in content {
-            let Some(b) = block.as_object() else { continue };
-            if b.get("type").and_then(Value::as_str) != Some("tool_result") {
-                continue;
-            }
-            if !b.get("is_error").is_some_and(py_truthy) {
-                continue;
-            }
-            if let Some(tid) = b.get("tool_use_id")
-                && py_truthy(tid)
-                && let Some(name) = self.tool_id_to_name.get(&py_dict_key(tid))
-            {
-                names.push(name.clone());
-            }
-        }
-        names
+        r.failed_tool_ids
+            .iter()
+            .filter_map(|id| self.tool_id_to_name.get(id))
+            .cloned()
+            .collect()
     }
 }
 
@@ -1634,12 +1615,16 @@ fn retry_tokens_and_model(
     if error_rec.kind == "assistant" {
         let out = error_rec.tokens.output;
         if out != 0 && error_rec.model_named {
-            return (out, error_rec.model.clone(), error_rec.speed.clone());
+            return (out, error_rec.model.clone(), error_rec.speed.to_string());
         }
     }
     for cand in &timeline[idx + 1..] {
         if cand.kind == "assistant" && cand.model_named {
-            return (cand.tokens.output, cand.model.clone(), cand.speed.clone());
+            return (
+                cand.tokens.output,
+                cand.model.clone(),
+                cand.speed.to_string(),
+            );
         }
     }
     (0, Value::String(String::new()), "standard".to_string())
@@ -1690,7 +1675,7 @@ impl CacheCollector {
                 .cache_by_ms
                 .entry(&r.model_speed_key(), || CacheByModel {
                     model: r.model.clone(),
-                    speed: r.speed.clone(),
+                    speed: r.speed.to_string(),
                     read: 0,
                     created: 0,
                 });
@@ -1801,7 +1786,7 @@ fn daily(records: &[Record], tz_offset: i64, engine: &PricingEngine, provider: &
         };
         let b = buckets.entry(&day, DayBucket::default);
         b.msgs += 1;
-        b.session_ids.insert(r.session_id.clone());
+        b.session_ids.insert(r.session_id.to_string());
         if r.is_error {
             b.errs += 1;
         }
@@ -1825,7 +1810,7 @@ fn daily(records: &[Record], tz_offset: i64, engine: &PricingEngine, provider: &
         if r.kind != "user" || r.has_tool_result || r.timestamp.is_empty() {
             continue;
         }
-        if is_interrupt_text(&r.content) {
+        if r.content_is_interrupt {
             continue;
         }
         let Some(day) = local_day(&r.timestamp, tz_offset) else {
@@ -2021,10 +2006,17 @@ fn cmd_has_search_verb(cmd: &str) -> bool {
 
 /// `aggregator._is_search_invocation`.
 fn is_search_invocation(tool: &ToolRef) -> bool {
-    let Some(block) = &tool.block else {
-        return false;
-    };
-    let name = py_dict_key(&block.name);
+    tool.block.as_ref().is_some_and(|block| {
+        block
+            .searched
+            .unwrap_or_else(|| searches_files(&block.name, &block.input))
+    })
+}
+
+/// Whether a tool call looks through files: a search tool, or a shell command
+/// with a search verb in it.
+pub(super) fn searches_files(name: &Value, input: &Value) -> bool {
+    let name = py_dict_key(name);
     if FILE_SEARCH_TOOLS.contains(&name.as_str()) {
         return true;
     }
@@ -2033,7 +2025,7 @@ fn is_search_invocation(tool: &ToolRef) -> bool {
     }
     // DIV-062 / DIV-063: Python calls `.get(...)` on a non-dict `input` and
     // `.lower()` on a non-str `command`, both `AttributeError`.
-    let Some(input) = block.input.as_object() else {
+    let Some(input) = input.as_object() else {
         DIV_062.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return false;
     };
@@ -2062,14 +2054,48 @@ pub fn is_interrupt_text(text: &str) -> bool {
 /// `aggregator._next_is_interrupt`.
 fn next_is_interrupt(ordered: &[&Record], idx: usize) -> bool {
     for nxt in &ordered[idx + 1..] {
-        if nxt.kind == "assistant" && py_strip(&nxt.content) == INTERRUPT_API {
+        if nxt.kind == "assistant" && nxt.content_is_api_abort {
             return true;
         }
         if nxt.kind == "user" && !nxt.has_tool_result {
-            return is_interrupt_text(&nxt.content);
+            return nxt.content_is_interrupt;
         }
     }
     false
+}
+
+/// A prompt and the tools its replies called.
+pub struct Prompt<'a> {
+    /// What the user typed.
+    pub text: &'a str,
+    /// The tools' names, a call each, in order.
+    pub tools: Vec<String>,
+    /// The text is an agent's note that it was interrupted, not a prompt.
+    pub is_interruption: bool,
+}
+
+/// Every prompt of the dataset in time order: `_command_analysis`'s
+/// `command_details`, reduced to what a count of them needs.
+#[must_use]
+pub fn prompts(ds: &EnrichedDataset) -> Vec<Prompt<'_>> {
+    let by_key: std::collections::HashMap<&str, &Interaction> = ds
+        .interactions
+        .iter()
+        .map(|ix| (ix.key.as_str(), ix))
+        .collect();
+    let mut asked: Vec<&Record> = ds.records.iter().filter(|r| r.is_prompt()).collect();
+    asked.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+    asked
+        .into_iter()
+        .map(|r| Prompt {
+            text: &r.content,
+            tools: by_key
+                .get(super::enricher::interaction_key(r).as_str())
+                .map(|ix| ix.tools_used.iter().map(ToolRef::name_key).collect())
+                .unwrap_or_default(),
+            is_interruption: r.content_is_interrupt,
+        })
+        .collect()
 }
 
 /// `aggregator._command_analysis` — the whole 21-key section.
@@ -2107,7 +2133,7 @@ fn command_analysis(ds: &EnrichedDataset) -> Value {
         if r.kind != "user" || r.has_tool_result {
             continue;
         }
-        let is_int = is_interrupt_text(&r.content);
+        let is_int = r.content_is_interrupt;
         let key = super::enricher::interaction_key(r);
         let (tc, model, steps, tnames, search_n) = match ix_lut.get(key.as_str()) {
             Some(ix) => {
@@ -2139,7 +2165,7 @@ fn command_analysis(ds: &EnrichedDataset) -> Value {
             }),
         );
         d.insert("timestamp".into(), Value::String(r.timestamp.clone()));
-        d.insert("session_id".into(), Value::String(r.session_id.clone()));
+        d.insert("session_id".into(), Value::String(r.session_id.to_string()));
         d.insert("tools_used".into(), ji(tc));
         d.insert(
             "tool_names".into(),

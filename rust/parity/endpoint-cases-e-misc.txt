@@ -61,7 +61,7 @@
 # DIV-133 / `!PL-plan-slash`, which is the architect's `lib.rs` change and
 # explicitly not in batch E's charter.
 
-P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+P-by-dir-known      | POST | /api/project-by-dir | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 
 # ── the flip: replaces `!M-ollama` in endpoint-cases.txt ─────────────────────
 # The GET the dashboard actually issues (the settings page's model list).

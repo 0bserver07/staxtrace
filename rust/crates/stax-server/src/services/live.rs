@@ -294,7 +294,7 @@ pub fn recent_tool_calls(
 fn collect_rows(rows: &mut rusqlite::Rows<'_>) -> rusqlite::Result<Vec<Map<String, Value>>> {
     let names: Vec<String> = rows
         .as_ref()
-        .map(|stmt| stmt.column_names().into_iter().map(str::to_owned).collect())
+        .map(|stmt| stmt.column_names().map(str::to_owned).collect())
         .unwrap_or_default();
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {

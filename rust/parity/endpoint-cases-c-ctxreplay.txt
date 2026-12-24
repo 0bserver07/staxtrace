@@ -26,7 +26,7 @@
 # `seq` is NOT per-session-sequential — it is a global-ish counter — which is
 # why the cutoffs are the values they are and not 1/2/3.
 
-P-by-dir-known    | POST | /api/project-by-dir | {"dir_name": "-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow"}
+P-by-dir-known    | POST | /api/project-by-dir | {"dir_name": "-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow"}
 
 # ── the happy path, and every `at` branch ────────────────────────────────────
 CR-full           | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f | -
@@ -68,9 +68,9 @@ CR-no-segment     | GET | /api/context-replay/ | -
 CR-fence-current  | GET | /api/context-replay/3cf184ca-83e0-4c6c-8f8a-9b49bcfc89e5 | -
 # An explicit `?project=` overrides the current project, and now the SAME
 # session is in scope and serves its full timeline.
-CR-scope-explicit | GET | /api/context-replay/3cf184ca-83e0-4c6c-8f8a-9b49bcfc89e5?project=-Users-yadkonrad-dev-dev-year26-feb26-chimera--worktrees-all-issues | -
+CR-scope-explicit | GET | /api/context-replay/3cf184ca-83e0-4c6c-8f8a-9b49bcfc89e5?project=-Users-developer-dev-dev-year26-feb26-chimera--worktrees-all-issues | -
 # …which fences the StackUnderflow session in the same breath.
-CR-fence-project  | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f?project=-Users-yadkonrad-dev-dev-year26-feb26-chimera--worktrees-all-issues | -
+CR-fence-project  | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f?project=-Users-developer-dev-dev-year26-feb26-chimera--worktrees-all-issues | -
 # A slug naming no project is the EMPTY scope `[]`, which fences everything —
 # distinct from "no scope", which fences nothing. Getting these two confused is
 # the whole reason the resolver returns `list | None`.
@@ -80,12 +80,12 @@ CR-scope-nomatch  | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e
 CR-scope-blank    | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f?project= | -
 CR-scope-space    | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f?project=%20 | -
 # `?log_path=`'s BASENAME is the slug; the directory part is ignored.
-CR-log-path       | GET | /api/context-replay/3cf184ca-83e0-4c6c-8f8a-9b49bcfc89e5?log_path=/anywhere/-Users-yadkonrad-dev-dev-year26-feb26-chimera--worktrees-all-issues | -
-CR-log-path-fence | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f?log_path=/anywhere/-Users-yadkonrad-dev-dev-year26-feb26-chimera--worktrees-all-issues | -
+CR-log-path       | GET | /api/context-replay/3cf184ca-83e0-4c6c-8f8a-9b49bcfc89e5?log_path=/anywhere/-Users-developer-dev-dev-year26-feb26-chimera--worktrees-all-issues | -
+CR-log-path-fence | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f?log_path=/anywhere/-Users-developer-dev-dev-year26-feb26-chimera--worktrees-all-issues | -
 # Precedence: an explicit `project` beats `log_path` beats the current project.
-CR-scope-both     | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f?project=-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow&log_path=/anywhere/-Users-yadkonrad-dev-dev-year26-feb26-chimera--worktrees-all-issues | -
+CR-scope-both     | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f?project=-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow&log_path=/anywhere/-Users-developer-dev-dev-year26-feb26-chimera--worktrees-all-issues | -
 # A trailing slash on `log_path`: `PurePath(...).name` ignores it.
-CR-log-path-slash | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f?log_path=/anywhere/-media-tmos-bumblebe-dev-dev-year26-jul26-StackUnderflow/ | -
+CR-log-path-slash | GET | /api/context-replay/04a86c63-4cfd-4929-91a3-3edfe80e3e2f?log_path=/anywhere/-media-user-datadisk-dev-dev-year26-jul26-StackUnderflow/ | -
 
 # ── validation: the only non-200 this endpoint can produce ──────────────────
 # `at: int | None` — FastAPI's own 422, raised before the handler body runs.

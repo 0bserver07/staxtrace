@@ -3,15 +3,15 @@
   "command": "ask",
   "query": {
     "question": "why did the \ud83d\ude80 deploy of \"\u672c\u756a\" fail on C:\\Users\\dev\\tmp?",
-    "project": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
+    "project": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
     "since": null,
     "limit": 1
   },
   "results": [
     {
       "session_id": "7e5d9f31-2c08-4b6a-9f14-0d3a8b6c5e72",
-      "project_slug": "-Users-yadkonrad-dev-dev-year26-jan26-StackUnderflow",
-      "project_path": "/Users/yadkonrad/dev/dev/year26/jan26/StackUnderflow",
+      "project_slug": "-Users-developer-dev-dev-year26-jan26-StackUnderflow",
+      "project_path": "/Users/developer/dev/dev/year26/jan26/StackUnderflow",
       "provider": "claude",
       "first_ts": "2026-06-14T09:12:03.114Z",
       "last_ts": "2026-06-14T11:48:52.507Z",
