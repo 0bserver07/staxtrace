@@ -120,6 +120,8 @@ between versions, use the `--json` of the [memory commands](/staxtrace/cli-refer
 | GET | [`/api/bookmarks/session/{session_id}`](#get-apibookmarkssessionsession_id) | The bookmarks of a session |
 | GET | [`/api/compare`](#get-apicompare) | Models side by side |
 | GET | [`/api/yield`](#get-apiyield) | What became of the sessions: kept, reverted or abandoned |
+| GET | [`/api/attribution/commit/{sha}`](#get-apiattributioncommitsha) | Which session made a commit, and what became of it |
+| GET | [`/api/attribution/session/{id}`](#get-apiattributionsessionid) | The commits of a session, and what became of them |
 | GET | [`/api/optimize`](#get-apioptimize) | Where tokens were wasted |
 | GET | [`/api/optimize/prescriptions`](#get-apioptimizeprescriptions) | Cheaper models for the same work, and a shorter CLAUDE.md |
 | POST | [`/api/optimize/claudemd-preview`](#post-apioptimizeclaudemd-preview) | What a CLAUDE.md would look like without its dead weight |
@@ -1605,7 +1607,8 @@ What became of the sessions: kept, reverted or abandoned.
       "follow_commit_msg": null,
       "follow_commit_age_hours": null,
       "pr": [],
-      "ci_runs": []
+      "ci_runs": [],
+      "commits": []
     }
   ],
   "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null},
@@ -1614,8 +1617,111 @@ What became of the sessions: kept, reverted or abandoned.
 ```
 
 `classification` is `productive`, `reverted`, `abandoned` or `no_repo`. It goes by time: a
-commit within a day of a session counts for that session, whatever it is about. `pr` and
-`ci_runs` are filled by the [webhooks](#webhooks).
+commit within a day of a session counts for that session, whatever it is about. `commits`
+does not: it has those the session made or had a part in, as
+[`/api/attribution/session/{id}`](#get-apiattributionsessionid) lists them. `pr` and `ci_runs`
+are what they went through, filled by the [webhooks](#webhooks).
+
+### GET /api/attribution/commit/{sha}
+
+Which session made a commit, how sure that is, and what became of it. `sha` can be the first
+characters of the hash, at least four.
+
+`min_confidence` is `0.5` unless given; `0` shows guesses too.
+
+```json
+{
+  "commit_sha": "1a2b3c4d5e6f1a2b3c4d5e6f1a2b3c4d5e6f1a2b",
+  "repo_slug": "anna/shop",
+  "subject": "fix: the total",
+  "committed_at": "2026-12-20T14:03:11+00:00",
+  "files": 3,
+  "sessions": [
+    {
+      "session_id": "00000000-0000-4000-8000-000000000003",
+      "project_slug": "-Users-anna-code-shop",
+      "provider": "claude",
+      "model": "claude-opus-5-5",
+      "cost_usd": 0.4211,
+      "first_ts": "2026-12-20T13:10:02.120Z",
+      "last_ts": "2026-12-20T14:20:45.003Z",
+      "link_type": "authored",
+      "confidence": 1.0,
+      "evidence": {"by": "message", "message_id": 5121},
+      "outcome": "worked"
+    }
+  ],
+  "pull_requests": [
+    {
+      "provider": "github",
+      "repo_slug": "anna/shop",
+      "pr_number": 42,
+      "title": "Totals",
+      "state": "merged",
+      "merged_at": "2026-12-21T08:00:00Z",
+      "reverted_at": null,
+      "author": "anna"
+    }
+  ],
+  "ci_runs": [],
+  "later_commits": 1,
+  "last_later_at": "2026-12-23T09:12:40+00:00",
+  "reverted_by": null,
+  "reverted_at": null,
+  "min_confidence": 0.5
+}
+```
+
+| `link_type` | The session | `confidence` |
+| --- | --- | --- |
+| `authored` | ran the command that made the commit | 1.0 if the command has the message of the commit or its answer the hash, 0.95 if the commit was made while it ran. 0.6 if it was given another message. Sessions that ran one at the same time share it |
+| `inferred-by-touch` | was the last to edit its files | 0.8 for all of them, less for a part or for edits over a day old |
+| `co-authored` | was the last to edit some of its files, and another session made the commit | the same |
+
+`later_commits` counts the commits of the next 30 days that changed the same files, without
+those of the same session. Changelogs and lock files don't count. The dashboard looks for new
+commits when it starts and every half hour. Pull requests and checks come from the
+[webhooks](#webhooks) or `stax ingest github`. A commit that no session is known for is a 404.
+
+### GET /api/attribution/session/{id}
+
+The commits a session made or had a part in, and what became of them. `id` can be the first
+characters of the session's id, at least four. `min_confidence` is as for a commit.
+
+```json
+{
+  "session_id": "00000000-0000-4000-8000-000000000003",
+  "project_slug": "-Users-anna-code-shop",
+  "provider": "claude",
+  "model": "claude-opus-5-5",
+  "cost_usd": 0.4211,
+  "first_ts": "2026-12-20T13:10:02.120Z",
+  "last_ts": "2026-12-20T14:20:45.003Z",
+  "commits": [
+    {
+      "commit_sha": "1a2b3c4d5e6f1a2b3c4d5e6f1a2b3c4d5e6f1a2b",
+      "repo_slug": "anna/shop",
+      "committed_at": "2026-12-20T14:03:11+00:00",
+      "subject": "fix: the total",
+      "files": 3,
+      "link_type": "authored",
+      "confidence": 1.0,
+      "evidence": {"by": "message", "message_id": 5121},
+      "pr_number": 42,
+      "later_commits": 1,
+      "last_later_at": "2026-12-23T09:12:40+00:00",
+      "reverted_by": null,
+      "reverted_at": null
+    }
+  ],
+  "pull_requests": [],
+  "ci_runs": [],
+  "later_commits": 1,
+  "last_later_at": "2026-12-23T09:12:40+00:00",
+  "reverted": 0,
+  "min_confidence": 0.5
+}
+```
 
 ### GET /api/optimize
 

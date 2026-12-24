@@ -32,6 +32,7 @@ use serde_json::Value;
 use stax_core::queries::outcome::SHELL_TOOL_NAMES;
 
 use super::{MartBuilder, lookup, max_event_id};
+use crate::git;
 
 /// Event ids per slice, so a rebuild from event 0 holds one slice of
 /// `raw_json` in memory at a time rather than the whole store's.
@@ -60,6 +61,8 @@ pub struct ToolCall {
     pub command: Option<String>,
     /// 0-based index of this call within the message, per tool name.
     pub call_index: i64,
+    /// It is a command that makes a commit.
+    pub commits: bool,
 }
 
 /// Per-`(message, tool_name, call_index)` detail rows for usage events.
@@ -91,13 +94,15 @@ impl MartBuilder for MessageToolMartBuilder {
             r"
             INSERT INTO message_tool_mart (
                 message_id, project_id, session_id, ts, day,
-                tool_name, file_path, byte_count, call_index, command
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                tool_name, file_path, byte_count, call_index, command, commits
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (message_id, tool_name, call_index)
             DO UPDATE SET command = COALESCE(command, excluded.command),
-                          file_path = COALESCE(file_path, excluded.file_path)
+                          file_path = COALESCE(file_path, excluded.file_path),
+                          commits = excluded.commits
              WHERE (command IS NULL AND excluded.command IS NOT NULL)
                 OR (file_path IS NULL AND excluded.file_path IS NOT NULL)
+                OR commits <> excluded.commits
             ",
         )?;
 
@@ -120,6 +125,7 @@ impl MartBuilder for MessageToolMartBuilder {
                         tc.byte_count,
                         tc.call_index,
                         tc.command,
+                        tc.commits,
                     ])?;
                 }
             }
@@ -227,6 +233,9 @@ pub fn parse_tool_calls(
             .get("input")
             .and_then(Value::as_object)
             .unwrap_or(&empty);
+        let line = SHELL_TOOL_NAMES
+            .contains(&name)
+            .then(|| blk.get("input").map(command).unwrap_or_default());
         let result_size = blk
             .get("id")
             .and_then(Value::as_str)
@@ -237,7 +246,8 @@ pub fn parse_tool_calls(
             tool_name: name.to_string(),
             file_path: extract_file_path(name, inp),
             byte_count: extract_byte_count(name, inp, result_size),
-            command: extract_command(name, inp),
+            commits: line.as_deref().is_some_and(git::makes_commit),
+            command: line.map(|line| line.trim().chars().take(COMMAND_LIMIT).collect()),
             call_index: idx,
         });
     }
@@ -289,19 +299,15 @@ fn extract_file_path(tool_name: &str, inp: &serde_json::Map<String, Value>) -> O
 }
 
 /// What a shell was told to run: a line, or a list of words.
-fn extract_command(tool_name: &str, inp: &serde_json::Map<String, Value>) -> Option<String> {
-    if !SHELL_TOOL_NAMES.contains(&tool_name) {
-        return None;
-    }
-    let command = match inp.get("command").or_else(|| inp.get("cmd")) {
+pub(crate) fn command(input: &Value) -> String {
+    match input.get("command").or_else(|| input.get("cmd")) {
         Some(Value::String(line)) => line.clone(),
         Some(Value::Array(words)) => {
             let words: Vec<&str> = words.iter().filter_map(Value::as_str).collect();
             words.join(" ")
         }
         _ => String::new(),
-    };
-    Some(command.trim().chars().take(COMMAND_LIMIT).collect())
+    }
 }
 
 /// `message_tool._extract_byte_count`.

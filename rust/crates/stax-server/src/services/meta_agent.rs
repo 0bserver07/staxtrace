@@ -20,6 +20,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
+use crate::services::outcome_attribution::{Found, SURE, attribute_commit, attribute_session};
 use crate::state::AppState;
 
 /// How many times the model may be asked in one turn. It gets the tools every
@@ -615,6 +616,22 @@ fn run_tool(
         }
         "get_pr_outcomes" => pull_requests(&conn, &args),
         "get_ci_runs" => ci_runs(&conn, &args),
+        "attribute_commit" => {
+            let sha = args.needed("sha")?;
+            attributed(
+                "commit",
+                sha,
+                attribute_commit(&conn, sha, SURE).map_err(text)?,
+            )
+        }
+        "attribute_session" => {
+            let id = args.needed("session_id")?;
+            attributed(
+                "session",
+                id,
+                attribute_session(&conn, id, SURE).map_err(text)?,
+            )
+        }
         "get_file_risk" => {
             let path = file_called(&conn, args.needed("path")?)?;
             let found =
@@ -641,6 +658,14 @@ fn run_tool(
             ))
         }
         other => Err(format!("there is no tool called {other}")),
+    }
+}
+
+fn attributed(what: &str, id: &str, found: Found) -> Result<Value, String> {
+    match found {
+        Found::One(found) => Ok(found),
+        Found::Several => Err(format!("several {what}s start with {id}")),
+        Found::Nothing => Err(format!("no session is known for {what} {id}")),
     }
 }
 
@@ -995,7 +1020,11 @@ mod tests {
              INSERT INTO project_mart (project_id, provider, slug, display_name, first_ts, \
                  last_ts, total_messages, total_sessions, total_cost_usd) \
              VALUES (1, 'claude', '-code-shop', 'shop', '2026-12-01T10:00:00Z', \
-                 '2026-12-02T11:00:00Z', 10, 2, 1.25);",
+                 '2026-12-02T11:00:00Z', 10, 2, 1.25);
+             INSERT INTO commit_session_link (session_id, commit_sha, repo_slug, committed_at, \
+                 link_type, confidence, evidence_json, established_ts) \
+             VALUES ('newer', '1a2b3c', 'someone/shop', '2026-12-02T10:30:00Z', 'authored', \
+                 1.0, '{}', '');",
         )
         .expect("rows");
         AppState::new(store, home, crate::state::Config::default())
@@ -1138,7 +1167,7 @@ mod tests {
             let asked = served.await.expect("served");
             assert!(asked[0].0.starts_with("POST /api/chat HTTP/1.1\r\n"));
             assert!(asked[0].0.contains("Authorization: Bearer key\r\n"));
-            assert_eq!(asked[0].1["tools"].as_array().map(Vec::len), Some(15));
+            assert_eq!(asked[0].1["tools"].as_array().map(Vec::len), Some(17));
             let rules = asked[0].1["messages"][0]["content"]
                 .as_str()
                 .expect("rules");
@@ -1234,6 +1263,7 @@ mod tests {
                     "since" => "30d",
                     "query" | "prompt" => "fix the login",
                     "repo" => "someone/shop",
+                    "sha" => "1a2b",
                     _ => continue,
                 };
                 args.insert(key.clone(), Value::from(value));

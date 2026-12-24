@@ -21,6 +21,7 @@ use axum::Router;
 use crate::state::AppState;
 
 pub mod agent_teams;
+pub mod attribution;
 pub mod benchmark;
 pub mod bookmarks;
 pub mod budgets;
@@ -75,6 +76,7 @@ pub fn register_all(router: Router<AppState>) -> Router<AppState> {
     let router = plan::register(router);
     let router = compare::register(router);
     let router = yield_route::register(router);
+    let router = attribution::register(router);
     let router = context_budget::register(router);
     let router = context_replay::register(router);
     let router = cfg::register(router);

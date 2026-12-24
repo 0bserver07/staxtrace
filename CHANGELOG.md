@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Five everyday commands**: `stax audit`, `cost`, `replay`, `start` and `doctor`. Every other command works as before and is listed by `stax advanced`.
 - **Install without building.** An install script and a Homebrew formula, and prebuilt binaries for Macs with Intel or Apple chips and for any Linux on x86-64 or ARM. `stax doctor --install` checks the result.
 - **Sub-agents in the dashboard.** The Agents tab lists the sessions that started some, with what each agent was asked, its model and its cost, and opens what it wrote.
+- **`stax attribute`** says which session made a commit, what it cost and what became of it: pull request, checks, later changes to the same files, and whether it was taken back. `stax attribute session` lists the commits of a session. The Yield tab, the API and the chat have it too. Each link says how sure it is and why. It rests on what the session ran and edited; before, a session was given every commit of the day after its start, and those links are replaced.
 - **Skills for every agent.** `stax skills install` writes the five that come with staxtrace, with `--dest` for an agent that looks elsewhere than Claude Code. `stax skills generate --pattern` writes only the kind you name.
 
 ### Changed

@@ -95,28 +95,8 @@ pub trait PostIngestHook: Send + Sync {
     fn materialize_metadata(&self, conn: &Connection, env: &HookEnv) -> Result<()>;
 }
 
-/// `ClaudeAdapter.materialize_metadata` — agent-team metadata + commit outcomes.
-///
-/// # The body, and where each half lives
-///
-/// Python's body is two calls, in this order:
-///
-/// ```text
-/// materialize_team_metadata(conn, claude_root=_claude_home(), provider=self.name)
-/// link_commits_to_sessions(conn)
-/// ```
-///
-/// | Python module | lines | TASKS-RS item | ported to |
-/// |---|---|---|---|
-/// | `adapters/claude_teams.py` | 926 | RS-2-004 | [`crate::ingest::teams`] |
-/// | `services/outcome_attribution.py` (the ingest half) | 257 | RS-5-025 | [`crate::ingest::outcomes`] |
-///
-/// **This is DIV-042, closed.** From wave 4 until now the body was a documented
-/// stub and the gate *counted* the gap — 41 of 162 sessions carried team
-/// metadata in Python and 0 in the port on the 1 GB corpus, with the four
-/// `sessions` columns excluded from the diff and the count printed instead. Both
-/// halves are ported, the exclusion is gone, and the columns are compared like
-/// every other.
+/// `ClaudeAdapter.materialize_metadata` — the teams of agents, which
+/// [`crate::ingest::teams`] reads.
 ///
 /// # `_claude_home()` is read per call, not captured
 ///
@@ -142,7 +122,6 @@ impl PostIngestHook for ClaudeHook {
             self.provider(),
             env.touched.as_ref(),
         )?;
-        crate::ingest::outcomes::link_commits_to_sessions(conn)?;
         Ok(())
     }
 }
@@ -258,29 +237,6 @@ mod tests {
             .unwrap();
         assert_eq!(team_id.as_deref(), Some("t"));
         assert_eq!(role.as_deref(), Some("lead"));
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn a_store_the_hook_cannot_write_is_a_note_and_not_a_failed_pass() {
-        // The fence, through the registry, on a database with no tables at all.
-        //
-        // The two halves of the hook body fail DIFFERENTLY here, and both
-        // answers are the reference's. `materialize_team_metadata` catches
-        // `sqlite3.Error` itself — it rolls back and returns a zeroed report —
-        // so it contributes nothing. `link_commits_to_sessions` catches
-        // nothing, so its `no such table: sessions` propagates to the fence and
-        // becomes exactly one warning line, which is where `run_ingest`'s
-        // `try/except Exception` around the hook leaves it.
-        let home = scratch_home("fence");
-        let conn = Connection::open_in_memory().unwrap();
-        let notes = run_all(&conn, &["claude"], &HookEnv::rooted(&home));
-        assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(
-            notes[0].starts_with("materialize_metadata failed for claude:"),
-            "{notes:?}"
-        );
-        assert!(notes[0].contains("no such table"), "{notes:?}");
         let _ = std::fs::remove_dir_all(&home);
     }
 

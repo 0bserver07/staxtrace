@@ -56,15 +56,16 @@ const INGEST_SCHEMA: &str = r"
         agent_role            TEXT,
         UNIQUE (project_id, session_id));
 
-    -- v019. The hook's second call (`ingest::outcomes`) reads it in the
-    -- `NOT IN (SELECT …)` guard of its very first statement, so its absence is
-    -- not a missing feature but a failed hook.
     CREATE TABLE commit_session_link (
-        id           INTEGER PRIMARY KEY,
-        session_id   TEXT NOT NULL,
-        commit_sha   TEXT NOT NULL,
-        repo_slug    TEXT NOT NULL,
-        committed_at TEXT NOT NULL,
+        id             INTEGER PRIMARY KEY,
+        session_id     TEXT NOT NULL,
+        commit_sha     TEXT NOT NULL,
+        repo_slug      TEXT NOT NULL,
+        committed_at   TEXT NOT NULL,
+        link_type      TEXT NOT NULL,
+        confidence     REAL NOT NULL,
+        evidence_json  TEXT NOT NULL,
+        established_ts TEXT NOT NULL,
         UNIQUE (session_id, commit_sha));
 
     -- v013's other half. `PRIMARY KEY` on `team_id` is what makes the hook's

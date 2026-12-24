@@ -584,6 +584,52 @@ export interface YieldEntry {
   follow_commit_sha: string | null
   follow_commit_msg: string | null
   follow_commit_age_hours: number | null
+  /** The pull requests its commits came in with. */
+  pr: PullRequestOutcome[]
+  /** The checks that ran on its commits. */
+  ci_runs: CiRunOutcome[]
+  /** The commits it made or had a part in, oldest first. */
+  commits: LinkedCommit[]
+}
+
+/** A commit that is linked to a session, and what became of it. */
+export interface LinkedCommit {
+  commit_sha: string
+  repo_slug: string
+  committed_at: string
+  subject: string | null
+  files: number | null
+  link_type: 'authored' | 'co-authored' | 'inferred-by-touch'
+  /** From 0.5 to 1; less likely links are left out. */
+  confidence: number
+  pr_number: number | null
+  /** How many commits changed the same files in the 30 days after. */
+  later_commits: number
+  last_later_at: string | null
+  reverted_by: string | null
+  reverted_at: string | null
+}
+
+export interface PullRequestOutcome {
+  provider: string
+  repo_slug: string
+  pr_number: number
+  title: string | null
+  state: string
+  merged_at: string | null
+  reverted_at: string | null
+  author: string | null
+}
+
+export interface CiRunOutcome {
+  provider: string
+  repo_slug: string
+  run_id: string
+  commit_sha: string
+  status: string
+  workflow_name: string | null
+  started_ts: string | null
+  completed_ts: string | null
 }
 
 export interface YieldSummary {

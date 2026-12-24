@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod backfill;
+mod git;
 pub mod ingest;
 pub mod marts;
 pub mod normalize;

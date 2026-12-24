@@ -1084,14 +1084,14 @@ fn load_ground_truth(
     let Ok(rows) = stmt.query_map([], |row| Ok(text_or_empty(row.get_ref(0)?))) else {
         return out;
     };
+    let Ok(reader) = outcome_attribution::Reader::new(conn) else {
+        return out;
+    };
     for sid in rows.flatten() {
         if !session_ids.contains(sid.as_str()) {
             continue;
         }
-        // `except Exception: continue` — a missing `pr_outcomes` / `ci_runs`
-        // table is a skipped session, not a 500. That is the live shape on a
-        // store that predates the outcome-attribution schema.
-        if let Ok(outcomes) = outcome_attribution::get_outcomes_for_session(conn, &sid) {
+        if let Ok(outcomes) = reader.session(&sid) {
             out.insert(sid, outcomes);
         }
     }

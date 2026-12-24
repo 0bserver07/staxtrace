@@ -10,7 +10,7 @@ same is in the program: `stax --help` shows the five commands most people need,
 
 - [Dashboard](#dashboard): `start`, `init`, `reindex`, `clear-cache`
 - [Reports](#reports): `status`, `today`, `month`, `report`, `cost`, `compare`,
-  `optimize`, `yield`, `export`, `worktrees`, `context-budget`
+  `optimize`, `yield`, `attribute`, `export`, `worktrees`, `context-budget`
 - [Memory](#memory): `memory`, `resume`, `replay` and single searches
 - [Recommendations and skills](#recommendations-and-skills): `recommend`,
   `benchmark`, `skills`, `guide`, `hooks`
@@ -332,7 +332,8 @@ What became of your sessions, by the git history of the folder they ran in:
 `productive` if a commit followed within 24 hours and is still there, `reverted`
 if it was taken back, `abandoned` if none followed, `no_repo` if the folder is
 gone or not in git. It goes by time alone, so a commit about something else
-counts too.
+counts too. For the commits a session really made, see
+[`stax attribute`](#stax-attribute-session).
 
 <!-- options stax yield -->
 
@@ -343,6 +344,81 @@ counts too.
 | `--format FMT` | Output format. One of `text`, `json`. Default: `text` |
 
 It also takes `--ingest`, `--auto-ingest` and `--no-auto-ingest` (see [Reading new sessions](#reading-new-sessions)).
+<!-- end -->
+
+### `stax attribute commit`
+
+Which session made a commit, what that session cost, and what became of the
+commit: its pull request and checks, the commits of the next 30 days that
+changed the same files, and whether it was taken back.
+
+A link says how sure it is, from 0 to 1. A session that ran the command that made
+the commit has 1.0 if the command has the message of the commit in it, or git's
+answer its hash, and 0.95 if the commit was made while it ran. Without such a
+command, the last session to edit the files has 0.8, and less if it edited only
+some of them or more than a day before.
+
+<!-- options stax attribute commit -->
+```text
+stax attribute commit [OPTIONS] <SHA>
+```
+
+| Option | What it does |
+| --- | --- |
+| `SHA` | The hash of the commit, or its first characters |
+| `--min-confidence FLOAT` | Leave out links that are less sure than this, from 0 to 1. Default: `0.5` |
+| `--format FMT` | Output format. One of `text`, `json`. Default: `text` |
+
+It also takes `--ingest`, `--auto-ingest` and `--no-auto-ingest` (see [Reading new sessions](#reading-new-sessions)).
+<!-- end -->
+
+```text
+$ stax attribute commit 1a2b3c4
+fix: the total
+  commit 1a2b3c4d5e of anna/shop, 2026-12-20, 3 files
+
+  made by session 00000000-0000-4000-8000-000000000003
+    claude-opus-5-5, $0.42, worked
+    confidence 1.00: it committed with this message
+
+  pull request #42 is merged: Totals
+  checks: 3 success
+  1 commit changed the same files in the 30 days after, the last on 2026-12-23
+```
+
+Pull requests and checks are known after `stax ingest github`, or from the
+webhooks.
+
+### `stax attribute session`
+
+The other way round: the commits a session made or had a part in.
+
+<!-- options stax attribute session -->
+```text
+stax attribute session [OPTIONS] <SESSION_ID>
+```
+
+| Option | What it does |
+| --- | --- |
+| `SESSION_ID` | The id of the session, or its first characters |
+| `--min-confidence FLOAT` | Leave out links that are less sure than this, from 0 to 1. Default: `0.5` |
+| `--format FMT` | Output format. One of `text`, `json`. Default: `text` |
+
+It also takes `--ingest`, `--auto-ingest` and `--no-auto-ingest` (see [Reading new sessions](#reading-new-sessions)).
+<!-- end -->
+
+### `stax attribute backfill`
+
+Looks for the commits of all sessions again. It is only needed after a history
+was rewritten, or a repository was moved: the dashboard looks for the commits of
+new sessions when it starts and every half hour, and the two commands above do it
+too.
+
+<!-- options stax attribute backfill -->
+
+| Option | What it does |
+| --- | --- |
+| `--since TEXT` | Only commits newer than this. Accepts '7d', '1w', '1m', '24h', or an ISO date/datetime. Default: all of them |
 <!-- end -->
 
 ### `stax export`

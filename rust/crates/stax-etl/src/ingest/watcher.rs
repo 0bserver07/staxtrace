@@ -43,6 +43,9 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// How often to look whether an agent's folder has appeared or gone.
 const LOOK_AGAIN: Duration = Duration::from_secs(60);
 
+/// How often the commits that sessions made are looked for.
+const LINK_AGAIN: Duration = Duration::from_secs(30 * 60);
+
 /// How often the lock file says how far the reading is.
 const SAY_AGAIN: Duration = Duration::from_millis(500);
 
@@ -511,8 +514,8 @@ fn put_right(conn: &Connection, ctx: &NormalizeContext, now: &str, stop: &Atomic
 /// version stored. `say` is told what it is doing.
 ///
 /// The dashboard does this at its start, and a command that finds the store
-/// behind while no dashboard runs. The post-ingest hooks (teams, git outcomes)
-/// are left to the next full refresh, as a watcher cycle does.
+/// behind while no dashboard runs. The post-ingest hooks (teams) are left to the
+/// next full refresh, as a watcher cycle does.
 ///
 /// # Errors
 /// When the logs could not be read. The rest is done all the same.
@@ -648,6 +651,17 @@ where
         }
     }
 
+    /// Find the commits of the sessions that were read since the last time.
+    fn link_commits(&self) {
+        let Ok(conn) = (self.conn_factory)() else {
+            return;
+        };
+        let keep_going = || !self.stopping();
+        if let Err(err) = super::commits::link_new(&conn, self.clock.unix_seconds(), &keep_going) {
+            eprintln!("  commits: could not link them to sessions: {err:#}");
+        }
+    }
+
     /// Read the files that changed.
     fn cycle(&mut self, batch: Vec<PathBuf>, roots: &[Root]) {
         let mut buckets: BTreeMap<usize, Vec<PathBuf>> = BTreeMap::new();
@@ -690,8 +704,10 @@ where
         look_for_roots(&self.adapters, &mut watcher, &mut roots);
         if self.config.catch_up {
             self.catch_up();
+            self.link_commits();
         }
         let mut looked = Instant::now();
+        let mut linked = Instant::now();
         let mut debouncer = Debouncer::new();
         let mut rested_at = Instant::now();
         while !self.stopping() {
@@ -707,6 +723,10 @@ where
                 {
                     self.catch_up();
                 }
+            }
+            if self.config.catch_up && linked.elapsed() >= LINK_AGAIN {
+                self.link_commits();
+                linked = Instant::now();
             }
             // Paths keep collecting while it rests, so the next cycle has them.
             if debouncer.is_empty()

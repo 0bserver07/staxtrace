@@ -211,7 +211,7 @@ pub mod testdb {
             id INTEGER PRIMARY KEY, message_id INTEGER NOT NULL, project_id INTEGER NOT NULL,
             session_id TEXT NOT NULL, ts TEXT NOT NULL, day TEXT NOT NULL,
             tool_name TEXT NOT NULL, file_path TEXT, byte_count INTEGER,
-            call_index INTEGER NOT NULL, command TEXT,
+            call_index INTEGER NOT NULL, command TEXT, commits INTEGER NOT NULL DEFAULT 0,
             UNIQUE (message_id, tool_name, call_index));
         CREATE TABLE mart_watermark (
             mart_name TEXT PRIMARY KEY, last_event_id INTEGER NOT NULL DEFAULT 0,

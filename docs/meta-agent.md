@@ -27,6 +27,8 @@ A question goes to `POST /api/meta-agent/chat`. The server passes it to Ollama's
 | `recommend_model_for_task(intent, size?, language?)` | Which model did well on such tasks? |
 | `recommend_skills(project?, threshold?, window_days?)` | Which habits are worth a skill? |
 | `get_pr_outcomes(repo, state?, since?, limit?)` | What became of the pull requests? |
+| `attribute_commit(sha)` | Which session made this commit, and did it hold? |
+| `attribute_session(session_id)` | Which commits came out of this session? |
 | `get_ci_runs(commit_sha?, status?, repo?, limit?)` | Did CI pass? |
 
 `get_project_summary` and `recommend_skills` use the project open in the dashboard unless the question names another; the others look at all of them. Files and projects can be given by a part of their path or by name. The last two are empty until you fetch a repository's data with `stax ingest github --repo owner/name`, and `get_session_quality` until `stax analyze backfill` has run.

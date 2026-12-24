@@ -50,7 +50,7 @@ use serde_json::{Map, Value};
 use crate::currency::active_currency_payload;
 use crate::json::{HandlerResult, HttpError, JsonBody, join_failure};
 use crate::qs::Query;
-use crate::services::outcome_attribution::get_outcomes_for_session;
+use crate::services::outcome_attribution::Reader;
 use crate::services::scope::Instant;
 use crate::services::yield_tracker::{
     self, SystemGit, YieldEntry, max_sessions_per_project, to_dicts, yield_summary,
@@ -151,22 +151,17 @@ fn compute(
     let sorted = sort_by_cost_desc(&entries);
     let mut body_entries = to_dicts(&sorted);
 
+    let reader = Reader::new(&conn).map_err(|err| any_500(&err.into()))?;
     for entry in &mut body_entries {
-        let session_id = entry
-            .get("session_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        // One round trip per entry, plus two per linked commit inside. N+1 by
-        // construction and kept that way — see the module docs.
-        let outcomes = get_outcomes_for_session(&conn, &session_id)
-            .map_err(|err| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+        let session_id = entry["session_id"].as_str().unwrap_or_default();
+        let outcomes = reader
+            .session(session_id)
+            .map_err(|err| any_500(&err.into()))?;
         if let Value::Object(map) = entry {
-            // `e["pr"] = outcomes["prs"]` — the key is SINGULAR and the value is
-            // the PR *list*. Both are new keys, so they land after
-            // `follow_commit_age_hours` in the rendered object.
+            // The key is singular and the value a list.
             map.insert("pr".to_owned(), Value::Array(outcomes.prs));
             map.insert("ci_runs".to_owned(), Value::Array(outcomes.ci_runs));
+            map.insert("commits".to_owned(), Value::Array(outcomes.commits));
         }
     }
 

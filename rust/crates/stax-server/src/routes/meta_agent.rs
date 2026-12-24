@@ -455,6 +455,44 @@ const TOOL_CATALOG_JSON: &str = r#"
         {
             "type": "function",
             "function": {
+                "name": "attribute_commit",
+                "description": "Which session made a git commit, how sure that is (0 to 1), what the session cost, and what became of the commit: its pull request, checks, later commits that changed the same files, and whether it was taken back. Use for 'who wrote commit 1a2b3c?' or 'did that change hold?'.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "sha": {
+                            "type": "string",
+                            "description": "The hash of the commit, or its first characters (at least 4)."
+                        }
+                    },
+                    "required": [
+                        "sha"
+                    ]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "attribute_session",
+                "description": "Which git commits a session made, and what became of them: pull requests, checks, later commits that changed the same files, and what was taken back. Use for 'what came out of that session?'.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "session_id": {
+                            "type": "string",
+                            "description": "Session UUID (matches ``sessions.session_id``), or its first characters."
+                        }
+                    },
+                    "required": [
+                        "session_id"
+                    ]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "get_file_risk",
                 "description": "Risk summary for a file before you edit it: how many past sessions reverted / failed / worked. Returns counts plus up to five recent failure-mode session ids. Read those with ``get_session_playback`` to learn the trap before falling into it. Use whenever the user asks about a file with a rocky history (\"have I broken cost.py before?\").",
                 "parameters": {

@@ -15,6 +15,7 @@ mod advanced;
 mod analyze;
 mod anchor;
 mod ask;
+mod attribute;
 mod audit;
 mod backup;
 mod benchmark;
@@ -84,6 +85,10 @@ use clap::{Parser, Subcommand};
 
 pub use anchor::{AnchorArgs, AnchorCommand, run_anchor};
 pub use ask::{hybrid_env_from_process, run_ask};
+pub use attribute::{
+    AttributeArgs, AttributeBackfillArgs, AttributeCommitArgs, AttributeFlags,
+    AttributeSessionArgs, AttributeVerb, run_attribute,
+};
 pub use backup::{
     BackupArgs, BackupVerb, create_rsync_argv, cron_line, darwin_plist, launchctl_argv,
     restore_rsync_argv, run_backup, sanitise_label,
@@ -190,6 +195,12 @@ pub enum Command {
     /// Notes under a key, for an agent that is going to lose its context.
     #[command(hide = true)]
     Anchor(AnchorArgs),
+    /// Which session made a commit, and what became of the commits of a session.
+    ///
+    /// A link rests on what the session ran and which files it edited, and says
+    /// how sure it is: 1.0 when the command has the message of the commit.
+    #[command(hide = true)]
+    Attribute(AttributeArgs),
     /// Which coding agents can send your code or telemetry off-box — and the
     /// exact line that stops each one.
     Audit(crate::audit::AuditArgs),
@@ -533,6 +544,7 @@ pub fn dispatch(cli: &Cli) -> Result<ExitCode> {
         }
         Command::Resume(args) => run_resume(args).map(|()| ExitCode::SUCCESS)?,
         Command::Risk(args) => run_risk(args)?.emit(),
+        Command::Attribute(args) => run_attribute(args)?.emit(),
         Command::SearchPastDecisions(args) => {
             run_past_decisions(args).map(|()| ExitCode::SUCCESS)?
         }

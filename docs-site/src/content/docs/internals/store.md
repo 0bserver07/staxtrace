@@ -16,7 +16,7 @@ read a second time, and the summaries are worked out from the rest.
 
 - Times are UTC, as in `2026-12-01T10:00:00.000Z`. A `day` is a day in UTC.
 - Costs are US dollars at the vendor's list prices ([how](https://github.com/0bserver07/staxtrace/blob/main/docs/multi-provider.md)).
-- `PRAGMA user_version` is the version of the schema, 31 now. `stax` brings an older store up to
+- `PRAGMA user_version` is the version of the schema, 32 now. `stax` brings an older store up to
   date when it opens it. Columns of `projects`, `sessions`, `messages` and `usage_events` are
   added, not renamed or removed. The summaries can change.
 
@@ -112,12 +112,13 @@ One row per tool call.
 | --- | --- |
 | `id` | |
 | `message_id` | `messages.id` |
-| `project_id`, `session_id` | here the log's own id, so a sub-agent's calls have the sub-agent's |
+| `project_id`, `session_id` | a sub-agent's calls have the session that started it |
 | `ts`, `day` | |
 | `tool_name` | |
 | `call_index` | 0 for the first call of that tool in the message |
 | `file_path` | the file it was used on |
 | `command` | what a shell was told to run: its first characters |
+| `commits` | 1 for a command that makes a git commit |
 | `byte_count` | how much was written, or came back |
 
 ## Summaries
@@ -146,7 +147,8 @@ In these tables `message_count` is the number of requests to the model. `user_me
 | `agent_teams` | the teams of Claude Code sessions |
 | `captured_events` | what the [hooks](https://github.com/0bserver07/staxtrace/blob/main/docs/hooks.md) recorded, if you installed them |
 | `pr_outcomes`, `ci_runs` | pull requests and checks that a webhook reported |
-| `commit_session_link` | commits, with the session they were probably made in |
+| `commit_session_link` | commits, with the sessions that made them or had a part in them, how sure that is (`confidence`, 0 to 1) and why |
+| `commit_outcomes` | what became of each of those commits: its pull request, the commits of the next 30 days that changed the same files, and the one that took it back |
 | `static_analysis_findings` | what `stax analyze` found in the files a session changed |
 | `session_quality_metrics` | the marks a local model gave a session |
 | `mode_recommendations` | answers of `stax recommend mode`, kept for a day |

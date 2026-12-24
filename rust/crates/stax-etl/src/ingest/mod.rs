@@ -18,8 +18,7 @@
 //! * [`teams`] — the Claude hook's body: `adapters/claude_teams.py`, which is
 //!   what fills `sessions.{team_id, spawned_by_session_id, spawn_prompt,
 //!   agent_role}` and `agent_teams` (DIV-042).
-//! * [`outcomes`] — the hook's second call: `link_commits_to_sessions`, the
-//!   ingest half of `services/outcome_attribution.py`.
+//! * [`commits`] — which session made which commit, and what became of it.
 //! * [`reindex`] — `auto_reindex_touched`, interface ported, index builds
 //!   deferred to wave 6.
 //! * [`watcher`] — the `notify` filesystem watcher (non-wasm targets).
@@ -46,11 +45,11 @@
 //! only way the parity harness can make two runs produce identical bytes in a
 //! column that is otherwise wall-clock noise.
 
+pub mod commits;
 pub mod enumerate;
 pub mod hooks;
 pub mod lock;
 mod old_codex;
-pub mod outcomes;
 pub mod pr_ci;
 mod project_names;
 pub mod pyraw;
@@ -198,6 +197,11 @@ fn run_ingest_in(
             ..home
         },
     ));
+    if let Err(err) = commits::link_new(conn, clock.unix_seconds(), &|| true) {
+        report
+            .notes
+            .push(format!("ingest: could not link commits: {err:#}"));
+    }
 
     if !report.touched_slugs.is_empty() {
         report.reindex =

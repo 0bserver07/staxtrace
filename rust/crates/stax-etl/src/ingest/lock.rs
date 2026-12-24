@@ -78,9 +78,11 @@ impl LockHandle {
 
 impl Drop for LockHandle {
     /// The file stays: removing it could take away the one the next process has
-    /// just locked.
+    /// just locked. Closing it is not enough while a program this process has just
+    /// started, like `git`, still has a copy of it.
     fn drop(&mut self) {
         self.write("");
+        let _ = self.file.unlock();
     }
 }
 

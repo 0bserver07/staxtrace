@@ -17,6 +17,7 @@ import ScopeToggle, { type Scope } from '../common/ScopeToggle'
 import { formatProjectName, getNameMode } from '../../services/nameMode'
 import { formatCost } from '../../services/format'
 import { useCurrency } from '../../services/currency'
+import { checksNote, commitsNote, holdsNote, pullRequestNote, type Note } from '../../services/yield'
 
 // ---------------------------------------------------------------------------
 // YieldTab — v0.6.0 follow-up.
@@ -92,6 +93,14 @@ function formatHours(h: number | null): string {
   return `${(h / 24).toFixed(1)}d`
 }
 
+function NoteCell({ note }: { note: Note | null }) {
+  return (
+    <td className="px-3 py-2 text-xs whitespace-nowrap" title={note?.title}>
+      {note ? <Badge color={note.color}>{note.label}</Badge> : <span className="text-gray-400">—</span>}
+    </td>
+  )
+}
+
 interface YieldRowProps {
   entry: YieldEntry
   currency: ReturnType<typeof useCurrency>['currency']
@@ -118,6 +127,10 @@ function YieldRow({ entry, currency }: YieldRowProps) {
       <td className="px-3 py-2 text-xs text-gray-600 dark:text-gray-400 text-right tabular-nums whitespace-nowrap">
         {formatHours(entry.follow_commit_age_hours)}
       </td>
+      <NoteCell note={commitsNote(entry)} />
+      <NoteCell note={pullRequestNote(entry)} />
+      <NoteCell note={checksNote(entry)} />
+      <NoteCell note={holdsNote(entry)} />
       <td className="px-3 py-2 text-sm tabular-nums text-gray-900 dark:text-gray-100 font-medium text-right whitespace-nowrap">
         {formatCost(entry.cost_usd, currency)}
       </td>
@@ -250,6 +263,10 @@ export default function YieldTab({ projectName }: { projectName: string }) {
                 <th className="px-3 py-2 text-left text-[10px] uppercase tracking-wider text-gray-500 font-medium">Class</th>
                 <th className="px-3 py-2 text-left text-[10px] uppercase tracking-wider text-gray-500 font-medium">Follow-up commit</th>
                 <th className="px-3 py-2 text-right text-[10px] uppercase tracking-wider text-gray-500 font-medium">Age</th>
+                <th title="Commits this session made or had a part in, by what it ran and edited" className="px-3 py-2 text-left text-[10px] uppercase tracking-wider text-gray-500 font-medium">Commits</th>
+                <th title="The pull request they came in with" className="px-3 py-2 text-left text-[10px] uppercase tracking-wider text-gray-500 font-medium">PR</th>
+                <th title="The checks of its last commit" className="px-3 py-2 text-left text-[10px] uppercase tracking-wider text-gray-500 font-medium">CI</th>
+                <th title="Days without another commit to the same files, or what changed them" className="px-3 py-2 text-left text-[10px] uppercase tracking-wider text-gray-500 font-medium">Still good</th>
                 <th className="px-3 py-2 text-right text-[10px] uppercase tracking-wider text-gray-500 font-medium">Cost</th>
               </tr>
             </thead>
