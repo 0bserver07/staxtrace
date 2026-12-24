@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Compare shows calls per session.** What it called the retry rate counted every further call as a retry.
 - **Costs are shown in US dollars.** The currency setting never worked in this engine: it made every cost page fail, Settings included. It has no exchange rates to convert with, so the choice is gone, and a settings file that asks for another currency gets dollars that say so.
 - **Prices come with each release.** Nothing downloads them, so the "Refresh pricing" endpoint and `pricing doctor --stale-days` are gone, and so is the warning that prices are stale. `stax pricing doctor` says when they were checked.
+- **Dependencies** with a published security fix, and those their authors
+  withdrew, are at their current versions.
 - **History plugins** are described by `staxtrace-history-plugin.json`. The earlier file name still works.
 - **The HTTP API.** `/api/jsonl-files` has `prompts` and `replies` where it had `user_messages` and `assistant_messages`, and no `is_subagent`. `/api/jsonl-content` has no message counts, `/api/dashboard-data` no messages. `/api/etl/status` has `events_behind` where it had `lag_seconds`. Compare has `calls_per_session` where it had `retry_rate`. The three `reindex` endpoints answer with a 500 and the reason when they fail, instead of a list of `errors`.
 
