@@ -9,6 +9,7 @@ export default defineConfig({
   integrations: [
     starlight({
       title: 'staxtrace',
+      favicon: '/favicon.ico',
       description: 'The local observability for your coding agents. Search, replay, and analyse every session, all offline. Starts with Claude Code.',
       social: [
         { icon: 'github', label: 'GitHub', href: 'https://github.com/0bserver07/staxtrace' },
