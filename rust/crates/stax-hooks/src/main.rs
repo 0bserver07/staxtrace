@@ -23,9 +23,18 @@
 //! thing the settings file points at.
 
 use std::io::{IsTerminal as _, Read as _, Write as _};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use stax_core::queries::pyjson;
-use stax_hooks::{HookEnv, run};
+use stax_hooks::{HookEnv, run, templates};
+
+/// How long the agent waits at most. The recall hook keeps its own time, which
+/// the user can set.
+const TIME_LIMIT: Duration = Duration::from_secs(2);
+
+/// Whether what the hook has to say is on its way, or it is too late for it.
+static ANSWERED: AtomicBool = AtomicBool::new(false);
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -37,6 +46,16 @@ fn main() {
         std::process::exit(2);
     };
 
+    let recalls = templates::RECALL_HOOK_IDS.contains(&&*templates::canonical_hook_id(&hook_id));
+    if !recalls {
+        std::thread::spawn(|| {
+            std::thread::sleep(TIME_LIMIT);
+            if !ANSWERED.swap(true, Ordering::SeqCst) {
+                std::process::exit(0);
+            }
+        });
+    }
+
     let payload = read_payload();
     let fired = run(
         &hook_id,
@@ -44,7 +63,7 @@ fn main() {
         capture_content,
         &HookEnv::from_process(),
     );
-    if !fired.stdout.is_empty() {
+    if !fired.stdout.is_empty() && !ANSWERED.swap(true, Ordering::SeqCst) {
         let mut out = std::io::stdout().lock();
         let _ = out.write_all(fired.stdout.as_bytes());
         let _ = out.flush();

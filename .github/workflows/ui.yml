@@ -1,0 +1,35 @@
+name: Dashboard
+
+on:
+  push:
+    branches: [main]
+    paths: ['ui/**', 'rust/assets/static/**', '.github/workflows/ui.yml']
+  pull_request:
+    paths: ['ui/**', 'rust/assets/static/**', '.github/workflows/ui.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22.18.0'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: install
+        run: cd ui && npm ci
+      - name: types
+        run: cd ui && npm run typecheck
+      - name: test
+        run: cd ui && node --test tests/services/*.test.ts
+      # The programs carry the page that is in the repository, so it has to be
+      # what the sources next to it build.
+      - name: the committed page is this source
+        run: |
+          cd ui && npm run build
+          git diff --exit-code --stat -- ../rust/assets/static
+          test -z "$(git status --porcelain -- ../rust/assets/static)"

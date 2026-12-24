@@ -355,10 +355,10 @@ mod tests {
 
     #[test]
     fn the_repo_checkout_carries_the_manifest_this_binary_prices_with() {
-        // Not a tautology: it proves the walk-up actually resolves from the
-        // test binary's own location, which is where a `cargo test` run of the
-        // real command would look.
-        let dir = package_dir().expect("the test binary sits inside the checkout");
+        // From a program inside the checkout. This test may be elsewhere: the
+        // build folder can be anywhere.
+        let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("stax");
+        let dir = resolve_package_dir(None, Path::new("/"), Some(&exe)).expect("the assets");
         assert!(
             dir.join("data").join("models.toml").is_file(),
             "package dir resolved to {dir:?}"

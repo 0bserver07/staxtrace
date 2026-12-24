@@ -65,6 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`stax memory` stays in the project you are in.** Run from a folder with no recorded sessions, it used to search every project. It now finds nothing unless you pass `--project ''`.
 - **`stax memory sessions` lists the project's own sessions.** It took those of every folder above as well, so sessions started in the home folder could push all of the project's out.
 - **`stax memory sessions` finds a folder with a dash, dot or underscore in its path.** It found nothing there, or listed the sessions of a folder above. Results show the real folder. The hooks find such folders too.
+- **The Claude Code hooks do what they are for.** Of the nine that `stax hooks install --inject` adds, seven ran and did nothing. Failed commands, corrections and the end of a turn are recorded now, a new session is told of the latest ones in its project, and a prompt that names something like `daily_mart` or `release.yml` brings up what earlier sessions said about it. No hook takes more than two seconds.
 - **Memory commands and the Claude Code hooks no longer read the whole history** to answer about one file, project or session. On a 1.5M-message store `memory ask` went from 35 s to under 1, and the Stop hook from 33 to 0.01.
 
 #### Dashboard

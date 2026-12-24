@@ -20,11 +20,11 @@ With `--inject`:
 | When | The agent gets |
 |---|---|
 | A session starts | the latest sessions in this project |
-| You send a prompt | an earlier decision about the same subject, if there is one |
+| You send a prompt that names something, like `daily_mart` or `release.yml` | what earlier sessions in this project said about it |
 | It is about to edit a file | what went wrong when this file was edited before |
 | It is about to run a command on a file | the same, for the file the command names |
 
-Messages sent to this machine with `stax msg` are handed over once, at the next prompt or tool use. If there is nothing to say, nothing is added. Each text is kept short: up to about 400 tokens at the start of a session, 200 before a prompt or an edit, and 600 for a file's history.
+Messages sent to this machine with `stax msg` are handed over once, at the next prompt or tool use. If there is nothing to say, nothing is added. Each text is kept short: up to about 400 tokens at the start of a session, 200 at a prompt, and 600 for a file's history.
 
 A warning about a file looks like this:
 
@@ -35,7 +35,7 @@ A warning about a file looks like this:
 Full history: `stax memory file /path/to/risky.py --json`.
 ```
 
-A hook never blocks a tool and never holds the agent up for long: the lookup of a file's history is given 1.5 seconds (`STAXTRACE_RECALL_TIMEOUT` sets another limit, in seconds). A slow store or any error means that nothing is said.
+A hook never blocks a tool and never holds the agent up for long: the lookup of a file's history is given 1.5 seconds (`STAXTRACE_RECALL_TIMEOUT` sets another limit, in seconds), every other hook 2. A slow store or any error means that nothing is said.
 
 ### Fewer reminders, and one more kind
 
