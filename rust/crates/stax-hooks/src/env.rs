@@ -16,6 +16,7 @@
 //! | `weights` | `Settings().discovery_rank_weights`, env → file → `0.5,0.2,0.3` |
 //! | `now_micros` | `datetime.now(UTC)` |
 //! | `cwd` | `os.getcwd()`, for `os.path.abspath` |
+//! | `project_dir` | `$CLAUDE_PROJECT_DIR` |
 //! | `proactive_enabled` | `deps.config["proactive_enabled"]` |
 //! | `kill_switch` | `$STAXTRACE_PROACTIVE_DISABLED` |
 //! | `recall_timeout` | `$STAXTRACE_RECALL_TIMEOUT` |
@@ -31,7 +32,7 @@ use stax_core::settings;
 pub struct HookEnv {
     /// `deps.store_path`.
     pub store_path: PathBuf,
-    /// `settings.app_dir()` — where the two proactive JSON files live.
+    /// `settings.app_dir()` — where `proactive_state.json` lives.
     pub app_dir: PathBuf,
     /// `Settings().discovery_rank_weights`, parsed.
     pub weights: (f64, f64, f64),
@@ -39,6 +40,9 @@ pub struct HookEnv {
     pub now_micros: i64,
     /// `os.getcwd()` — `os.path.abspath` resolves relative paths against it.
     pub cwd: PathBuf,
+    /// `$CLAUDE_PROJECT_DIR`, the folder the session started in. The `cwd` of a
+    /// payload follows every `cd` of the agent.
+    pub project_dir: Option<PathBuf>,
     /// `config.json`, or `None` when absent/corrupt (`settings._load`).
     pub config: Option<pyjson::Value>,
     /// `$STAXTRACE_PROACTIVE_DISABLED`, raw.
@@ -51,38 +55,31 @@ pub struct HookEnv {
     /// `Settings().proactive_*`, resolved env → file → default.
     ///
     /// Resolved eagerly because `Policy.from_settings()` in the reference reads
-    /// all five in one go, and a hook that reads a setting twice can observe two
+    /// all of them in one go, and a hook that reads a setting twice can observe two
     /// different values if the file changes underneath it.
     pub proactive: ProactiveSettings,
 }
 
-/// The five `proactive_*` knobs (`settings.py:190-206`).
+/// The four `proactive_*` settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProactiveSettings {
     /// `proactive_enabled` — OPT-IN, false by default.
     pub enabled: bool,
-    /// `proactive_types` — the comma-separated allowlist. The DEFAULT is
-    /// `"command-cluster,file-risk"`, which does **not** include
-    /// `error-signature`: the Phase-2 nudge is off even in governed mode until
-    /// a user names it.
+    /// `proactive_types` — the kinds of reminders, with commas between them.
     pub types: String,
     /// `proactive_max_per_session`.
     pub max_per_session: i64,
-    /// `proactive_cooldown_hours` — an `int` default, so the env leg casts with
-    /// `int(raw)`; the consumer then reads it through `float()`.
+    /// `proactive_cooldown_hours`.
     pub cooldown_hours: f64,
-    /// `proactive_dismiss_suppress_after` — file-only, no env leg (`env=None`).
-    pub dismiss_suppress_after: i64,
 }
 
 impl Default for ProactiveSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            types: "command-cluster,file-risk".to_string(),
+            types: "failed-command,file-risk".to_string(),
             max_per_session: 3,
             cooldown_hours: 24.0,
-            dismiss_suppress_after: 3,
         }
     }
 }
@@ -107,6 +104,9 @@ impl HookEnv {
             app_dir,
             now_micros: pytime::now_micros(),
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+            project_dir: std::env::var_os("CLAUDE_PROJECT_DIR")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from),
             config,
             proactive_disabled: stax_core::settings::env_var("PROACTIVE_DISABLED")
                 .ok_or(())
@@ -143,8 +143,8 @@ fn read_config(app_dir: &std::path::Path) -> Option<pyjson::Value> {
     pyjson::loads(&raw)
 }
 
-/// `Settings()`'s `_Opt.__get__` for the five `proactive_*` knobs — env, then
-/// the config file, then the built-in default.
+/// `Settings()`'s `_Opt.__get__` for the `proactive_*` settings — env, then the
+/// config file, then the built-in default.
 ///
 /// `getenv` is injected rather than read here so the resolution is testable
 /// without `std::env::set_var`, which Rust 2024 makes `unsafe` (finding 5).
@@ -193,12 +193,6 @@ pub fn resolve_proactive(
             file("proactive_cooldown_hours"),
             24,
         ) as f64,
-        // `env=None` — the file-only leg.
-        dismiss_suppress_after: cast_int(
-            None,
-            file("proactive_dismiss_suppress_after"),
-            defaults.dismiss_suppress_after,
-        ),
     }
 }
 

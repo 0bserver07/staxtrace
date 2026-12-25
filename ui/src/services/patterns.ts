@@ -7,11 +7,7 @@
 // mirrors `api.ts::fetchJson` exactly.
 // ---------------------------------------------------------------------------
 
-import type {
-  DismissPatternRequest,
-  DismissPatternResponse,
-  PatternsResponse,
-} from '../types/api'
+import type { Dismissal, DismissedReminders, PatternsResponse } from '../types/api'
 
 const BASE = '/api'
 
@@ -43,19 +39,32 @@ export async function getPatterns(
   return fetchJson(`${BASE}/patterns?${params}`)
 }
 
-/**
- * Dismiss a proactive nudge from the "What almost bit me" panel. Writes the
- * governance `dismissed` counter the in-session hooks read (Tier-2 → Tier-1),
- * quieting the nudge. `scope: 'type'` mutes the whole kind; the default
- * fingerprint scope mutes just this one — see `DismissPatternRequest`. The
- * server only ever touches the governance JSON file, never the store.
- */
-export async function dismissPattern(
-  body: DismissPatternRequest,
-): Promise<DismissPatternResponse> {
-  return fetchJson(`${BASE}/patterns/dismiss`, {
+/** Tell the agent no more about a file, or about anything of the type. */
+export async function dismissPattern(dismissal: Dismissal): Promise<void> {
+  await fetchJson(`${BASE}/patterns/dismiss`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
+    body: JSON.stringify(dismissal),
   })
+}
+
+/** Take back everything that was dismissed. */
+export async function restorePatterns(): Promise<void> {
+  await fetchJson(`${BASE}/patterns/restore`, { method: 'POST' })
+}
+
+/** What is dismissed after a click, `null` being the one that takes all back. */
+export function afterClick(
+  before: DismissedReminders,
+  dismissal: Dismissal | null,
+): DismissedReminders {
+  if (!dismissal) return { types: [], files: [] }
+  const { type, target_key } = dismissal
+  if (!target_key) return { ...before, types: [...new Set([...before.types, type])] }
+  return { ...before, files: [...new Set([...before.files, target_key])] }
+}
+
+/** Whether the agent hears of this file before it changes it. */
+export function warnsAbout(dismissed: DismissedReminders, path: string): boolean {
+  return !dismissed.types.includes('file-risk') && !dismissed.files.includes(path)
 }

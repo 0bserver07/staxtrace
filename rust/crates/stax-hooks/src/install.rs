@@ -1,6 +1,6 @@
 //! `hooks/_install.py` — install / uninstall / status for the hook block.
 //!
-//! Wave 6 landed the nine hook *handlers* and deliberately left this module and
+//! Wave 6 landed the hook *handlers* and deliberately left this module and
 //! [`crate::repair`] open with a recorded reason ("install-time, not
 //! hook-budget"). Wave 8 tranche 2 closes them, because they are what
 //! `stax hooks install|uninstall|status` are.
@@ -59,7 +59,7 @@ pub struct InstallReport {
     pub dry_run: bool,
     /// Did the caller ask for full payload capture?
     pub capture_content: bool,
-    /// Were the injection + recall + nudge hooks installed too?
+    /// Were the injection + recall hooks installed too?
     pub inject: bool,
     /// Did (or would) the file content change?
     pub changed: bool,
@@ -107,7 +107,7 @@ pub struct StatusEntry {
     pub valid_json: bool,
     /// hook id → its `--capture-content` choice, sorted by id.
     pub hooks: Vec<(String, bool)>,
-    /// Hook ids whose entry is not byte-canonical, `sorted(set(...))`.
+    /// Hook ids whose entry is not what `install` would write, `sorted(set(...))`.
     pub stale: Vec<String>,
     /// Non-StackUnderflow hook entries in this file.
     pub other_hook_count: usize,
@@ -408,12 +408,12 @@ pub fn count_other_hooks(settings: &Value) -> usize {
 pub fn detect_our_hooks(settings: &Value) -> Vec<(String, bool, bool)> {
     iter_hook_entries(settings)
         .into_iter()
-        .filter_map(|(_, entry)| {
+        .filter_map(|(event, entry)| {
             let (hook_id, capture_content) = entry_is_ours(entry)?;
             let Some(Value::Str(command)) = get(entry, "command") else {
                 return None;
             };
-            let canonical = templates::is_canonical(command, capture_content);
+            let canonical = templates::is_canonical(&event, command);
             Some((hook_id, capture_content, canonical))
         })
         .collect()
@@ -546,9 +546,6 @@ pub fn add_our_hooks(
         }
         for (event, _) in templates::RECALL_EVENT_HOOK_IDS {
             append(event, templates::recall_matcher_group(event))?;
-        }
-        for (event, _) in templates::NUDGE_EVENT_HOOK_IDS {
-            append(event, templates::nudge_matcher_group(event))?;
         }
     }
     Ok(new)
@@ -981,12 +978,36 @@ mod tests {
     }
 
     #[test]
-    fn inject_installs_all_nine() {
+    fn inject_installs_all_eight() {
         let scratch = Scratch::new("inject");
         let report = install("project", false, false, true, &scratch.env()).unwrap();
-        assert_eq!(report.hooks_installed.len(), 9);
+        assert_eq!(report.hooks_installed.len(), 8);
         let settings = read_settings(&scratch.settings()).unwrap();
-        assert_eq!(detect_our_hooks(&settings).len(), 9);
+        assert_eq!(detect_our_hooks(&settings).len(), 8);
+        assert!(detect_our_hooks(&settings).iter().all(|(_, _, ok)| *ok));
+    }
+
+    /// What older versions wrote: failures under the event for tools that worked,
+    /// and a hook that there is no more.
+    #[test]
+    fn install_brings_the_entries_of_older_versions_up_to_date() {
+        let scratch = Scratch::new("older");
+        scratch.write_settings(
+            r#"{"hooks": {"PostToolUse": [
+                {"matcher": "Bash", "hooks": [{"type": "command", "command": "stax-hooks run staxtrace-post-tool-use"}]},
+                {"matcher": "Bash", "hooks": [{"type": "command", "command": "stax-hooks run staxtrace-posttool-nudge"}]}
+            ]}}"#,
+        );
+        let (_, before) = &status(Some("project"), &scratch.env()).unwrap()[0];
+        assert_eq!(
+            before.stale,
+            ["staxtrace-post-tool-use", "staxtrace-posttool-nudge"]
+        );
+        install("project", false, false, true, &scratch.env()).unwrap();
+        let (_, after) = &status(Some("project"), &scratch.env()).unwrap()[0];
+        assert_eq!((after.hooks.len(), after.stale.len()), (8, 0));
+        let text = std::fs::read_to_string(scratch.settings()).unwrap();
+        assert!(!text.contains("\"PostToolUse\""), "{text}");
     }
 
     #[test]

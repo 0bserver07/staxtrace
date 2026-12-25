@@ -1,11 +1,12 @@
 //! `hooks/_repair.py` — canonicalise stale hook commands, change nothing else.
 //!
-//! A hook entry that references a moved venv (`/old/venv/bin/stackunderflow
-//! hooks run …`) or the legacy singular `hook run` spelling still *parses* as
-//! ours, so `repair` rewrites exactly that `command` string to the portable
-//! form and leaves every byte around it. No hooks added, none removed, every
-//! non-StackUnderflow entry untouched, a per-file backup before any mutation,
-//! and `--dry-run` reports without writing.
+//! A hook entry that names a program somewhere else (`/old/bin/stax-hooks run …`)
+//! or an older spelling still *parses* as ours, so `repair` rewrites exactly that
+//! `command` string to the portable form and leaves every byte around it. An
+//! entry of ours under the wrong event moves to the right one, and one for a hook
+//! that there is no more goes. No hooks added, every entry of another tool
+//! untouched, a per-file backup before any mutation, and `--dry-run` reports
+//! without writing.
 //!
 //! # The `$HOME` walk
 //!
@@ -114,9 +115,9 @@ pub struct RepairedCommand {
     pub file: String,
     /// The hook id the command names.
     pub hook_id: String,
-    /// What it said.
+    /// The command, or `event: command` for one under the wrong event.
     pub old: String,
-    /// What it says now.
+    /// The same as it is now, or that it was removed.
     pub new: String,
 }
 
@@ -182,67 +183,85 @@ pub fn scan_settings_files(root: &Path, max_depth: usize) -> (Vec<PathBuf>, usiz
     (found, pruned)
 }
 
-/// `_repaired_command(command)` — `(hook_id, canonical)` when it is stale.
-#[must_use]
-pub fn repaired_command(command: &str) -> Option<(String, String)> {
-    let (hook_id, capture_content) = templates::parse_hook_command(command)?;
-    let canonical = templates::canonical_command(&hook_id, capture_content);
-    // `command.strip() == canon` — Python strips before comparing, so a command
-    // that is canonical but for surrounding whitespace is NOT rewritten.
-    if command.trim() == canonical {
-        return None;
-    }
-    Some((hook_id, canonical))
-}
-
-/// `_repair_settings_obj(settings)` — `(new_settings, changes)`.
+/// `_repair_settings_obj(settings)` — `(new_settings, changes)`, a change being
+/// the hook, what there was and what there is.
 #[must_use]
 pub fn repair_settings_obj(settings: &Value) -> (Value, Vec<(String, String, String)>) {
     let mut new = settings.clone();
     let mut changes: Vec<(String, String, String)> = Vec::new();
-    let Value::Object(root) = &mut new else {
+    let Some(Value::Object(events)) = get_mut(&mut new, "hooks") else {
         return (new, changes);
     };
-    let Some((_, Value::Object(events))) = root.iter_mut().find(|(name, _)| name == "hooks") else {
-        return (new, changes);
-    };
-    for (_event, groups) in events.iter_mut() {
+
+    let mut moved: Vec<(&'static str, Value)> = Vec::new();
+    for (event, groups) in events.iter_mut() {
         let Value::Array(groups) = groups else {
             continue;
         };
-        for group in groups.iter_mut() {
-            let Value::Object(group_entries) = group else {
-                continue;
+        groups.retain_mut(|group| {
+            let Some(Value::Array(entries)) = get_mut(group, "hooks") else {
+                return true;
             };
-            let Some((_, Value::Array(entries))) =
-                group_entries.iter_mut().find(|(name, _)| name == "hooks")
-            else {
-                continue;
-            };
-            for entry in entries.iter_mut() {
-                if !matches!(entry, Value::Object(_)) {
-                    continue;
+            let some = !entries.is_empty();
+            entries.retain_mut(|entry| {
+                let Some((hook_id, capture_content)) = entry_is_ours(entry) else {
+                    return true;
+                };
+                let Some(Value::Str(command)) = get_mut(entry, "command") else {
+                    return true;
+                };
+                if templates::is_canonical(event, command) {
+                    return true;
                 }
-                if entry_is_ours(entry).is_none() {
-                    continue;
+                let old = command.clone();
+                let fixed = templates::canonical_command(&hook_id, capture_content);
+                match templates::group_of(&hook_id, capture_content) {
+                    Some((right, _)) if right == event => {
+                        command.clone_from(&fixed);
+                        changes.push((hook_id, old, fixed));
+                        true
+                    }
+                    Some((right, group)) => {
+                        moved.push((right, group));
+                        let (old, new) = (format!("{event}: {old}"), format!("{right}: {fixed}"));
+                        changes.push((hook_id, old, new));
+                        false
+                    }
+                    None => {
+                        changes.push((hook_id, old, "removed, there is no such hook now".into()));
+                        false
+                    }
                 }
-                let Value::Object(fields) = entry else {
-                    continue;
-                };
-                let Some((_, Value::Str(command))) =
-                    fields.iter_mut().find(|(name, _)| name == "command")
-                else {
-                    continue;
-                };
-                let Some((hook_id, fixed)) = repaired_command(command) else {
-                    continue;
-                };
-                changes.push((hook_id, command.clone(), fixed.clone()));
-                *command = fixed;
-            }
+            });
+            !(some && entries.is_empty())
+        });
+    }
+
+    for (event, group) in moved {
+        match events.iter_mut().find(|(name, _)| name == event) {
+            Some((_, Value::Array(groups))) if groups.contains(&group) => {}
+            Some((_, Value::Array(groups))) => groups.push(group),
+            // Not a list, so not ours to change. `install` says so.
+            Some(_) => return (settings.clone(), Vec::new()),
+            None => events.push((event.to_string(), Value::Array(vec![group]))),
         }
     }
+    let had = |event: &str| match settings.get("hooks").and_then(|hooks| hooks.get(event)) {
+        Some(Value::Array(groups)) => !groups.is_empty(),
+        _ => false,
+    };
+    events.retain(|(event, groups)| {
+        !(matches!(groups, Value::Array(groups) if groups.is_empty()) && had(event))
+    });
     (new, changes)
+}
+
+fn get_mut<'a>(value: &'a mut Value, key: &str) -> Option<&'a mut Value> {
+    let Value::Object(entries) = value else {
+        return None;
+    };
+    let (_, found) = entries.iter_mut().find(|(name, _)| name == key)?;
+    Some(found)
 }
 
 /// `_repair_one_file(path, dry_run=…)`.
@@ -323,6 +342,7 @@ pub fn repair(scope: &str, dry_run: bool, env: &Env) -> Result<RepairReport, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stax_core::queries::pyjson;
 
     struct Scratch(PathBuf);
 
@@ -376,6 +396,65 @@ mod tests {
         let text = std::fs::read_to_string(scratch.0.join(".claude/settings.json")).unwrap();
         assert!(text.contains("someone-elses-tool"), "{text}");
         assert!(!text.contains("/old/venv"), "{text}");
+    }
+
+    /// Claude Code runs `PostToolUse` after a tool that worked, so there the hook
+    /// for failures never had one to record.
+    #[test]
+    fn an_entry_under_the_wrong_event_moves_and_a_retired_one_goes() {
+        let scratch = Scratch::new("moves");
+        let path = scratch.write(
+            ".claude/settings.json",
+            r#"{"model": "opus", "hooks": {
+                "PostToolUse": [
+                    {"matcher": "Bash", "hooks": [{"type": "command", "command": "/old/bin/stax-hooks run stackunderflow-post-tool-use --capture-content"}]},
+                    {"matcher": "Bash", "hooks": [{"type": "command", "command": "stax-hooks run staxtrace-posttool-nudge"}]}
+                ],
+                "Stop": [{"hooks": [{"type": "command", "command": "someone-elses-tool"}]}, {"hooks": []}]
+            }}"#,
+        );
+        let report = repair("project", false, &scratch.env()).unwrap();
+        let said: Vec<(&str, &str)> = report
+            .repaired
+            .iter()
+            .map(|it| (it.old.as_str(), it.new.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (
+                    "PostToolUse: /old/bin/stax-hooks run stackunderflow-post-tool-use --capture-content",
+                    "PostToolUseFailure: stax-hooks run staxtrace-post-tool-use --capture-content",
+                ),
+                (
+                    "stax-hooks run staxtrace-posttool-nudge",
+                    "removed, there is no such hook now",
+                ),
+            ]
+        );
+        assert_eq!(
+            pyjson::dumps_default(&read_settings(&path).unwrap()),
+            concat!(
+                r#"{"model": "opus", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "someone-elses-tool"}]}, {"hooks": []}], "#,
+                r#""PostToolUseFailure": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "stax-hooks run staxtrace-post-tool-use --capture-content"}]}]}}"#
+            )
+        );
+        let again = repair("project", false, &scratch.env()).unwrap();
+        assert!(again.repaired.is_empty() && again.backups.is_empty());
+    }
+
+    #[test]
+    fn an_entry_that_is_already_there_is_not_doubled() {
+        let settings = pyjson::loads(
+            r#"{"hooks": {
+                "PostToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "stax-hooks run staxtrace-post-tool-use"}]}],
+                "PostToolUseFailure": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "stax-hooks run staxtrace-post-tool-use"}]}]
+            }}"#,
+        )
+        .unwrap();
+        let (new, changes) = repair_settings_obj(&settings);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(crate::install::detect_our_hooks(&new).len(), 1);
     }
 
     #[test]

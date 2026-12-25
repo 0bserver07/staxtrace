@@ -417,7 +417,7 @@ mod tests {
         // must push, not truncate.
         assert!(
             text.contains(
-                "  proactive_types                     command-cluster,file-risk  [default]\n"
+                "  proactive_types                     failed-command,file-risk  [default]\n"
             ),
             "{text}"
         );

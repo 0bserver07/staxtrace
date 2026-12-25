@@ -13,9 +13,9 @@
 //!
 //! `get_all` is `{k: self.get(k) for k in self._keys()}` and `_keys()` is
 //! `[k for k, v in cls.__dict__.items() if isinstance(v, _Opt)]` — **class body
-//! order**, which since 3.7 is insertion order. So `GET /api/cfg` emits its 22
+//! order**, which since 3.7 is insertion order. So `GET /api/cfg` emits its 21
 //! settings in the order they are written in `settings.py`, `port` first and
-//! `proactive_dismiss_suppress_after` last, and that order is part of the byte
+//! `proactive_cooldown_hours` last, and that order is part of the byte
 //! contract. [`SETTINGS`] is that class body, transcribed, and a test pins it
 //! against the source file rather than against a copy of itself.
 //!
@@ -27,7 +27,7 @@
 //!   answers, and `_cast` swallows the `ValueError` into `self.default`. The
 //!   file leg is never reached. `state.rs` already records this for its three
 //!   settings; here it applies to all fourteen with an env name.
-//! * **`env=None` means the setting is file-only.** Nine of the 22 have no env
+//! * **`env=None` means the setting is file-only.** Eight of the 21 have no env
 //!   var at all (the dict/list/None-typed ones), and reading `MODEL_ALIASES`
 //!   from the environment would be an invention.
 //! * **A persisted value of the wrong shape falls back to a *copy* of the
@@ -125,7 +125,7 @@ struct Opt {
 }
 
 /// `class Settings`'s body, in order. See the module docs for why order matters.
-const SETTINGS: [Opt; 22] = [
+const SETTINGS: [Opt; 21] = [
     opt("port", Some("PORT"), Shape::Int),
     opt("host", Some("HOST"), Shape::Str),
     opt("auto_browser", Some("AUTO_BROWSER"), Shape::Bool),
@@ -183,7 +183,6 @@ const SETTINGS: [Opt; 22] = [
         Some("STAXTRACE_PROACTIVE_COOLDOWN_HOURS"),
         Shape::Int,
     ),
-    opt("proactive_dismiss_suppress_after", None, Shape::Int),
 ];
 
 const fn opt(key: &'static str, env: Option<&'static str>, shape: Shape) -> Opt {
@@ -207,8 +206,8 @@ fn default_for(key: &str) -> Value {
         "discovery_budget_tokens" => Value::from(2000),
         "discovery_rank_weights" => Value::from("0.5,0.2,0.3"),
         "proactive_enabled" => Value::Bool(false),
-        "proactive_types" => Value::from("command-cluster,file-risk"),
-        "proactive_max_per_session" | "proactive_dismiss_suppress_after" => Value::from(3),
+        "proactive_types" => Value::from("failed-command,file-risk"),
+        "proactive_max_per_session" => Value::from(3),
         "proactive_cooldown_hours" => Value::from(24),
         // `plan_name`, `plan_monthly_usd`, `budget_monthly_usd`,
         // `budget_daily_usd`.
@@ -564,7 +563,7 @@ mod tests {
             .iter()
             .map(|setting| setting.key.to_owned())
             .collect();
-        assert_eq!(ported.len(), 22);
+        assert_eq!(ported.len(), 21);
         if declared.is_empty() {
             eprintln!("SKIP settings cross-check — python reference absent (python-legacy)");
             return;

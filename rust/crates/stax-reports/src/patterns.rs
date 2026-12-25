@@ -136,7 +136,7 @@ const SUBCOMMAND_HEADS: [&str; 23] = [
     "pip3",
     "pnpm",
     "poetry",
-    "stackunderflow",
+    "stax",
     "terraform",
     "uv",
     "yarn",
@@ -215,15 +215,6 @@ impl Instant {
     #[must_use]
     pub const fn from_epoch(epoch_s: i64, micro: i64) -> Self {
         Self { epoch_s, micro }
-    }
-
-    /// Microseconds since the epoch — the comparison basis
-    /// `routes/patterns.rs` needs for `_prune_state`'s cooldown expiry.
-    #[must_use]
-    pub const fn epoch_micros(self) -> i64 {
-        self.epoch_s
-            .saturating_mul(1_000_000)
-            .saturating_add(self.micro)
     }
 
     /// `self - timedelta(days=n)` — the microseconds are carried, not zeroed.
@@ -513,10 +504,15 @@ fn collapse_ws(line: &str) -> String {
     out
 }
 
+/// The line that stands for an error. The error of every failed shell command
+/// starts with `Exit code 1`, which says nothing about it.
+fn telling_line(text: &str) -> String {
+    stax_core::failure::reason(text).unwrap_or_else(|| first_meaningful_line(text).to_owned())
+}
+
 /// `_normalise_signature` — collapse an error body into a stable cross-session key.
 fn normalise_signature(text: &str) -> String {
-    let line = first_meaningful_line(text);
-    let line = sub_paths(line);
+    let line = sub_paths(&telling_line(text));
     let line = sub_hex(&line);
     let line = sub_nums(&line);
     let line = collapse_ws(&line);
@@ -1159,7 +1155,7 @@ fn extract_error_events(conn: &Connection, rows: &[ErrorRow]) -> Vec<ErrorEvent>
                 epoch,
                 category: categorise(&text),
                 signature: normalise_signature(&text),
-                example: py_char_prefix(first_meaningful_line(&text), 200).to_owned(),
+                example: py_char_prefix(&telling_line(&text), 200).to_owned(),
                 tool_name,
                 file_path,
                 command,
@@ -2107,6 +2103,11 @@ mod tests {
             normalise_signature("\n\n  boom happened  \ntrailing"),
             "boom happened"
         );
+        assert_eq!(
+            normalise_signature("Exit code 101\n  Compiling x\nerror: no field `a`"),
+            "error: no field `a`"
+        );
+        assert_eq!(normalise_signature("Exit code 1"), "Exit code <n>");
         assert_eq!(normalise_signature("   \n  "), "<empty error body>");
         assert_eq!(normalise_signature(""), "<empty error body>");
         // The 160-cap is by code point.

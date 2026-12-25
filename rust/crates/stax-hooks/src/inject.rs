@@ -423,6 +423,7 @@ mod tests {
             weights: (0.5, 0.2, 0.3),
             now_micros: 1_785_456_000_000_000,
             cwd: PathBuf::from("/home/u/proj"),
+            project_dir: None,
             config: None,
             proactive_disabled: None,
             recall_timeout: None,

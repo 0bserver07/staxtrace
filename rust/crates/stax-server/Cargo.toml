@@ -48,6 +48,8 @@ stax-core = { workspace = true }
 # transitive dependency of `stax-etl`. The workspace `Cargo.toml` is untouched.
 stax-adapters = { path = "../stax-adapters" }
 stax-etl = { path = "../stax-etl" }
+# What the user dismissed in the dashboard is for the hooks to know.
+stax-hooks = { path = "../stax-hooks" }
 stax-memory = { path = "../stax-memory" }
 # WAVE 8 TRANCHE 3 — the report layer this crate used to own. It moved out so
 # `stax-cli` could stop depending on THIS crate (and, transitively, on axum and

@@ -16,9 +16,8 @@
 //! Everything above the service call is ingest's, and all of it is here: the
 //! `auto_reindex_on_ingest` gate, the empty-slug short-circuit, the slug →
 //! project-ids grouping with its **concatenate-before-indexing** rule, the
-//! per-service fence, the `deps.is_reindexing` flag with save/restore, and the
-//! proactive signal-cache step. What is *not* here is a single line of index
-//! building — [`ReindexSink`] is the seam, and this build registers no
+//! per-service fence, and the `deps.is_reindexing` flag with save/restore. What
+//! is *not* here is a single line of index building — [`ReindexSink`] is the seam, and this build registers no
 //! implementations, so [`auto_reindex_touched`] walks its full shape and calls
 //! nobody. That is the same thing Python does on a machine where
 //! `deps.search_service` is `None`, which is every machine before the server
@@ -83,19 +82,6 @@ pub trait ReindexSink {
     fn index_project(&self, slug: &str, project_ids: &[i64], conn: &Connection) -> Result<()>;
 }
 
-/// The proactive signal cache (`hooks/proactive.refresh_signal_cache`).
-///
-/// Spec 27 / #97: precompute the O(1) command/file signal snapshot the pre-tool
-/// hook reads, so the hook never runs a live pattern scan. Self-gates on
-/// `proactive_enabled` and swallows its own errors — additive, never blocks
-/// ingest. `hooks/proactive.py` is a wave-8 item (`stax-hooks`), so this is a
-/// seam too.
-pub trait ProactiveCache {
-    /// # Errors
-    /// Anything; the caller swallows it at debug level, as Python does.
-    fn refresh_signal_cache(&self, conn: &Connection, slugs: &[String]) -> Result<()>;
-}
-
 /// Everything `auto_reindex_touched` reads off `deps`, injected.
 ///
 /// Finding 5 is law for the whole campaign: `std::env::set_var` is `unsafe`
@@ -108,12 +94,10 @@ pub struct ReindexConfig<'a> {
     pub enabled: bool,
     /// The registered services, in Python's fixed order: search, qa, tags.
     pub sinks: &'a [&'a dyn ReindexSink],
-    /// The proactive signal cache, when the hooks layer is present.
-    pub proactive: Option<&'a dyn ProactiveCache>,
 }
 
 impl Default for ReindexConfig<'_> {
-    /// What this build actually runs: gate on, no sinks, no proactive cache.
+    /// What this build actually runs: gate on, no sinks.
     ///
     /// The gate is `true` rather than `false` so the *shape* of a real pass is
     /// exercised — the grouping query runs, the flag moves — and the only reason
@@ -122,7 +106,6 @@ impl Default for ReindexConfig<'_> {
         Self {
             enabled: true,
             sinks: &[],
-            proactive: None,
         }
     }
 }
@@ -203,13 +186,6 @@ fn run_reindex(
     }
     IS_REINDEXING.store(prior, Ordering::SeqCst);
 
-    if let Some(proactive) = config.proactive
-        && let Err(err) = proactive.refresh_signal_cache(conn, slugs)
-    {
-        report
-            .notes
-            .push(format!("proactive signal-cache refresh skipped: {err}"));
-    }
     Ok(report)
 }
 
@@ -291,7 +267,6 @@ mod tests {
         let config = ReindexConfig {
             enabled: true,
             sinks: &sinks,
-            proactive: None,
         };
         let report = auto_reindex_touched(&conn, &["-a-repo".to_string()], &config).unwrap();
         let calls = sink.calls.borrow();
@@ -315,7 +290,6 @@ mod tests {
             &ReindexConfig {
                 enabled: false,
                 sinks: &sinks,
-                proactive: None,
             },
         )
         .unwrap();
@@ -337,7 +311,6 @@ mod tests {
             &ReindexConfig {
                 enabled: true,
                 sinks: &sinks,
-                proactive: None,
             },
         )
         .unwrap();
@@ -418,7 +391,6 @@ mod tests {
             &ReindexConfig {
                 enabled: true,
                 sinks: &sinks,
-                proactive: None,
             },
         )
         .unwrap();
@@ -431,6 +403,5 @@ mod tests {
         let config = ReindexConfig::default();
         assert!(config.enabled, "the shape runs…");
         assert!(config.sinks.is_empty(), "…and indexes nothing until wave 6");
-        assert!(config.proactive.is_none());
     }
 }

@@ -165,7 +165,7 @@ pub const SPECS: &[Spec] = &[
     spec(
         "proactive_types",
         Some("STAXTRACE_PROACTIVE_TYPES"),
-        Default::Str("command-cluster,file-risk"),
+        Default::Str("failed-command,file-risk"),
     ),
     spec(
         "proactive_max_per_session",
@@ -177,7 +177,6 @@ pub const SPECS: &[Spec] = &[
         Some("STAXTRACE_PROACTIVE_COOLDOWN_HOURS"),
         Default::Int(24),
     ),
-    spec("proactive_dismiss_suppress_after", None, Default::Int(3)),
 ];
 
 const fn spec(key: &'static str, env: Option<&'static str>, default: Default) -> Spec {
@@ -515,8 +514,8 @@ mod tests {
     fn the_declaration_order_is_the_json_order() {
         let keys: Vec<&str> = SPECS.iter().map(|spec| spec.key).collect();
         assert_eq!(keys.first(), Some(&"port"));
-        assert_eq!(keys.last(), Some(&"proactive_dismiss_suppress_after"));
-        assert_eq!(keys.len(), 22);
+        assert_eq!(keys.last(), Some(&"proactive_cooldown_hours"));
+        assert_eq!(keys.len(), 21);
         // …and it is NOT sorted — the text view sorts, the JSON view does not.
         let mut sorted = keys.clone();
         sorted.sort_unstable();

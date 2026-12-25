@@ -1,37 +1,16 @@
-//! `hooks/proactive.py` — nudge governance, the command-cluster nudge, and the
-//! error-signature nudge.
+//! Which reminders are worth saying.
 //!
-//! Where [`crate::recall`] decides *what* the store knows about the thing a tool
-//! is about to touch, this module decides *whether that is worth saying* — the
-//! anti-annoyance contract. It is the single deterministic gate for every
-//! proactive/recall nudge: per-type allowlist, relevance floor, per-session
-//! dedupe by `sha1(type:target_key:signal_bucket)`, a global per-session cap, a
-//! cross-session cooldown, and dismiss-driven adaptive quieting.
+//! Switched off, which is the default, [`recall`](crate::recall) warns about a
+//! file each time it is about to change. With `proactive_enabled` its warnings
+//! are counted ([`admit`]): at most `proactive_max_per_session` in a session,
+//! none twice there, and none again within `proactive_cooldown_hours`. There is
+//! one more kind then, [`failed_before`]: the very command the agent is about to
+//! run failed the last time, in another session.
 //!
-//! Invariants reproduced exactly:
+//! What the user dismissed in the dashboard stays away in either case.
 //!
-//! * **Opt-in, off by default.** `proactive_enabled` is false, so [`mode`]
-//!   returns [`Mode::Passthrough`] and the module is inert: `recall` keeps its
-//!   shipped ungoverned behavior and **no state file is written**. The env
-//!   kill-switch `STACKUNDERFLOW_PROACTIVE_DISABLED=1` ([`Mode::Off`]) silences
-//!   everything and wins over the setting.
-//! * **Never blocks, never raises.** Nothing here returns a deny/ask decision —
-//!   only advisory `additionalContext`. Any error, missing/corrupt state or lock
-//!   contention degrades to *silent*, never to spam.
-//! * **Fast + local.** No LLM, no network, and — the load-bearing one —
-//!   **never `store.db`**. Governance state and the signal cache are two small
-//!   JSON files in the app dir, precisely so a hook cannot contend with the
-//!   ingest writer on the hot path. That is the one place the reference is
-//!   careful about hook-path writes, and this port keeps it.
-//!
-//! ## The dedupe key is a wire format
-//!
-//! `Signal::fingerprint` is `sha1(f"{type}:{target_key}:{bucket}")` and the
-//! *dashboard* recomputes it (`POST /api/patterns/dismiss`) to mute a specific
-//! nudge. It is therefore a cross-process, cross-implementation contract: a
-//! different digest silently un-mutes everything a user has dismissed. SHA-1 is
-//! implemented here rather than pulled in as a dependency — 60 lines against a
-//! crate that would join the shared lock for one call site.
+//! All of it is one small JSON file next to the store, so a hook never waits for
+//! the store. When the file cannot be read or locked, nothing is said.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -40,57 +19,53 @@ use stax_core::queries::pyjson::Value;
 use stax_core::queries::{pyjson, pytime};
 
 use crate::env::{HookEnv, NON_STRING_TYPES};
-use crate::inject;
-use crate::patterns;
 use crate::pystr;
 use crate::recall::Recall;
-use crate::templates;
 
 // ── filenames / knobs ───────────────────────────────────────────────────────
 
 const STATE_FILENAME: &str = "proactive_state.json";
-const SIGNAL_FILENAME: &str = "proactive_signals.json";
 const LOCK_SUFFIX: &str = ".lock";
 
-/// The nudge type ids this module understands (mirrors `proactive_types`).
-pub const TYPE_COMMAND_CLUSTER: &str = "command-cluster";
-/// See [`TYPE_COMMAND_CLUSTER`].
+/// The command that is about to run failed the last time.
+pub const TYPE_FAILED_COMMAND: &str = "failed-command";
+/// The file that is about to change went wrong before.
 pub const TYPE_FILE_RISK: &str = "file-risk";
-/// See [`TYPE_COMMAND_CLUSTER`].
-pub const TYPE_ERROR_SIGNATURE: &str = "error-signature";
-const KNOWN_TYPES: [&str; 3] = [TYPE_COMMAND_CLUSTER, TYPE_FILE_RISK, TYPE_ERROR_SIGNATURE];
+/// Every kind of reminder, by the name `proactive_types` has for it.
+pub const TYPES: [&str; 2] = [TYPE_FAILED_COMMAND, TYPE_FILE_RISK];
 
-/// Relevance floor: a cluster's last failure must be at most this many days old.
-const RECENT_DAYS: i64 = 90;
-/// Error-signature floor: recurred in at least this many DISTINCT sessions.
-const MIN_RECURRENCE_SESSIONS: i64 = 2;
+/// The reminder about commands had this name before, so it can be in a config.
+const OLD_FAILED_COMMAND: &str = "command-cluster";
+
+/// How long a failed command is remembered.
+const FAILED_DAYS: i64 = 30;
 
 const MAX_SESSIONS: usize = 256;
 const MAX_COOLDOWNS: usize = 1024;
 const MAX_FEEDBACK: usize = 1024;
+const MAX_FAILED: usize = 512;
 
 const LOCK_TIMEOUT_S: f64 = 1.0;
 const LOCK_SPIN_S: f64 = 0.01;
 const LOCK_STALE_S: f64 = 10.0;
 
-const CMD_MAX_CHARS: usize = 600;
-const SIG_MAX_CHARS: usize = 600;
+/// The most characters of the line that says why a command failed.
+const WHY_CHARS: usize = 200;
 
 // ── mode ────────────────────────────────────────────────────────────────────
 
 /// `off` (kill-switch) · `passthrough` (disabled, the default) · `governed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Kill-switch set — silence every pre-tool nudge.
+    /// Kill-switch set: nothing is said before a tool runs.
     Off,
-    /// Proactive disabled: `recall` keeps its shipped ungoverned behavior, no
-    /// new nudge types, **no state writes**.
+    /// The default: `recall` warns every time, and nothing is written.
     Passthrough,
-    /// Opt-in on: governance and the command-cluster nudge are live.
+    /// Switched on: reminders are counted, and failed commands remembered.
     Governed,
 }
 
-/// `proactive._kill_switch` — true when the hard env kill-switch is set.
+/// Whether `$STAXTRACE_PROACTIVE_DISABLED` switches everything off.
 #[must_use]
 pub fn kill_switch(raw: Option<&str>) -> bool {
     matches!(
@@ -99,38 +74,29 @@ pub fn kill_switch(raw: Option<&str>) -> bool {
     )
 }
 
-/// `proactive.mode` — the current surfacing mode.
+/// The current [`Mode`].
 #[must_use]
 pub fn mode(env: &HookEnv) -> Mode {
-    if kill_switch(env.proactive_disabled.as_deref()) {
-        return Mode::Off;
-    }
-    if env.proactive.enabled {
-        Mode::Governed
-    } else {
-        Mode::Passthrough
-    }
+    Policy::from_settings(env).mode()
 }
 
-/// `proactive.Policy` — resolved governance config for one decision.
+/// The settings for one decision.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Policy {
     /// `proactive_enabled`.
     pub enabled: bool,
     /// The env kill-switch.
     pub kill_switch: bool,
-    /// The parsed `proactive_types` allowlist.
+    /// The kinds of `proactive_types`.
     pub types: Vec<String>,
     /// `proactive_max_per_session`.
     pub max_per_session: i64,
     /// `proactive_cooldown_hours`.
     pub cooldown_hours: f64,
-    /// `proactive_dismiss_suppress_after`.
-    pub dismiss_suppress_after: i64,
 }
 
 impl Policy {
-    /// `Policy.from_settings`.
+    /// The settings of this fire.
     #[must_use]
     pub fn from_settings(env: &HookEnv) -> Self {
         Self {
@@ -139,11 +105,10 @@ impl Policy {
             types: parse_types(&env.proactive.types),
             max_per_session: env.proactive.max_per_session,
             cooldown_hours: env.proactive.cooldown_hours,
-            dismiss_suppress_after: env.proactive.dismiss_suppress_after,
         }
     }
 
-    /// `Policy.mode`.
+    /// See [`Mode`].
     #[must_use]
     pub fn mode(&self) -> Mode {
         if self.kill_switch {
@@ -154,63 +119,67 @@ impl Policy {
             Mode::Passthrough
         }
     }
+
+    /// Whether reminders of this kind are said at all.
+    fn has(&self, kind: &str) -> bool {
+        self.mode() == Mode::Governed && self.types.iter().any(|known| known == kind)
+    }
 }
 
-/// `proactive._parse_types` — parse the allowlist leniently into known type ids.
-///
-/// The intersection with the known set is what makes the DEFAULT
-/// (`"command-cluster,file-risk"`) exclude `error-signature`: the Phase-2 nudge
-/// stays off even in governed mode until a user names it.
+/// The kinds in a `proactive_types`. What is not one is left out.
 #[must_use]
 pub fn parse_types(raw: &str) -> Vec<String> {
     if raw == NON_STRING_TYPES {
-        // `isinstance(raw, str)` failed in the reference → the FULL known set.
-        return KNOWN_TYPES.iter().map(|t| (*t).to_string()).collect();
+        return TYPES.iter().map(|kind| (*kind).to_string()).collect();
     }
     let mut out: Vec<String> = Vec::new();
     for part in raw.split(',') {
-        let part = part.trim().to_lowercase();
-        if part.is_empty() || !KNOWN_TYPES.contains(&part.as_str()) || out.contains(&part) {
-            continue;
+        let mut part = part.trim().to_lowercase();
+        if part == OLD_FAILED_COMMAND {
+            part = TYPE_FAILED_COMMAND.to_string();
         }
-        out.push(part);
+        if TYPES.contains(&part.as_str()) && !out.contains(&part) {
+            out.push(part);
+        }
     }
     out
 }
 
-// ── the signal ──────────────────────────────────────────────────────────────
+// ── one reminder ────────────────────────────────────────────────────────────
 
-/// `proactive.Signal` — one would-be nudge, reduced to what governance needs.
+/// A reminder that could be said, reduced to what the decision needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Signal {
-    /// The nudge type id.
+    /// One of [`TYPES`].
     pub kind: String,
-    /// The cluster key / path / signature this nudge is about.
+    /// The path or command it is about.
     pub target_key: String,
-    /// The Claude Code session id, `""` when absent.
+    /// The Claude Code session, `""` when there is none.
     pub session_id: String,
-    /// The two salient counts whose coarse bucket forms half the fingerprint.
+    /// The two counts that say how bad it is.
     pub counts: (i64, i64),
-    /// The type-specific relevance-floor result.
+    /// Whether there is anything to warn about.
     pub eligible: bool,
 }
 
 impl Signal {
-    /// `Signal.bucket` — `"{coarse(a)}.{coarse(b)}"`.
-    #[must_use]
-    pub fn bucket(&self) -> String {
-        format!("{}.{}", coarse(self.counts.0), coarse(self.counts.1))
-    }
-
-    /// `Signal.fingerprint` — `sha1(f"{type}:{target_key}:{bucket}")`, hex.
+    /// What makes it the same reminder: kind, target and roughly how bad it is.
+    /// A file that got much worse is worth another word.
     #[must_use]
     pub fn fingerprint(&self) -> String {
-        let raw = format!("{}:{}:{}", self.kind, self.target_key, self.bucket());
+        let (a, b) = self.counts;
+        let raw = format!(
+            "{}:{}:{}.{}",
+            self.kind,
+            self.target_key,
+            coarse(a),
+            coarse(b)
+        );
         sha1_hex(raw.as_bytes())
     }
 }
 
-/// `proactive.make_signal`.
+/// A [`Signal`] from its parts.
 #[must_use]
 pub fn make_signal(
     kind: &str,
@@ -228,148 +197,72 @@ pub fn make_signal(
     }
 }
 
-/// `proactive._coarse` — a monotonic tier: 0, 1, {2-4}, {5-9}, {10-49}, {50+}.
-///
-/// A materially worse situation crosses into a higher bucket and so re-arms an
-/// already-fired nudge; a slightly worse one does not.
+/// 0, 1, 2-4, 5-9, 10-49 and 50 or more, as a number from 0 to 5.
 #[must_use]
 pub fn coarse(n: i64) -> i64 {
-    let n = n.max(0);
-    if n <= 1 {
-        n
-    } else if n <= 4 {
-        2
-    } else if n <= 9 {
-        3
-    } else if n <= 49 {
-        4
-    } else {
-        5
+    match n {
+        ..=0 => 0,
+        1 => 1,
+        2..=4 => 2,
+        5..=9 => 3,
+        10..=49 => 4,
+        _ => 5,
     }
 }
 
-// ── the gate (pure) ─────────────────────────────────────────────────────────
+// ── whether to say it ───────────────────────────────────────────────────────
 
-/// `proactive.should_surface` — the deterministic gate. Pure, no I/O.
-///
-/// An LLM decides nothing here. Order is cheapest-reject-first: mode → type
-/// allowlist → relevance floor → adaptive quieting → per-session dedupe →
-/// cooldown → frequency cap. Any doubt resolves to `false`.
+/// Whether to say it, by what was said before. Any doubt means no.
 #[must_use]
 pub fn should_surface(signal: &Signal, state: &Value, policy: &Policy, now_micros: i64) -> bool {
-    if policy.mode() != Mode::Governed {
+    if !policy.has(&signal.kind) || !signal.eligible {
         return false;
     }
-    if !policy.types.contains(&signal.kind) {
-        return false;
-    }
-    if !signal.eligible {
-        return false;
-    }
-
     let fingerprint = signal.fingerprint();
-    let feedback = object_at(state, "feedback");
-    let threshold = policy.dismiss_suppress_after;
-    if threshold > 0
-        && (dismissed(feedback, &signal.kind) >= threshold
-            || dismissed(feedback, &fingerprint) >= threshold)
-    {
-        return false; // adaptive quieting — the user keeps dismissing this
-    }
-
-    let sessions = object_at(state, "sessions");
-    let sess = sessions
-        .and_then(|sessions| sessions.get(&signal.session_id))
-        .filter(|value| matches!(value, Value::Object(_)));
-
+    let sess = state
+        .get("sessions")
+        .and_then(|sessions| sessions.get(&signal.session_id));
     if let Some(Value::Array(fired)) = sess.and_then(|sess| sess.get("fired"))
         && fired
             .iter()
             .any(|item| item.as_str() == Some(fingerprint.as_str()))
     {
-        return false; // per-session dedupe
+        return false; // said in this session
     }
-
-    if let Some(cooldowns) = object_at(state, "cooldowns")
-        && let Some(until) = cooldowns
-            .get(&fingerprint)
-            .and_then(Value::as_str)
-            .and_then(parse_iso_seconds)
-        && until > now_micros as f64 / 1_000_000.0
+    if let Some(until) = state
+        .get("cooldowns")
+        .and_then(|cooldowns| cooldowns.get(&fingerprint))
+        .and_then(Value::as_str)
+        .and_then(parse_iso_seconds)
+        && until > seconds(now_micros)
     {
-        return false; // cross-session cooldown
+        return false; // said a short while ago
     }
-
-    if int_at(sess, "count", 0) >= policy.max_per_session {
-        return false; // frequency cap
-    }
-    true
+    int_at(sess, "count", 0) < policy.max_per_session
 }
 
-fn object_at<'a>(state: &'a Value, key: &str) -> Option<&'a Value> {
-    state
-        .get(key)
-        .filter(|value| matches!(value, Value::Object(_)))
-}
-
-fn dismissed(feedback: Option<&Value>, key: &str) -> i64 {
-    let Some(entry) = feedback.and_then(|feedback| feedback.get(key)) else {
-        return 0;
-    };
-    if matches!(entry, Value::Object(_)) {
-        int_at(Some(entry), "dismissed", 0)
-    } else {
-        0
-    }
-}
-
-/// `proactive._as_int(value, default)` — `bool` is rejected before `int`.
-fn int_at(blob: Option<&Value>, key: &str, default: i64) -> i64 {
-    match blob.and_then(|blob| blob.get(key)) {
-        Some(Value::Bool(_)) | None => default,
-        Some(Value::Int(number)) => *number,
-        Some(Value::Float(number)) => *number as i64,
-        Some(Value::Str(text)) => text.trim().parse::<i64>().unwrap_or(default),
-        Some(_) => default,
-    }
-}
-
-// ── the gate (stateful) ─────────────────────────────────────────────────────
-
-/// `proactive.admit` — check [`should_surface`] and, on success, record the fire.
+/// [`should_surface`], and if so, a note that it was said.
 ///
-/// Returns true only when the nudge should be shown *and* the fire was recorded.
-/// Never fails: lock contention or a corrupt state file → `false` (silent),
-/// never a duplicate.
+/// `true` only when the note was written: with a lock that is held or a file that
+/// cannot be read, a reminder could come again and again.
 #[must_use]
 pub fn admit(signal: &Signal, env: &HookEnv) -> bool {
     let policy = Policy::from_settings(env);
-    if policy.mode() != Mode::Governed {
+    if !policy.has(&signal.kind) || !signal.eligible {
         return false;
     }
-    if !policy.types.contains(&signal.kind) || !signal.eligible {
+    let Some(mut state) = State::open(&env.app_dir) else {
         return false;
-    }
-    let path = state_path(env);
-    let Some(_guard) = FileLock::acquire(&path) else {
-        return false; // contended — fail to silence, never double-fire
     };
-    let Some(mut state) = read_state(&path) else {
-        return false; // corrupt state → fail to silence, never spam / raise
-    };
-    if !should_surface(signal, &state, &policy, env.now_micros) {
+    if !should_surface(signal, &state.value, &policy, env.now_micros) {
         return false;
     }
-    record_fire(&mut state, signal, &policy, env.now_micros);
-    write_json(&path, &state);
+    record_fire(&mut state.value, signal, &policy, env.now_micros);
+    state.write(env.now_micros);
     true
 }
 
-/// `proactive.admit_file_risk` — Phase 0: govern the shipped `recall.py`
-/// file-risk finding.
-///
-/// Fingerprinted on the primary (highest-risk) path with a bucket over the
-/// summed `failed`/`reverted`. Called by `recall` only in governed mode.
+/// [`admit`] for a warning about files, by the one with the most trouble.
 #[must_use]
 pub fn admit_file_risk(recalls: &[Recall], payload: &Value, env: &HookEnv) -> bool {
     let Some(primary) = recalls.first() else {
@@ -387,498 +280,287 @@ pub fn admit_file_risk(recalls: &[Recall], payload: &Value, env: &HookEnv) -> bo
     admit(&signal, env)
 }
 
-/// `proactive._record_fire` — mutate *state* to reflect that *signal* just fired.
 fn record_fire(state: &mut Value, signal: &Signal, policy: &Policy, now_micros: i64) {
     let fingerprint = signal.fingerprint();
-    let now_iso = pytime::isoformat_utc(now_micros);
 
-    {
-        let sessions = ensure_object(state, "sessions");
-        let sess = ensure_object(sessions, &signal.session_id);
-        if !matches!(sess.get("fired"), Some(Value::Array(_))) {
-            set(sess, "fired", Value::Array(Vec::new()));
-        }
-        let count = int_at(Some(sess), "count", 0);
-        if let Some(Value::Array(fired)) = get_mut(sess, "fired")
-            && !fired.iter().any(|item| item.as_str() == Some(&fingerprint))
-        {
-            fired.push(Value::Str(fingerprint.clone()));
-        }
-        set(sess, "count", Value::Int(count + 1));
-        set(sess, "ts", Value::Str(now_iso.clone()));
+    let sessions = ensure_object(state, "sessions");
+    let sess = ensure_object(sessions, &signal.session_id);
+    if !matches!(sess.get("fired"), Some(Value::Array(_))) {
+        set(sess, "fired", Value::Array(Vec::new()));
     }
+    if let Some(Value::Array(fired)) = get_mut(sess, "fired") {
+        fired.push(Value::Str(fingerprint.clone()));
+    }
+    let count = int_at(Some(sess), "count", 0);
+    set(sess, "count", Value::Int(count + 1));
+    set(sess, "ts", Value::Str(pytime::isoformat_utc(now_micros)));
 
     if policy.cooldown_hours > 0.0 {
-        let cooldowns = ensure_object(state, "cooldowns");
         let until = now_micros + (policy.cooldown_hours * 3_600.0 * 1_000_000.0).round() as i64;
         set(
-            cooldowns,
+            ensure_object(state, "cooldowns"),
             &fingerprint,
             Value::Str(pytime::isoformat_utc(until)),
         );
     }
-
-    {
-        let feedback = ensure_object(state, "feedback");
-        bump(feedback, &signal.kind, "shown");
-        bump(feedback, &fingerprint, "shown");
-    }
-
-    prune_state(state, now_micros);
 }
 
-/// `proactive.record_dismissal` — the Tier-2 dismiss primitive.
+// ── the command that failed the last time ───────────────────────────────────
+
+/// Remember that this command failed, and why, for whoever is about to run it
+/// next.
 ///
-/// *key* is either a nudge type id (mutes the whole kind) or a fingerprint
-/// (mutes that specific nudge). Writes only the governance JSON, never the store.
-pub fn record_dismissal(key: &str, env: &HookEnv) {
-    let path = state_path(env);
-    let Some(_guard) = FileLock::acquire(&path) else {
+/// The command itself is not kept, only a hash of it.
+pub fn note_failure(payload: &Value, why: Option<&str>, env: &HookEnv) {
+    if !Policy::from_settings(env).has(TYPE_FAILED_COMMAND) {
+        return;
+    }
+    let Some(key) = command_key(payload, env) else {
         return;
     };
-    // Dashboard side — a corrupt file is safe to reset here.
-    let mut state = read_state(&path).unwrap_or_else(|| Value::Object(Vec::new()));
-    let feedback = ensure_object(&mut state, "feedback");
-    bump(feedback, key, "dismissed");
-    prune_state(&mut state, env.now_micros);
-    write_json(&path, &state);
-}
-
-/// `proactive._bump`.
-fn bump(feedback: &mut Value, key: &str, field: &str) {
-    let entry = ensure_object_with(
-        feedback,
-        key,
-        vec![
-            ("shown".to_string(), Value::Int(0)),
-            ("dismissed".to_string(), Value::Int(0)),
-        ],
-    );
-    let current = int_at(Some(entry), field, 0);
-    set(entry, field, Value::Int(current + 1));
-}
-
-// ── the command-cluster nudge (Phase 1) ─────────────────────────────────────
-
-/// `proactive.command_cluster_block` — the advisory line for a pending Bash
-/// command in a known failure cluster, or `""`.
-///
-/// O(1): normalise the command head and look it up in the precomputed cache;
-/// apply the floor (`failure_count >= 2` and `session_count >= 2` and recent) and
-/// governance. Never runs a live `mine_patterns` scan.
-#[must_use]
-pub fn command_cluster_block(payload: &Value, env: &HookEnv) -> String {
-    if payload.get("tool_name").and_then(Value::as_str) != Some("Bash") {
-        return String::new();
+    let Some(mut state) = State::open(&env.app_dir) else {
+        return;
+    };
+    let mut note = vec![
+        (
+            "ts".to_string(),
+            Value::Str(pytime::isoformat_utc(env.now_micros)),
+        ),
+        (
+            "session".to_string(),
+            Value::Str(session_id(payload).unwrap_or("").to_string()),
+        ),
+    ];
+    if let Some(why) = why {
+        note.push(("why".to_string(), Value::Str(pystr::trim(why, WHY_CHARS))));
     }
-    let Some(tool_input @ Value::Object(_)) = payload.get("tool_input") else {
-        return String::new();
-    };
-    let Some(command) = tool_input
-        .get("command")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-    else {
-        return String::new();
-    };
-    let Some(slug) = inject::slug_from_cwd(payload.get("cwd"), env).filter(|s| !s.is_empty())
-    else {
-        return String::new();
-    };
-
-    // VERBATIM reuse — cluster-key parity.
-    let key = patterns::normalise_command(command);
-    let Some(cluster) = lookup_signal(&signal_path(env), &slug, "command_clusters", &key) else {
-        return String::new();
-    };
-
-    let failure_count = int_at(Some(&cluster), "failure_count", 0);
-    let session_count = int_at(Some(&cluster), "session_count", 0);
-    let eligible = failure_count >= 2
-        && session_count >= 2
-        && is_recent(
-            cluster.get("last_failure_ts").and_then(Value::as_str),
-            env.now_micros,
-        );
-    let signal = make_signal(
-        TYPE_COMMAND_CLUSTER,
+    set(
+        ensure_object(&mut state.value, "failed"),
         &key,
-        session_id(payload),
-        (failure_count, session_count),
-        eligible,
+        Value::Object(note),
     );
-    if !admit(&signal, env) {
-        return String::new();
-    }
-    render_command_cluster(&cluster, &key)
+    state.write(env.now_micros);
 }
 
-/// `proactive._render_command_cluster`.
-fn render_command_cluster(cluster: &Value, key: &str) -> String {
-    let command = match cluster.get("command").and_then(Value::as_str) {
-        Some(value) if !value.is_empty() => value,
-        // `command or key` — an empty string falls through to the key.
-        _ => key,
-    };
-    let session_count = int_at(Some(cluster), "session_count", 0);
-    let sess_word = if session_count == 1 {
-        "session"
-    } else {
-        "sessions"
-    };
-    let mut text = format!(
-        "[staxtrace memory] Heads-up before this Bash call: `{command}` has failed in \
-         {session_count} recent {sess_word} in this project"
-    );
-    if let Some(top) = top_category(cluster.get("categories")) {
-        text.push_str(&format!(" — mostly {top}"));
-    }
-    text.push('.');
-    if let Some(date) = cluster
-        .get("last_failure_ts")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-    {
-        text.push_str(&format!(" Last failure {}.", pystr::head(date, 10)));
-    }
-    pystr::clip(&text, CMD_MAX_CHARS)
-}
-
-/// `proactive._top_category` — `max(categories.items(), key=(count, name))`.
+/// The reminder that the very command about to run failed the last time, in
+/// another session; `""` when it did not.
 ///
-/// The tie-break on the *name* is why this is not just "the biggest": two
-/// categories with equal counts must resolve the same way on both sides or the
-/// rendered line differs.
-fn top_category(categories: Option<&Value>) -> Option<String> {
-    let Some(Value::Object(entries)) = categories else {
-        return None;
-    };
-    if entries.is_empty() {
-        return None;
-    }
-    entries
-        .iter()
-        .max_by(|(a_key, a_value), (b_key, b_value)| {
-            let a = int_of(a_value, 0);
-            let b = int_of(b_value, 0);
-            a.cmp(&b).then_with(|| a_key.cmp(b_key))
-        })
-        .map(|(key, _)| key.clone())
-}
-
-fn int_of(value: &Value, default: i64) -> i64 {
-    match value {
-        Value::Bool(_) => default,
-        Value::Int(number) => *number,
-        Value::Float(number) => *number as i64,
-        Value::Str(text) => text.trim().parse::<i64>().unwrap_or(default),
-        _ => default,
-    }
-}
-
-/// `proactive._lookup_signal` — an O(1) read of one entry from a cache family.
-fn lookup_signal(path: &Path, slug: &str, family: &str, key: &str) -> Option<Value> {
-    let cache = read_json(path);
-    let projects = cache
-        .get("projects")
-        .filter(|v| matches!(v, Value::Object(_)))?;
-    let entry = projects
-        .get(slug)
-        .filter(|v| matches!(v, Value::Object(_)))?;
-    let family_map = entry
-        .get(family)
-        .filter(|v| matches!(v, Value::Object(_)))?;
-    let hit = family_map.get(key)?;
-    matches!(hit, Value::Object(_)).then(|| hit.clone())
-}
-
-// ── the error-signature nudge (Phase 2, PostToolUse/Bash) ────────────────────
-
-/// `proactive.build_posttool_nudge` — the PostToolUse envelope, or `""`.
-///
-/// Only advisory `additionalContext` is ever produced: a PostToolUse hook cannot
-/// block the tool, which has already run. Inert unless proactive is in *governed*
-/// mode; the env kill-switch silences it.
+/// Looking a command up takes the note away: if it fails again there is a new
+/// one, and if it works there is nothing left to warn about.
 #[must_use]
-pub fn build_posttool_nudge(hook_id: &str, payload: &Value, env: &HookEnv) -> String {
-    let Some(event) = templates::hook_id_event(hook_id) else {
+pub fn failed_before(payload: &Value, env: &HookEnv) -> String {
+    let policy = Policy::from_settings(env);
+    if !policy.has(TYPE_FAILED_COMMAND) {
+        return String::new();
+    }
+    let Some(key) = command_key(payload, env) else {
         return String::new();
     };
-    if !templates::NUDGE_HOOK_IDS.contains(&hook_id) {
+    // As good as every command: nothing to say, so nothing to lock or write.
+    let noted = |state: &Value| state.get("failed").is_some_and(|f| f.get(&key).is_some());
+    if !read_state(&state_path(&env.app_dir)).is_some_and(|state| noted(&state)) {
         return String::new();
     }
-    if mode(env) != Mode::Governed {
-        return String::new(); // off (kill-switch) or passthrough (default)
-    }
-    let text = error_signature_block(payload, env);
-    if text.trim().is_empty() {
-        return String::new();
-    }
-    pyjson::dumps_default(&Value::Object(vec![(
-        "hookSpecificOutput".into(),
-        Value::Object(vec![
-            ("hookEventName".into(), Value::Str(event.to_string())),
-            ("additionalContext".into(), Value::Str(text)),
-        ]),
-    )]))
-}
-
-/// `proactive.error_signature_block` — the advisory line for a Bash error whose
-/// normalised signature recurs, or `""`.
-#[must_use]
-pub fn error_signature_block(payload: &Value, env: &HookEnv) -> String {
-    if payload.get("tool_name").and_then(Value::as_str) != Some("Bash") {
-        return String::new();
-    }
-    let body = error_body_from_response(payload);
-    if body.is_empty() {
-        return String::new(); // a clean result or no extractable error text
-    }
-    let Some(slug) = inject::slug_from_cwd(payload.get("cwd"), env).filter(|s| !s.is_empty())
-    else {
+    let Some(mut state) = State::open(&env.app_dir) else {
         return String::new();
     };
-
-    // VERBATIM reuse — signature-key parity.
-    let signature = patterns::normalise_signature(&body);
-    let Some(sig) = lookup_signal(&signal_path(env), &slug, "error_signatures", &signature) else {
+    let Some(note) = take(ensure_object(&mut state.value, "failed"), &key) else {
         return String::new();
     };
-
-    let session_count = int_at(Some(&sig), "session_count", 0);
-    let has_hints =
-        matches!(sig.get("resolution_hints"), Some(Value::Array(hints)) if !hints.is_empty());
-    let eligible = session_count >= MIN_RECURRENCE_SESSIONS && has_hints;
+    let session = session_id(payload).unwrap_or("");
+    let elsewhere = note.get("session").and_then(Value::as_str) != Some(session);
     let signal = make_signal(
-        TYPE_ERROR_SIGNATURE,
-        &signature,
-        session_id(payload),
-        (session_count, int_at(Some(&sig), "count", 0)),
-        eligible,
+        TYPE_FAILED_COMMAND,
+        &key,
+        Some(session),
+        (1, 0),
+        elsewhere && is_recent(&note, env.now_micros),
     );
-    if !admit(&signal, env) {
-        return String::new();
+    let say = should_surface(&signal, &state.value, &policy, env.now_micros);
+    if say {
+        record_fire(&mut state.value, &signal, &policy, env.now_micros);
     }
-    render_error_signature(&sig, &signature)
-}
-
-/// `proactive._render_error_signature`.
-fn render_error_signature(sig: &Value, signature: &str) -> String {
-    let session_count = int_at(Some(sig), "session_count", 0);
-    let sess_word = if session_count == 1 {
-        "session"
+    state.write(env.now_micros);
+    if say {
+        render_failed(&note)
     } else {
-        "sessions"
-    };
-    let shown = match sig.get("example").and_then(Value::as_str) {
-        Some(example) if !example.trim().is_empty() => example,
-        _ => signature,
-    };
-    let shown = pystr::trim(shown, 160);
+        String::new()
+    }
+}
+
+fn render_failed(note: &Value) -> String {
+    let day = note.get("ts").and_then(Value::as_str).unwrap_or("");
     let mut text = format!(
-        "[staxtrace memory] This error recurred in {session_count} {sess_word}: \"{shown}\"."
+        "[staxtrace memory] This command failed when it was last run, in another session on {}",
+        pystr::head(day, 10)
     );
-    if let Some(action) = top_hint_action(sig.get("resolution_hints")) {
-        text.push_str(&format!(
-            " The sessions that moved past it ran `{action}` next."
-        ));
+    match note.get("why").and_then(Value::as_str) {
+        Some(why) => text.push_str(&format!(": {why}")),
+        None => text.push('.'),
     }
-    pystr::clip(&text, SIG_MAX_CHARS)
+    text
 }
 
-/// `proactive._top_hint_action` — the cache preserves the miner's order, so the
-/// highest-count hint is simply the first.
-fn top_hint_action(hints: Option<&Value>) -> Option<String> {
-    let Some(Value::Array(hints)) = hints else {
-        return None;
-    };
-    let first = hints.first()?;
-    if !matches!(first, Value::Object(_)) {
+/// The project and the command line, as one hash. Spaces and line ends do not
+/// make another command.
+fn command_key(payload: &Value, env: &HookEnv) -> Option<String> {
+    if payload.get("tool_name").and_then(Value::as_str) != Some("Bash") {
         return None;
     }
-    first
-        .get("action")
+    let command = payload.get("tool_input")?.get("command")?.as_str()?;
+    let words: Vec<&str> = command.split_whitespace().collect();
+    if words.is_empty() {
+        return None;
+    }
+    let project = match &env.project_dir {
+        Some(dir) => dir.to_string_lossy().into_owned(),
+        None => payload.get("cwd")?.as_str()?.to_string(),
+    };
+    let raw = format!("{}\n{}", project.trim_end_matches('/'), words.join(" "));
+    Some(sha1_hex(raw.as_bytes()))
+}
+
+fn is_recent(note: &Value, now_micros: i64) -> bool {
+    note.get("ts")
         .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| value.trim().to_string())
+        .and_then(parse_iso_seconds)
+        .is_some_and(|at| seconds(now_micros) - at <= (FAILED_DAYS * 86_400) as f64)
 }
 
-/// `proactive._ERR_STRING_FIELDS`, stderr-first — that is where a Bash failure's
-/// signature line lives.
-const ERR_STRING_FIELDS: [&str; 3] = ["stderr", "error", "message"];
+// ── what the user dismissed ─────────────────────────────────────────────────
 
-/// `proactive._content_text` — flatten a tool_result-style `content`.
-fn content_text(content: Option<&Value>) -> String {
-    match content {
-        Some(Value::Str(text)) => text.trim().to_string(),
-        Some(Value::Array(items)) => {
-            let parts: Vec<&str> = items
-                .iter()
-                .filter_map(|block| {
-                    if matches!(block, Value::Object(_)) {
-                        block.get("text").and_then(Value::as_str)
-                    } else {
-                        None
-                    }
-                })
-                .filter(|text| !text.is_empty())
-                .collect();
-            parts.join(" ").trim().to_string()
-        }
-        _ => String::new(),
+/// What the user wants to hear no more of.
+pub struct Dismissed(Value);
+
+impl Dismissed {
+    /// Read it from the state file in `app_dir`.
+    #[must_use]
+    pub fn read(app_dir: &Path) -> Self {
+        Self(read_state(&state_path(app_dir)).unwrap_or(Value::Null))
+    }
+
+    /// Whether everything of this kind is dismissed or, with a target, this one.
+    #[must_use]
+    pub fn covers(&self, kind: &str, target: Option<&str>) -> bool {
+        let has = |key: &str| {
+            let entry = self.0.get("feedback").and_then(|all| all.get(key));
+            int_at(entry, "dismissed", 0) > 0
+        };
+        has(kind) || target.is_some_and(|target| has(&dismissal(kind, Some(target))))
     }
 }
 
-/// `proactive._error_body_from_response` — text *only* when the response carries
-/// an error signal. A clean response (stdout only) yields `""` and the handler
-/// stays silent.
-#[must_use]
-pub fn error_body_from_response(payload: &Value) -> String {
-    match payload.get("tool_response") {
-        Some(Value::Str(text)) => text.trim().to_string(),
-        Some(resp @ Value::Object(_)) => {
-            for key in ERR_STRING_FIELDS {
-                if let Some(Value::Str(text)) = lower_get(resp, key)
-                    && !text.trim().is_empty()
-                {
-                    return text.trim().to_string();
-                }
-            }
-            if matches!(lower_get(resp, "is_error"), Some(Value::Bool(true)))
-                || matches!(lower_get(resp, "success"), Some(Value::Bool(false)))
-            {
-                return content_text(lower_get(resp, "content"));
-            }
-            String::new()
-        }
-        Some(Value::Array(blocks)) => {
-            let mut parts: Vec<String> = Vec::new();
-            let mut errored = false;
-            for block in blocks {
-                if !matches!(block, Value::Object(_)) {
-                    continue;
-                }
-                if block.get("is_error").is_some_and(Value::is_truthy) {
-                    errored = true;
-                }
-                let text = match block.get("text") {
-                    Some(Value::Str(text)) => text.clone(),
-                    _ => content_text(block.get("content")),
-                };
-                if !text.is_empty() {
-                    parts.push(text);
-                }
-            }
-            if errored && !parts.is_empty() {
-                parts.join("\n").trim().to_string()
-            } else {
-                String::new()
-            }
-        }
-        _ => String::new(),
+/// Say no more about this target or, with `None`, nothing of this kind. Returns
+/// the key it is kept under.
+pub fn dismiss(app_dir: &Path, kind: &str, target: Option<&str>, now_micros: i64) -> String {
+    let key = dismissal(kind, target);
+    // A file that cannot be read has nothing in it that is worth keeping.
+    if let Some(mut state) = State::open_or_new(app_dir) {
+        let entry = ensure_object(ensure_object(&mut state.value, "feedback"), &key);
+        let times = int_at(Some(entry), "dismissed", 0);
+        set(entry, "dismissed", Value::Int(times + 1));
+        state.write(now_micros);
+    }
+    key
+}
+
+/// Forget all that was dismissed.
+pub fn restore(app_dir: &Path, now_micros: i64) {
+    if let Some(mut state) = State::open_or_new(app_dir) {
+        set(&mut state.value, "feedback", Value::Object(Vec::new()));
+        state.write(now_micros);
     }
 }
 
-/// `{str(k).lower(): v for ...}` — the last duplicate wins.
-fn lower_get<'a>(blob: &'a Value, key: &str) -> Option<&'a Value> {
-    let Value::Object(entries) = blob else {
-        return None;
-    };
-    entries
-        .iter()
-        .rfind(|(name, _)| name.to_lowercase() == key)
-        .map(|(_, value)| value)
+fn dismissal(kind: &str, target: Option<&str>) -> String {
+    match target {
+        Some(target) => sha1_hex(format!("{kind}:{target}").as_bytes()),
+        None => kind.to_string(),
+    }
 }
 
-// ── state pruning (bounded LRU) ─────────────────────────────────────────────
+// ── the state file ──────────────────────────────────────────────────────────
 
-/// `proactive._prune_state` — evict old sessions and expired cooldowns.
+/// The state file, held so that no other process changes it.
+struct State {
+    path: PathBuf,
+    value: Value,
+    _lock: FileLock,
+}
+
+impl State {
+    /// `None` when another process holds it or it cannot be read.
+    fn open(app_dir: &Path) -> Option<Self> {
+        let path = state_path(app_dir);
+        let lock = FileLock::acquire(&path)?;
+        Some(Self {
+            value: read_state(&path)?,
+            path,
+            _lock: lock,
+        })
+    }
+
+    /// The same, but one that cannot be read is started again.
+    fn open_or_new(app_dir: &Path) -> Option<Self> {
+        let path = state_path(app_dir);
+        let lock = FileLock::acquire(&path)?;
+        Some(Self {
+            value: read_state(&path).unwrap_or_else(|| Value::Object(Vec::new())),
+            path,
+            _lock: lock,
+        })
+    }
+
+    /// Write it back, without what is too old. At best: nothing depends on it.
+    fn write(&mut self, now_micros: i64) {
+        prune_state(&mut self.value, now_micros);
+        write_json(&self.path, &self.value);
+    }
+}
+
 fn prune_state(state: &mut Value, now_micros: i64) {
-    if let Some(Value::Object(sessions)) = get_mut(state, "sessions")
-        && sessions.len() > MAX_SESSIONS
-    {
-        let mut ordered = std::mem::take(sessions);
-        // `sorted(..., key=str(ts), reverse=True)` — stable, so ties keep
-        // insertion order.
-        ordered.sort_by_key(|(_, value)| {
-            std::cmp::Reverse(
-                value
-                    .get("ts")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-            )
-        });
-        ordered.truncate(MAX_SESSIONS);
-        *sessions = ordered;
-    }
-
-    if let Some(Value::Object(cooldowns)) = get_mut(state, "cooldowns") {
-        let mut live: Vec<(String, Value)> = std::mem::take(cooldowns)
-            .into_iter()
-            .filter(|(_, value)| {
-                value
-                    .as_str()
-                    .and_then(parse_iso_seconds)
-                    .is_some_and(|parsed| parsed > now_micros as f64 / 1_000_000.0)
-            })
-            .collect();
-        if live.len() > MAX_COOLDOWNS {
-            live.sort_by_key(|(_, value)| {
-                std::cmp::Reverse(value.as_str().unwrap_or("").to_string())
-            });
-            live.truncate(MAX_COOLDOWNS);
-        }
-        *cooldowns = live;
-    }
-
-    if let Some(Value::Object(feedback)) = get_mut(state, "feedback")
-        && feedback.len() > MAX_FEEDBACK
-    {
-        let mut ordered = std::mem::take(feedback);
-        ordered.sort_by_key(|(_, value)| {
-            let pair = if matches!(value, Value::Object(_)) {
-                (
-                    int_at(Some(value), "dismissed", 0),
-                    int_at(Some(value), "shown", 0),
-                )
-            } else {
-                (0, 0)
-            };
-            std::cmp::Reverse(pair)
-        });
-        ordered.truncate(MAX_FEEDBACK);
-        *feedback = ordered;
-    }
-}
-
-// ── paths / JSON I/O / file lock ────────────────────────────────────────────
-
-fn state_path(env: &HookEnv) -> PathBuf {
-    env.app_dir.join(STATE_FILENAME)
-}
-
-fn signal_path(env: &HookEnv) -> PathBuf {
-    env.app_dir.join(SIGNAL_FILENAME)
-}
-
-/// `proactive._read_json` — missing / corrupt / non-dict → `{}`.
-fn read_json(path: &Path) -> Value {
-    let empty = Value::Object(Vec::new());
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return empty;
+    let text = |value: &Value, key: &str| -> String {
+        let found = value.get(key).and_then(Value::as_str);
+        found.unwrap_or("").to_string()
     };
-    match pyjson::loads(&raw) {
-        Some(value @ Value::Object(_)) => value,
-        _ => empty,
+    if let Some(Value::Object(sessions)) = get_mut(state, "sessions") {
+        keep_most(sessions, MAX_SESSIONS, |value| text(value, "ts"));
+    }
+    if let Some(Value::Object(cooldowns)) = get_mut(state, "cooldowns") {
+        cooldowns.retain(|(_, until)| {
+            let until = until.as_str().and_then(parse_iso_seconds);
+            until.is_some_and(|until| until > seconds(now_micros))
+        });
+        keep_most(cooldowns, MAX_COOLDOWNS, |value| {
+            value.as_str().unwrap_or("").to_string()
+        });
+    }
+    if let Some(Value::Object(feedback)) = get_mut(state, "feedback") {
+        feedback.retain(|(_, entry)| int_at(Some(entry), "dismissed", 0) > 0);
+        keep_most(feedback, MAX_FEEDBACK, |value| {
+            int_at(Some(value), "dismissed", 0)
+        });
+    }
+    if let Some(Value::Object(failed)) = get_mut(state, "failed") {
+        failed.retain(|(_, note)| is_recent(note, now_micros));
+        keep_most(failed, MAX_FAILED, |value| text(value, "ts"));
     }
 }
 
-/// `proactive._read_state` — distinguishes *missing* from *corrupt*.
-///
-/// Missing → `{}` (the normal first-fire condition). Corrupt / non-dict → `None`,
-/// which the hot path resolves by failing to *silence*: never spam off unreadable
-/// throttle state.
+/// Keep the `most` entries with the highest rank.
+fn keep_most<K: Ord>(entries: &mut Vec<(String, Value)>, most: usize, rank: impl Fn(&Value) -> K) {
+    if entries.len() > most {
+        entries.sort_by_key(|(_, value)| std::cmp::Reverse(rank(value)));
+        entries.truncate(most);
+    }
+}
+
+fn state_path(app_dir: &Path) -> PathBuf {
+    app_dir.join(STATE_FILENAME)
+}
+
+/// What is in the file: nothing yet when there is none, `None` when it cannot be
+/// read.
 fn read_state(path: &Path) -> Option<Value> {
     if !path.exists() {
         return Some(Value::Object(Vec::new()));
@@ -890,26 +572,16 @@ fn read_state(path: &Path) -> Option<Value> {
     }
 }
 
-/// `proactive._write_json` — atomic (temp file + rename). Best-effort.
+/// Write to a file next to it and swap the two.
 fn write_json(path: &Path, data: &Value) {
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
-    }
     let temp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-    if std::fs::write(&temp, pyjson::dumps_default(data)).is_err() {
-        return;
+    if std::fs::write(&temp, pyjson::dumps_default(data)).is_ok() {
+        let _ = std::fs::rename(&temp, path);
     }
-    let _ = std::fs::rename(&temp, path);
 }
 
-/// `proactive._locked` — a best-effort cross-process advisory lock.
-///
-/// An `O_CREAT|O_EXCL` sibling lock file, portable across platforms (no
-/// `fcntl`). A lock older than 10s is treated as leaked and stolen, so a crashed
-/// hook can never wedge the feature.
+/// A lock file next to the state file. One that is older than ten seconds was
+/// left by a hook that crashed, and is taken over.
 struct FileLock {
     path: PathBuf,
 }
@@ -962,12 +634,10 @@ fn session_id(payload: &Value) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
-/// `proactive._parse_iso` — `fromisoformat` with `Z` accepted and a naive value
-/// read as UTC.
-///
-/// `pytime::parse_iso` hands back epoch *seconds* as `f64`; the two uses here
-/// (`> now` and `now - parsed <= 90 days`) are comparisons, so they run in the
-/// same unit rather than round-tripping through microseconds.
+fn seconds(micros: i64) -> f64 {
+    micros as f64 / 1_000_000.0
+}
+
 fn parse_iso_seconds(value: &str) -> Option<f64> {
     if value.is_empty() {
         return None;
@@ -975,21 +645,15 @@ fn parse_iso_seconds(value: &str) -> Option<f64> {
     pytime::parse_iso(&value.replace('Z', "+00:00"))
 }
 
-/// `proactive._is_recent` — within `_RECENT_DAYS` of *now*.
-///
-/// A missing / unparseable timestamp is *not* recent: a nudge without a dateable
-/// last failure stays silent.
-fn is_recent(ts: Option<&str>, now_micros: i64) -> bool {
-    let Some(parsed) = ts.and_then(parse_iso_seconds) else {
-        return false;
-    };
-    (now_micros as f64 / 1_000_000.0) - parsed <= (RECENT_DAYS * 86_400) as f64
+fn int_at(blob: Option<&Value>, key: &str, default: i64) -> i64 {
+    match blob.and_then(|blob| blob.get(key)) {
+        Some(Value::Int(number)) => *number,
+        Some(Value::Float(number)) => *number as i64,
+        _ => default,
+    }
 }
 
-// ── mutable `pyjson::Value` helpers ─────────────────────────────────────────
-//
-// `pyjson::Value::Object` is a `Vec<(String, Value)>` (insertion order IS the
-// contract), so `setdefault` / `d[k] = v` need these three.
+// `pyjson::Value::Object` is a list of pairs, so these stand in for a map's.
 
 fn get_mut<'a>(blob: &'a mut Value, key: &str) -> Option<&'a mut Value> {
     match blob {
@@ -1010,30 +674,25 @@ fn set(blob: &mut Value, key: &str, value: Value) {
     }
 }
 
-/// `state.setdefault(key, {})`, plus the reference's "and if it isn't a dict,
-/// replace it" repair.
-fn ensure_object<'a>(blob: &'a mut Value, key: &str) -> &'a mut Value {
-    ensure_object_with(blob, key, Vec::new())
+fn take(blob: &mut Value, key: &str) -> Option<Value> {
+    let Value::Object(entries) = blob else {
+        return None;
+    };
+    let at = entries.iter().position(|(name, _)| name == key)?;
+    Some(entries.remove(at).1)
 }
 
-fn ensure_object_with<'a>(
-    blob: &'a mut Value,
-    key: &str,
-    default: Vec<(String, Value)>,
-) -> &'a mut Value {
+/// The object under `key`, made or replaced when there is none.
+fn ensure_object<'a>(blob: &'a mut Value, key: &str) -> &'a mut Value {
     if !matches!(get_mut(blob, key), Some(Value::Object(_))) {
-        set(blob, key, Value::Object(default));
+        set(blob, key, Value::Object(Vec::new()));
     }
     get_mut(blob, key).expect("just set")
 }
 
 // ── SHA-1 ───────────────────────────────────────────────────────────────────
 
-/// `hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()`.
-///
-/// A dedupe key, not a security digest — and a *contract*, because the dashboard
-/// recomputes it to mute a nudge. Implemented here rather than added to the
-/// shared lock for one call site.
+/// SHA-1 in hex. For keys only, never for security.
 #[must_use]
 pub fn sha1_hex(data: &[u8]) -> String {
     let mut h: [u32; 5] = [
@@ -1093,6 +752,8 @@ mod tests {
     use super::*;
     use crate::env::ProactiveSettings;
 
+    const DAY: i64 = 86_400_000_000;
+
     fn env_at(dir: &Path, enabled: bool) -> HookEnv {
         HookEnv {
             store_path: dir.join("store.db"),
@@ -1100,10 +761,11 @@ mod tests {
             weights: (0.5, 0.2, 0.3),
             now_micros: 1_785_456_000_000_000,
             cwd: PathBuf::from("/home/u/proj"),
+            project_dir: None,
             config: None,
             proactive_disabled: None,
             recall_timeout: None,
-            memory_bin: "stackunderflow".into(),
+            memory_bin: "stax".into(),
             proactive: ProactiveSettings {
                 enabled,
                 ..ProactiveSettings::default()
@@ -1111,97 +773,68 @@ mod tests {
         }
     }
 
-    fn obj(pairs: &[(&str, Value)]) -> Value {
-        Value::Object(
-            pairs
-                .iter()
-                .map(|(k, v)| ((*k).to_string(), v.clone()))
-                .collect(),
-        )
+    fn later(env: &HookEnv, micros: i64) -> HookEnv {
+        HookEnv {
+            now_micros: env.now_micros + micros,
+            ..env.clone()
+        }
+    }
+
+    /// The payload of a shell command in a session.
+    fn bash(session: &str, command: &str) -> Value {
+        let text = |text: &str| Value::Str(text.to_string());
+        Value::Object(vec![
+            ("session_id".into(), text(session)),
+            ("cwd".into(), text("/home/u/proj")),
+            ("tool_name".into(), text("Bash")),
+            (
+                "tool_input".into(),
+                Value::Object(vec![("command".into(), text(command))]),
+            ),
+        ])
     }
 
     #[test]
-    fn sha1_matches_hashlib() {
-        // `hashlib.sha1(b"").hexdigest()`
+    fn sha1_of_known_texts() {
         assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
-        // `hashlib.sha1(b"abc").hexdigest()`
         assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
-        // A 56-byte input — the padding edge that needs a second block.
+        // 56 bytes: the padding needs a second block.
         assert_eq!(
             sha1_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
         );
-        // `hashlib.sha1(b"command-cluster:npm install:2.2").hexdigest()` — a real
-        // fingerprint, so the dashboard's dismiss key and the hook's agree.
-        assert_eq!(
-            sha1_hex(b"command-cluster:npm install:2.2"),
-            "3078df1d2cb0fb2809320f79e2fd90b5d5dee071"
-        );
     }
 
     #[test]
-    fn the_fingerprint_is_type_target_and_bucket() {
-        let signal = make_signal(TYPE_COMMAND_CLUSTER, "npm install", Some("s"), (3, 3), true);
-        assert_eq!(signal.bucket(), "2.2");
-        assert_eq!(
-            signal.fingerprint(),
-            sha1_hex(b"command-cluster:npm install:2.2")
-        );
-        // A materially worse situation crosses a tier and re-arms.
-        let worse = make_signal(
-            TYPE_COMMAND_CLUSTER,
-            "npm install",
-            Some("s"),
-            (12, 3),
-            true,
-        );
-        assert_ne!(worse.fingerprint(), signal.fingerprint());
-        // A slightly worse one does not.
-        let same = make_signal(TYPE_COMMAND_CLUSTER, "npm install", Some("s"), (4, 3), true);
-        assert_eq!(same.fingerprint(), signal.fingerprint());
+    fn a_reminder_is_a_new_one_when_things_got_much_worse() {
+        let with = |counts| make_signal(TYPE_FILE_RISK, "/a/b.py", Some("s"), counts, true);
+        assert_eq!(with((3, 3)).fingerprint(), with((4, 3)).fingerprint());
+        assert_ne!(with((3, 3)).fingerprint(), with((12, 3)).fingerprint());
+        assert_eq!([-7, 0, 1, 4, 9, 49, 50].map(coarse), [0, 0, 1, 2, 3, 4, 5]);
     }
 
     #[test]
-    fn the_coarse_tiers_are_monotonic() {
-        assert_eq!(
-            (0..=60).map(coarse).collect::<Vec<_>>()[..12],
-            [0, 1, 2, 2, 2, 3, 3, 3, 3, 3, 4, 4]
-        );
-        assert_eq!(coarse(49), 4);
-        assert_eq!(coarse(50), 5);
-        assert_eq!(coarse(-7), 0);
-    }
-
-    #[test]
-    fn the_default_allowlist_excludes_error_signature() {
-        let types = parse_types(&ProactiveSettings::default().types);
-        assert_eq!(types, vec!["command-cluster", "file-risk"]);
-        assert!(!types.contains(&TYPE_ERROR_SIGNATURE.to_string()));
-        // A non-string in the config file yields the FULL known set.
-        assert_eq!(parse_types(NON_STRING_TYPES).len(), 3);
-        // Unknown ids are dropped, not errors.
+    fn the_kinds_are_read_leniently() {
+        assert_eq!(parse_types(&ProactiveSettings::default().types), TYPES);
+        assert_eq!(parse_types(NON_STRING_TYPES), TYPES);
         assert_eq!(
             parse_types("file-risk, nonsense , FILE-RISK"),
-            vec!["file-risk"]
+            [TYPE_FILE_RISK]
         );
+        assert_eq!(parse_types("command-cluster"), [TYPE_FAILED_COMMAND]);
         assert!(parse_types("").is_empty());
     }
 
     #[test]
-    fn passthrough_is_the_default_and_writes_nothing() {
+    fn switched_off_nothing_is_written() {
         let dir = tempdir();
         let env = env_at(&dir, false);
         assert_eq!(mode(&env), Mode::Passthrough);
         let signal = make_signal(TYPE_FILE_RISK, "/a/b.py", Some("s"), (1, 0), true);
         assert!(!admit(&signal, &env));
-        assert!(
-            !dir.join(STATE_FILENAME).exists(),
-            "no state file was written"
-        );
-        assert_eq!(
-            build_posttool_nudge("stackunderflow-posttool-nudge", &obj(&[]), &env),
-            ""
-        );
+        note_failure(&bash("one", "make test"), Some("boom"), &env);
+        assert_eq!(failed_before(&bash("two", "make test"), &env), "");
+        assert!(!dir.join(STATE_FILENAME).exists());
     }
 
     #[test]
@@ -1209,212 +842,161 @@ mod tests {
         let dir = tempdir();
         let mut env = env_at(&dir, true);
         assert_eq!(mode(&env), Mode::Governed);
-        env.proactive_disabled = Some("1".into());
-        assert_eq!(mode(&env), Mode::Off);
-        env.proactive_disabled = Some(" ON ".into());
-        assert_eq!(mode(&env), Mode::Off);
-        env.proactive_disabled = Some("0".into());
-        assert_eq!(mode(&env), Mode::Governed);
+        for (raw, mode_now) in [("1", Mode::Off), (" ON ", Mode::Off), ("0", Mode::Governed)] {
+            env.proactive_disabled = Some(raw.into());
+            assert_eq!(mode(&env), mode_now);
+        }
     }
 
     #[test]
-    fn admit_records_the_fire_and_then_dedupes() {
+    fn nothing_is_said_twice() {
         let dir = tempdir();
         let env = env_at(&dir, true);
-        let signal = make_signal(TYPE_FILE_RISK, "/a/b.py", Some("sess-1"), (2, 0), true);
-        assert!(admit(&signal, &env), "the first fire is admitted");
-        assert!(!admit(&signal, &env), "the second is deduped in-session");
-        // A different session is not deduped, but the cooldown catches it.
-        let other = make_signal(TYPE_FILE_RISK, "/a/b.py", Some("sess-2"), (2, 0), true);
-        assert!(!admit(&other, &env), "the cross-session cooldown holds");
+        let of = |session| make_signal(TYPE_FILE_RISK, "/a/b.py", Some(session), (2, 0), true);
+        assert!(admit(&of("one"), &env));
+        assert!(!admit(&of("one"), &env), "in one session");
+        assert!(!admit(&of("two"), &env), "within a day");
+        assert!(!admit(&of("one"), &later(&env, 2 * DAY)));
+        assert!(admit(&of("two"), &later(&env, 2 * DAY)));
+        let none = make_signal(TYPE_FILE_RISK, "/a/c.py", Some("two"), (0, 0), false);
+        assert!(!admit(&none, &env), "nothing to warn about");
+    }
 
-        let state = read_state(&dir.join(STATE_FILENAME)).expect("state");
+    #[test]
+    fn a_session_hears_at_most_three() {
+        let dir = tempdir();
+        let env = env_at(&dir, true);
+        let of = |n: i64| make_signal(TYPE_FILE_RISK, &format!("/a/{n}"), Some("s"), (1, 0), true);
         assert_eq!(
-            int_at(
-                state
-                    .get("sessions")
-                    .and_then(|sessions| sessions.get("sess-1")),
-                "count",
-                0
-            ),
-            1
+            [0, 1, 2, 3].map(|n| admit(&of(n), &env)),
+            [true, true, true, false]
         );
+        note_failure(&bash("other", "make test"), Some("boom"), &env);
+        assert_eq!(failed_before(&bash("s", "make test"), &env), "");
     }
 
     #[test]
-    fn an_ineligible_signal_never_fires() {
-        let dir = tempdir();
-        let env = env_at(&dir, true);
-        let signal = make_signal(TYPE_FILE_RISK, "/a/b.py", Some("s"), (0, 0), false);
-        assert!(!admit(&signal, &env));
-        assert!(!dir.join(STATE_FILENAME).exists());
-    }
-
-    #[test]
-    fn the_frequency_cap_is_global_across_types() {
-        let dir = tempdir();
-        let env = env_at(&dir, true);
-        for index in 0..3 {
-            let signal = make_signal(
-                TYPE_FILE_RISK,
-                &format!("/a/{index}.py"),
-                Some("s"),
-                (1, 0),
-                true,
-            );
-            assert!(admit(&signal, &env), "fire {index} admitted");
-        }
-        let fourth = make_signal(TYPE_FILE_RISK, "/a/3.py", Some("s"), (1, 0), true);
-        assert!(!admit(&fourth, &env), "max_per_session = 3");
-    }
-
-    #[test]
-    fn dismissals_quiet_a_type() {
-        let dir = tempdir();
-        let env = env_at(&dir, true);
-        for _ in 0..3 {
-            record_dismissal(TYPE_FILE_RISK, &env);
-        }
-        let signal = make_signal(TYPE_FILE_RISK, "/a/b.py", Some("s"), (1, 0), true);
-        assert!(!admit(&signal, &env), "adaptive quieting");
-    }
-
-    #[test]
-    fn a_corrupt_state_file_fails_to_silence() {
+    fn a_state_file_that_cannot_be_read_means_silence() {
         let dir = tempdir();
         let env = env_at(&dir, true);
         std::fs::write(dir.join(STATE_FILENAME), "{not json").expect("write");
         let signal = make_signal(TYPE_FILE_RISK, "/a/b.py", Some("s"), (1, 0), true);
-        assert!(
-            !admit(&signal, &env),
-            "never spam off unreadable throttle state"
-        );
+        assert!(!admit(&signal, &env));
+        note_failure(&bash("one", "make test"), Some("boom"), &env);
+        assert_eq!(failed_before(&bash("two", "make test"), &env), "");
+        // The user's own click starts it again.
+        dismiss(&dir, TYPE_FILE_RISK, None, env.now_micros);
+        assert!(Dismissed::read(&dir).covers(TYPE_FILE_RISK, None));
     }
 
     #[test]
-    fn the_error_body_needs_an_error_signal() {
-        // stdout alone is not an error.
+    fn a_command_that_failed_in_another_session() {
+        let dir = tempdir();
+        let env = env_at(&dir, true);
+        note_failure(&bash("one", "make  test"), Some("error: no rule"), &env);
+        let raw = std::fs::read_to_string(dir.join(STATE_FILENAME)).expect("state");
+        assert!(!raw.contains("make"), "the command is not kept: {raw}");
+
+        assert_eq!(failed_before(&bash("two", "make lint"), &env), "");
+        let mut edit = bash("two", "make test");
+        set(&mut edit, "tool_name", Value::Str("Edit".into()));
+        assert_eq!(failed_before(&edit, &env), "");
         assert_eq!(
-            error_body_from_response(&obj(&[(
-                "tool_response",
-                obj(&[("stdout", Value::Str("ok".into()))])
-            )])),
-            ""
+            failed_before(&bash("two", "make test\n"), &later(&env, DAY)),
+            "[staxtrace memory] This command failed when it was last run, \
+             in another session on 2026-07-31: error: no rule"
         );
+        // It ran and no failure followed, so it works now.
         assert_eq!(
-            error_body_from_response(&obj(&[(
-                "tool_response",
-                obj(&[("stderr", Value::Str("  boom  ".into()))])
-            )])),
-            "boom"
-        );
-        // stderr wins over error wins over message.
-        assert_eq!(
-            error_body_from_response(&obj(&[(
-                "tool_response",
-                obj(&[
-                    ("message", Value::Str("m".into())),
-                    ("error", Value::Str("e".into())),
-                    ("stderr", Value::Str("s".into())),
-                ])
-            )])),
-            "s"
-        );
-        // `is_error` promotes the content.
-        assert_eq!(
-            error_body_from_response(&obj(&[(
-                "tool_response",
-                obj(&[
-                    ("is_error", Value::Bool(true)),
-                    ("content", Value::Str("kaboom".into())),
-                ])
-            )])),
-            "kaboom"
-        );
-        // A list needs BOTH an errored block and text.
-        assert_eq!(
-            error_body_from_response(&obj(&[(
-                "tool_response",
-                Value::Array(vec![obj(&[("text", Value::Str("fine".into()))])])
-            )])),
+            failed_before(&bash("three", "make test"), &later(&env, 3 * DAY)),
             ""
         );
     }
 
     #[test]
-    fn the_top_category_breaks_ties_on_the_name() {
-        let categories = obj(&[
-            ("zebra", Value::Int(3)),
-            ("alpha", Value::Int(3)),
-            ("beta", Value::Int(1)),
-        ]);
-        assert_eq!(top_category(Some(&categories)).as_deref(), Some("zebra"));
-        assert_eq!(top_category(None), None);
-        assert_eq!(top_category(Some(&Value::Object(vec![]))), None);
-    }
-
-    #[test]
-    fn the_cluster_line_reads_as_the_reference_writes_it() {
-        let cluster = obj(&[
-            ("command", Value::Str("npm install".into())),
-            ("session_count", Value::Int(4)),
-            ("categories", obj(&[("network", Value::Int(3))])),
-            (
-                "last_failure_ts",
-                Value::Str("2026-07-01T09:00:00+00:00".into()),
-            ),
-        ]);
+    fn a_session_is_not_told_of_its_own_failure() {
+        let dir = tempdir();
+        let env = env_at(&dir, true);
+        note_failure(&bash("one", "make test"), None, &env);
+        assert_eq!(failed_before(&bash("one", "make test"), &env), "");
+        // It worked at the second try, which another session need not hear about.
+        assert_eq!(failed_before(&bash("two", "make test"), &env), "");
+        // It did not.
+        note_failure(&bash("one", "make test"), None, &env);
         assert_eq!(
-            render_command_cluster(&cluster, "npm install"),
-            "[staxtrace memory] Heads-up before this Bash call: `npm install` has failed in \
-             4 recent sessions in this project — mostly network. Last failure 2026-07-01."
-        );
-        // The singular.
-        let cluster = obj(&[
-            ("command", Value::Str("pytest".into())),
-            ("session_count", Value::Int(1)),
-        ]);
-        assert_eq!(
-            render_command_cluster(&cluster, "pytest"),
-            "[staxtrace memory] Heads-up before this Bash call: `pytest` has failed in \
-             1 recent session in this project."
+            failed_before(&bash("two", "make test"), &env),
+            "[staxtrace memory] This command failed when it was last run, \
+             in another session on 2026-07-31."
         );
     }
 
     #[test]
-    fn the_signature_line_reads_as_the_reference_writes_it() {
-        let sig = obj(&[
-            ("session_count", Value::Int(3)),
-            (
-                "example",
-                Value::Str("ModuleNotFoundError: no module named x".into()),
-            ),
-            (
-                "resolution_hints",
-                Value::Array(vec![obj(&[("action", Value::Str("pip install".into()))])]),
-            ),
-        ]);
+    fn a_failure_is_forgotten_after_a_month_and_known_per_project() {
+        let dir = tempdir();
+        let env = env_at(&dir, true);
+        let in_project = |env: &HookEnv, dir: &str| HookEnv {
+            project_dir: Some(PathBuf::from(dir)),
+            ..env.clone()
+        };
+        let here = in_project(&env, "/home/u/proj");
+        note_failure(&bash("one", "make test"), None, &here);
+        let there = in_project(&env, "/home/u/other");
+        assert_eq!(failed_before(&bash("two", "make test"), &there), "");
         assert_eq!(
-            render_error_signature(&sig, "sig"),
-            "[staxtrace memory] This error recurred in 3 sessions: \
-             \"ModuleNotFoundError: no module named x\". \
-             The sessions that moved past it ran `pip install` next."
+            failed_before(&bash("two", "make test"), &later(&here, 31 * DAY)),
+            ""
+        );
+        note_failure(&bash("one", "make test"), None, &here);
+        assert_ne!(
+            failed_before(&bash("two", "make test"), &later(&here, 29 * DAY)),
+            ""
         );
     }
 
     #[test]
-    fn recency_is_conservative_about_undateable_timestamps() {
+    fn what_is_dismissed_stays_away_until_it_is_brought_back() {
+        let dir = tempdir();
         let now = 1_785_456_000_000_000;
-        assert!(is_recent(Some("2026-07-30T00:00:00+00:00"), now));
-        assert!(!is_recent(Some("2020-01-01T00:00:00+00:00"), now));
-        assert!(!is_recent(None, now));
-        assert!(!is_recent(Some("not a date"), now));
-        // A `Z` suffix parses.
-        assert!(is_recent(Some("2026-07-30T00:00:00Z"), now));
+        let covers = |target| Dismissed::read(&dir).covers(TYPE_FILE_RISK, target);
+        assert!(!covers(Some("/a/b.py")));
+        let key = dismiss(&dir, TYPE_FILE_RISK, Some("/a/b.py"), now);
+        assert_eq!(key, sha1_hex(b"file-risk:/a/b.py"));
+        assert!(covers(Some("/a/b.py")));
+        assert!(!covers(Some("/a/c.py")) && !covers(None));
+        assert_eq!(dismiss(&dir, TYPE_FILE_RISK, None, now), TYPE_FILE_RISK);
+        assert!(covers(Some("/a/c.py")) && covers(None));
+        assert!(!Dismissed::read(&dir).covers(TYPE_FAILED_COMMAND, None));
+        restore(&dir, now);
+        assert!(!covers(Some("/a/b.py")) && !covers(None));
     }
 
-    /// A scratch directory under the crate's target dir — no `/tmp`, and no
-    /// dependency on a temp-dir crate for four tests.
+    #[test]
+    fn the_state_file_stays_small() {
+        let many = |n: usize, value: &dyn Fn(usize) -> Value| {
+            Value::Object((0..n).map(|i| (format!("k{i}"), value(i))).collect())
+        };
+        let now = 1_785_456_000_000_000;
+        let at = |i: usize| Value::Str(pytime::isoformat_utc(now + i as i64 * 1_000_000));
+        let dated = |i: usize| Value::Object(vec![("ts".into(), at(i))]);
+        let times = |i: usize| Value::Object(vec![("dismissed".into(), Value::Int(i as i64))]);
+        let mut state = Value::Object(vec![
+            ("sessions".into(), many(300, &dated)),
+            ("cooldowns".into(), many(1100, &at)),
+            ("feedback".into(), many(1100, &times)),
+            ("failed".into(), many(600, &dated)),
+        ]);
+        prune_state(&mut state, now);
+        let left = |key: &str| match state.get(key) {
+            Some(Value::Object(entries)) => (entries.len(), entries[0].0.clone()),
+            _ => panic!("{key}"),
+        };
+        assert_eq!(left("sessions"), (256, "k299".into()));
+        assert_eq!(left("cooldowns"), (1024, "k1099".into()));
+        assert_eq!(left("feedback"), (1024, "k1099".into()));
+        assert_eq!(left("failed"), (512, "k599".into()));
+    }
+
+    /// An empty folder for one test.
     fn tempdir() -> PathBuf {
         let base = std::env::temp_dir().join(format!(
             "stax-hooks-test-{}-{:?}",

@@ -28,6 +28,7 @@ pub mod agent_inbox;
 pub mod anchor;
 pub mod api;
 pub mod ask;
+pub mod failure;
 pub mod lexical;
 pub mod ollama;
 pub mod prompt;

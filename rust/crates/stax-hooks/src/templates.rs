@@ -1,6 +1,6 @@
 //! `hooks/templates.py` — the canonical hook blocks, verbatim.
 //!
-//! Pure data plus string helpers: the nine hook ids, the Claude Code lifecycle
+//! Pure data plus string helpers: the eight hook ids, the Claude Code lifecycle
 //! event each binds to, the *portable* command form (`stax-hooks run <id>` —
 //! never an absolute path; the reference's `stackunderflow hooks run <id>`
 //! named the Python entry point, which a post-split Rust install does not
@@ -16,7 +16,7 @@
 //!
 //! Python spells these maps as `dict`s and iterates them in insertion order —
 //! `canonical_hooks_block` renders `hooks` keys in `EVENT_HOOK_IDS` order and
-//! then appends the inject/recall/nudge groups in their own map order. Slices of
+//! then appends the inject/recall groups in their own map order. Slices of
 //! pairs preserve that; a `HashMap` would not.
 
 use std::sync::LazyLock;
@@ -25,8 +25,10 @@ use regex::Regex;
 use stax_core::queries::pyjson::Value;
 
 /// Claude Code event → our *capture* hook id (`EVENT_HOOK_IDS`).
+///
+/// `PostToolUse` is for tools that worked; one that failed has its own event.
 pub const EVENT_HOOK_IDS: [(&str, &str); 4] = [
-    ("PostToolUse", "staxtrace-post-tool-use"),
+    ("PostToolUseFailure", "staxtrace-post-tool-use"),
     ("UserPromptSubmit", "staxtrace-user-prompt"),
     ("Stop", "staxtrace-stop"),
     ("PreCompact", "staxtrace-pre-compact"),
@@ -41,9 +43,6 @@ pub const INJECT_EVENT_HOOK_IDS: [(&str, &str); 3] = [
 
 /// Claude Code event → the *active-recall* hook id (`RECALL_EVENT_HOOK_IDS`).
 pub const RECALL_EVENT_HOOK_IDS: [(&str, &str); 1] = [("PreToolUse", "staxtrace-pretool-recall")];
-
-/// Claude Code event → the *proactive-nudge* hook id (`NUDGE_EVENT_HOOK_IDS`).
-pub const NUDGE_EVENT_HOOK_IDS: [(&str, &str); 1] = [("PostToolUse", "staxtrace-posttool-nudge")];
 
 /// The four capture ids (`HOOK_IDS`).
 pub const HOOK_IDS: [&str; 4] = [
@@ -63,11 +62,12 @@ pub const INJECT_HOOK_IDS: [&str; 3] = [
 /// The one active-recall id (`RECALL_HOOK_IDS`).
 pub const RECALL_HOOK_IDS: [&str; 1] = ["staxtrace-pretool-recall"];
 
-/// The one proactive-nudge id (`NUDGE_HOOK_IDS`).
-pub const NUDGE_HOOK_IDS: [&str; 1] = ["staxtrace-posttool-nudge"];
+/// Hooks that older versions installed. They do nothing any more, and `install`,
+/// `repair` and `uninstall` take them out.
+pub const RETIRED_HOOK_IDS: [&str; 1] = ["staxtrace-posttool-nudge"];
 
-/// Every id we own, capture → inject → recall → nudge (`ALL_HOOK_IDS`).
-pub const ALL_HOOK_IDS: [&str; 9] = [
+/// Every id we install, capture → inject → recall (`ALL_HOOK_IDS`).
+pub const ALL_HOOK_IDS: [&str; 8] = [
     "staxtrace-post-tool-use",
     "staxtrace-user-prompt",
     "staxtrace-stop",
@@ -76,11 +76,10 @@ pub const ALL_HOOK_IDS: [&str; 9] = [
     "staxtrace-inject-user-prompt",
     "staxtrace-inject-pre-tool-use",
     "staxtrace-pretool-recall",
-    "staxtrace-posttool-nudge",
 ];
 
-/// `EVENT_MATCHERS` — capture `PostToolUse` is scoped to `Bash`.
-pub const EVENT_MATCHERS: [(&str, &str); 1] = [("PostToolUse", "Bash")];
+/// `EVENT_MATCHERS` — only failed shell commands are recorded.
+pub const EVENT_MATCHERS: [(&str, &str); 1] = [("PostToolUseFailure", "Bash")];
 
 /// `INJECT_EVENT_MATCHERS` — the injection `PreToolUse` is scoped to the
 /// file-editing tools.
@@ -89,15 +88,12 @@ pub const INJECT_EVENT_MATCHERS: [(&str, &str); 1] = [("PreToolUse", "Edit|Write
 /// `RECALL_EVENT_MATCHERS` — recall covers `Bash` too.
 pub const RECALL_EVENT_MATCHERS: [(&str, &str); 1] = [("PreToolUse", "Edit|Write|Bash")];
 
-/// `NUDGE_EVENT_MATCHERS` — the nudge fires after a `Bash` call.
-pub const NUDGE_EVENT_MATCHERS: [(&str, &str); 1] = [("PostToolUse", "Bash")];
-
 const CAPTURE_CONTENT_FLAG: &str = "--capture-content";
 
 /// `templates.HOOK_ID_EVENTS.get(hook_id)` — the event an id binds to.
 ///
-/// Keyed by id because *that* is unique: `UserPromptSubmit`, `PreToolUse` and
-/// `PostToolUse` each carry two hooks.
+/// Keyed by id because *that* is unique: `UserPromptSubmit` and `PreToolUse` each
+/// carry two hooks.
 #[must_use]
 pub fn hook_id_event(hook_id: &str) -> Option<&'static str> {
     let hook_id = &canonical_hook_id(hook_id);
@@ -106,7 +102,6 @@ pub fn hook_id_event(hook_id: &str) -> Option<&'static str> {
         EVENT_HOOK_IDS.as_slice(),
         INJECT_EVENT_HOOK_IDS.as_slice(),
         RECALL_EVENT_HOOK_IDS.as_slice(),
-        NUDGE_EVENT_HOOK_IDS.as_slice(),
     ] {
         for (event, id) in table {
             if *id == hook_id {
@@ -195,30 +190,27 @@ static HOOK_COMMAND_RE: LazyLock<Regex> = LazyLock::new(|| {
 #[must_use]
 pub fn parse_hook_command(command: &str) -> Option<(String, bool)> {
     let caps = HOOK_COMMAND_RE.captures(command)?;
-    let hook_id = caps.name("hook_id")?.as_str();
-    // A `stackunderflow-…` token we do not know is not one of our hooks.
-    hook_id_event(hook_id)?;
-    let rest = caps.name("rest").map_or("", |m| m.as_str());
     // Report the CANONICAL id even when the command spells the legacy one:
     // callers compare it against `canonical_command`, and returning the raw
     // spelling would make a pre-rename entry look already-canonical and never
     // get rewritten.
-    Some((
-        canonical_hook_id(hook_id),
-        rest.contains(CAPTURE_CONTENT_FLAG),
-    ))
+    let hook_id = canonical_hook_id(caps.name("hook_id")?.as_str());
+    // A `staxtrace-…` token we do not know is not one of our hooks.
+    if hook_id_event(&hook_id).is_none() && !RETIRED_HOOK_IDS.contains(&&*hook_id) {
+        return None;
+    }
+    let rest = caps.name("rest").map_or("", |m| m.as_str());
+    Some((hook_id, rest.contains(CAPTURE_CONTENT_FLAG)))
 }
 
-/// `templates.is_canonical` — already exactly what `install` would write?
+/// `templates.is_canonical` — already exactly what `install` would write under
+/// *event*?
 #[must_use]
-pub fn is_canonical(command: &str, capture_content: bool) -> bool {
-    match parse_hook_command(command) {
-        Some((hook_id, found_flag)) => {
-            found_flag == capture_content
-                && command.trim() == canonical_command(&hook_id, capture_content)
-        }
-        None => false,
-    }
+pub fn is_canonical(event: &str, command: &str) -> bool {
+    parse_hook_command(command).is_some_and(|(hook_id, capture_content)| {
+        hook_id_event(&hook_id) == Some(event)
+            && command.trim() == canonical_command(&hook_id, capture_content)
+    })
 }
 
 /// `templates.hook_entry` — one `{"type": "command", "command": …}` entry.
@@ -291,22 +283,28 @@ pub fn recall_matcher_group(event: &str) -> Value {
     matcher_group_for(hook_id, matcher_for(&RECALL_EVENT_MATCHERS, event), false)
 }
 
-/// `templates.nudge_matcher_group`.
-///
-/// # Panics
-/// When `event` is not the nudge event.
+/// The group `install` writes for *hook_id*, with the event it belongs to; `None`
+/// for one that is not installed any more.
 #[must_use]
-pub fn nudge_matcher_group(event: &str) -> Value {
-    let hook_id = id_for(&NUDGE_EVENT_HOOK_IDS, event).expect("nudge event");
-    matcher_group_for(hook_id, matcher_for(&NUDGE_EVENT_MATCHERS, event), false)
+pub fn group_of(hook_id: &str, capture_content: bool) -> Option<(&'static str, Value)> {
+    let event = hook_id_event(hook_id)?;
+    let matchers: &[(&str, &str)] = if INJECT_HOOK_IDS.contains(&hook_id) {
+        &INJECT_EVENT_MATCHERS
+    } else if RECALL_HOOK_IDS.contains(&hook_id) {
+        &RECALL_EVENT_MATCHERS
+    } else {
+        &EVENT_MATCHERS
+    };
+    let matcher = matcher_for(matchers, event);
+    Some((event, matcher_group_for(hook_id, matcher, capture_content)))
 }
 
 /// `templates.canonical_hooks_block` — the full `hooks` mapping.
 ///
 /// With `inject`, `UserPromptSubmit` ends up carrying both its capture and its
-/// injection group, `PreToolUse` the injection *and* recall groups, and
-/// `PostToolUse` the capture *and* nudge groups — `setdefault(...).append` in
-/// Python, which appends to the existing key and preserves its position.
+/// injection group, and `PreToolUse` the injection *and* recall groups —
+/// `setdefault(...).append` in Python, which appends to the existing key and
+/// preserves its position.
 #[must_use]
 pub fn canonical_hooks_block(capture_content: bool, inject: bool) -> Value {
     let mut block: Vec<(String, Value)> = EVENT_HOOK_IDS
@@ -331,9 +329,6 @@ pub fn canonical_hooks_block(capture_content: bool, inject: bool) -> Value {
         for (event, _) in RECALL_EVENT_HOOK_IDS {
             push(event, recall_matcher_group(event));
         }
-        for (event, _) in NUDGE_EVENT_HOOK_IDS {
-            push(event, nudge_matcher_group(event));
-        }
     }
     Value::Object(block)
 }
@@ -347,7 +342,7 @@ mod tests {
     fn every_id_maps_to_its_event() {
         assert_eq!(
             hook_id_event("staxtrace-post-tool-use"),
-            Some("PostToolUse")
+            Some("PostToolUseFailure")
         );
         assert_eq!(
             hook_id_event("staxtrace-inject-user-prompt"),
@@ -357,13 +352,17 @@ mod tests {
             hook_id_event("staxtrace-pretool-recall"),
             Some("PreToolUse")
         );
-        assert_eq!(
-            hook_id_event("staxtrace-posttool-nudge"),
-            Some("PostToolUse")
-        );
         assert_eq!(hook_id_event("staxtrace-nope"), None);
         for id in ALL_HOOK_IDS {
-            assert!(hook_id_event(id).is_some(), "{id} has no event");
+            let (event, _) = group_of(id, false).expect(id);
+            assert_eq!(hook_id_event(id), Some(event));
+        }
+        // No longer installed, and still known as ours.
+        for id in RETIRED_HOOK_IDS {
+            assert_eq!(hook_id_event(id), None);
+            assert_eq!(group_of(id, false), None);
+            let command = canonical_command(id, false);
+            assert_eq!(parse_hook_command(&command), Some((id.into(), false)));
         }
     }
 
@@ -430,7 +429,7 @@ mod tests {
             Some(("staxtrace-stop".into(), false))
         );
         // ...and is therefore STALE, which is what makes `repair` rewrite it.
-        assert!(!is_canonical("stax-hooks run stackunderflow-stop", false));
+        assert!(!is_canonical("Stop", "stax-hooks run stackunderflow-stop"));
 
         // An id we do not own stays unowned in either generation.
         assert_eq!(
@@ -484,15 +483,34 @@ mod tests {
 
     #[test]
     fn is_canonical_is_exact() {
-        assert!(is_canonical("stax-hooks run staxtrace-stop", false));
-        assert!(!is_canonical(
-            "/old/prefix/bin/stax-hooks run staxtrace-stop",
-            false
-        ));
-        assert!(!is_canonical("stax-hooks run staxtrace-stop", true));
-        // The pre-cutover Python form is ours (parseable) but stale, which is
-        // exactly what makes a re-`install` rewrite it in place.
-        assert!(!is_canonical("stax hooks run staxtrace-stop", false));
+        for (event, command, canonical) in [
+            ("Stop", "stax-hooks run staxtrace-stop", true),
+            (
+                "Stop",
+                "stax-hooks run staxtrace-stop --capture-content",
+                true,
+            ),
+            ("Stop", "/old/bin/stax-hooks run staxtrace-stop", false),
+            ("Stop", "stax hooks run staxtrace-stop", false),
+            // Right command, wrong event.
+            ("PreCompact", "stax-hooks run staxtrace-stop", false),
+            (
+                "PostToolUse",
+                "stax-hooks run staxtrace-post-tool-use",
+                false,
+            ),
+            (
+                "PostToolUse",
+                "stax-hooks run staxtrace-posttool-nudge",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                is_canonical(event, command),
+                canonical,
+                "{event}: {command}"
+            );
+        }
     }
 
     #[test]
@@ -501,7 +519,7 @@ mod tests {
         let rendered = pyjson::dumps_default(&block);
         assert!(
             rendered.starts_with(
-                r#"{"PostToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "stax-hooks run staxtrace-post-tool-use"}]}]"#
+                r#"{"PostToolUseFailure": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "stax-hooks run staxtrace-post-tool-use"}]}]"#
             ),
             "{rendered}"
         );
@@ -520,7 +538,7 @@ mod tests {
         assert_eq!(
             keys,
             vec![
-                "PostToolUse",
+                "PostToolUseFailure",
                 "UserPromptSubmit",
                 "Stop",
                 "PreCompact",
@@ -535,8 +553,7 @@ mod tests {
                 _ => 0,
             })
             .collect();
-        // PostToolUse: capture + nudge. UserPromptSubmit: capture + inject.
-        // PreToolUse: inject + recall. SessionStart: inject alone.
-        assert_eq!(counts, vec![2, 2, 1, 1, 1, 2]);
+        // UserPromptSubmit: capture + inject. PreToolUse: inject + recall.
+        assert_eq!(counts, vec![1, 2, 1, 1, 1, 2]);
     }
 }

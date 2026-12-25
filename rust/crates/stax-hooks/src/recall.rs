@@ -92,12 +92,9 @@ pub struct Recall {
 
 /// `recall.build_recall` — the injection envelope for a recall fire, or `""`.
 ///
-/// Governance rides on top without changing the default:
-/// * `proactive` disabled (the default) → **passthrough**: the shipped
-///   file-risk warning is emitted exactly as before, ungoverned.
-/// * kill-switch set → **off**: every pre-tool nudge is silenced.
-/// * `proactive_enabled` → **governed**: the warning passes the dedupe / cap /
-///   cooldown layer, and a command-cluster nudge may be appended on the Bash path.
+/// Which warnings it has is up to [`proactive`]: by default the one about a file,
+/// each time; with `proactive_enabled` they are counted, and there is one about
+/// commands that failed before.
 #[must_use]
 pub fn build_recall(hook_id: &str, payload: &Value, env: &HookEnv) -> String {
     let Some(event) = templates::hook_id_event(hook_id) else {
@@ -107,28 +104,28 @@ pub fn build_recall(hook_id: &str, payload: &Value, env: &HookEnv) -> String {
         return String::new();
     }
 
-    let pmode = proactive::mode(env);
-    if pmode == proactive::Mode::Off {
+    let mode = proactive::mode(env);
+    if mode == proactive::Mode::Off {
         return String::new(); // env kill-switch
     }
+    let dismissed = proactive::Dismissed::read(&env.app_dir);
 
     let mut blocks: Vec<String> = Vec::new();
-
-    // ── file-risk (shipped in #5; #97 only retrofits governance) ────────────
-    let recalls = collect_recalls(payload, env);
-    let file_text = render(&recalls);
-    if !file_text.trim().is_empty()
-        && (pmode != proactive::Mode::Governed
-            || proactive::admit_file_risk(&recalls, payload, env))
-    {
-        blocks.push(file_text);
+    if !dismissed.covers(proactive::TYPE_FILE_RISK, None) {
+        let mut recalls = collect_recalls(payload, env);
+        recalls.retain(|it| !dismissed.covers(proactive::TYPE_FILE_RISK, Some(&it.path)));
+        let text = render(&recalls);
+        if !text.trim().is_empty()
+            && (mode != proactive::Mode::Governed
+                || proactive::admit_file_risk(&recalls, payload, env))
+        {
+            blocks.push(text);
+        }
     }
-
-    // ── command-cluster nudge (Phase 1 — governed mode, Bash path only) ─────
-    if pmode == proactive::Mode::Governed {
-        let cmd_text = proactive::command_cluster_block(payload, env);
-        if !cmd_text.trim().is_empty() {
-            blocks.push(cmd_text);
+    if !dismissed.covers(proactive::TYPE_FAILED_COMMAND, None) {
+        let text = proactive::failed_before(payload, env);
+        if !text.is_empty() {
+            blocks.push(text);
         }
     }
 
@@ -659,6 +656,7 @@ mod tests {
             weights: (0.5, 0.2, 0.3),
             now_micros: 1_785_456_000_000_000,
             cwd: PathBuf::from("/home/u/proj"),
+            project_dir: None,
             config: None,
             proactive_disabled: None,
             recall_timeout: None,

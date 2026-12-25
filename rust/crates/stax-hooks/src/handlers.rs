@@ -5,12 +5,11 @@
 //! contract is narrow and defensive — `run()` catches everything and returns
 //! `0`. We are a tape recorder, not a gate.
 //!
-//! Nine ids arrive here. Four RECORD (`captured_events`), three INJECT
-//! ([`crate::inject`]), one RECALLS ([`crate::recall`]), one NUDGES
-//! ([`crate::proactive`]). Only events worth a row produce one: a `PostToolUse`
-//! that *failed*, a `UserPromptSubmit` that *looked like a correction*, every
-//! `Stop` and every `PreCompact`. A successful tool call or an ordinary prompt
-//! is a silent no-op.
+//! Eight ids arrive here. Four RECORD (`captured_events`), three INJECT
+//! ([`crate::inject`]) and one RECALLS ([`crate::recall`]). Only events worth a
+//! row produce one: a shell command that failed, a prompt that *looked like a
+//! correction*, every `Stop` and every `PreCompact`. An ordinary prompt is a
+//! silent no-op.
 //!
 //! ## The write, flagged
 //!
@@ -27,6 +26,7 @@
 //! (DIV-200), the capture half is not.
 
 use rusqlite::{Connection, config::DbConfig};
+use stax_core::failure;
 use stax_core::queries::pyjson::Value;
 use stax_core::queries::{pyjson, pytime};
 
@@ -67,11 +67,10 @@ pub struct Fired {
 /// `handlers.run` — handle one hook fire. Always exit code `0`.
 ///
 /// Dispatches on *hook_id*: the four capture ids record a row (or no-op), the
-/// three `stackunderflow-inject-*` ids write a context-injection envelope,
-/// `stackunderflow-pretool-recall` shells the `memory` CLI, and
-/// `stackunderflow-posttool-nudge` consults the proactive cache. An unknown id
-/// is a no-op. Any error is swallowed — neither a recorder nor an injector may
-/// make Claude Code stumble.
+/// three `staxtrace-inject-*` ids write a context-injection envelope, and
+/// `staxtrace-pretool-recall` shells the `memory` CLI. An unknown id is a no-op.
+/// Any error is swallowed — neither a recorder nor an injector may make Claude
+/// Code stumble.
 #[must_use]
 pub fn run(hook_id: &str, payload: &Value, capture_content: bool, env: &HookEnv) -> Fired {
     let payload = match payload {
@@ -93,11 +92,6 @@ pub fn run(hook_id: &str, payload: &Value, capture_content: bool, env: &HookEnv)
     if templates::RECALL_HOOK_IDS.contains(&hook_id) {
         return emit(crate::recall::build_recall(hook_id, &payload, env));
     }
-    if templates::NUDGE_HOOK_IDS.contains(&hook_id) {
-        return emit(crate::proactive::build_posttool_nudge(
-            hook_id, &payload, env,
-        ));
-    }
 
     let Some((kind, sanitised)) = classify(hook_id, &payload, capture_content, env) else {
         return Fired::default(); // nothing worth recording
@@ -105,6 +99,9 @@ pub fn run(hook_id: &str, payload: &Value, capture_content: bool, env: &HookEnv)
     // The reference's blanket `except Exception` — a locked store, a missing
     // `projects` table, a read-only file: all swallowed.
     let _ = write_event(hook_id, kind, &sanitised, &payload, env);
+    if kind == KIND_FAILURE {
+        crate::proactive::note_failure(&payload, reason(&payload).as_deref(), env);
+    }
     Fired::default()
 }
 
@@ -144,28 +141,28 @@ fn classify(
         .iter()
         .find_map(|&(event, id)| (id == hook_id).then_some(event))?;
     match event {
-        "PostToolUse" => {
-            // `Err` is the reference raising inside `_tool_call_failed` — the
-            // fire is over, no row, no output.
-            if !tool_call_failed(payload).ok()? {
+        "PostToolUseFailure" => {
+            // Older versions put this hook under `PostToolUse`, which Claude Code
+            // runs after a tool that worked. And a command that the user stopped
+            // did not fail.
+            if payload.get("hook_event_name").and_then(Value::as_str) != Some(event)
+                || payload.get("is_interrupt") == Some(&Value::Bool(true))
+            {
                 return None;
             }
+            let error = payload.get("error").and_then(Value::as_str).unwrap_or("");
             let mut meta = vec![
-                (
-                    "hook_event_name".into(),
-                    default_str(payload, "hook_event_name", "PostToolUse"),
-                ),
+                ("hook_event_name".into(), Value::Str(event.to_string())),
                 ("tool_name".into(), cloned(payload, "tool_name")),
                 (
                     "exit_code".into(),
-                    extract_exit_code(payload)
-                        .ok()?
-                        .map_or(Value::Null, Value::Int),
+                    failure::exit_code(error).map_or(Value::Null, Value::Int),
                 ),
                 ("cwd".into(), cloned(payload, "cwd")),
             ];
-            if let Some(err) = extract_error_summary(payload) {
-                meta.push(("error_summary".into(), Value::Str(err)));
+            if let Some(reason) = reason(payload) {
+                let short = pystr::trim(&reason, TRUNCATE);
+                meta.push(("error_summary".into(), Value::Str(short)));
             }
             Some((KIND_FAILURE, stored(meta)))
         }
@@ -227,6 +224,11 @@ fn classify(
     }
 }
 
+/// The line that says why a tool failed.
+fn reason(payload: &Value) -> Option<String> {
+    failure::reason(payload.get("error")?.as_str()?)
+}
+
 fn cloned(payload: &Value, key: &str) -> Value {
     payload.get(key).cloned().unwrap_or(Value::Null)
 }
@@ -248,194 +250,6 @@ fn drop_none(entries: Vec<(String, Value)>) -> Value {
             .filter(|(_, value)| !matches!(value, Value::Null))
             .collect(),
     )
-}
-
-// ── failure detection ───────────────────────────────────────────────────────
-
-/// `handlers._EXIT_CODE_KEYS`, checked case-insensitively.
-const EXIT_CODE_KEYS: [&str; 7] = [
-    "exit_code",
-    "exitcode",
-    "exit",
-    "returncode",
-    "return_code",
-    "code",
-    "status",
-];
-/// `handlers._ERROR_FLAG_KEYS`.
-const ERROR_FLAG_KEYS: [&str; 4] = ["is_error", "error", "iserror", "failed"];
-
-/// `handlers._tool_call_failed`.
-///
-/// The `tool_response` shape is not stable across Claude Code versions, so this
-/// probes several plausible spots. When none is present the call is *not* a
-/// failure — no false-positive rows. Stdout-scanning for "ERROR" is deliberately
-/// out: that is exactly the heuristic this replaces.
-/// The reference raised here and `run`'s blanket `except` swallowed it, so the
-/// fire produces no row and no output. See [`py_int_str`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Aborted;
-
-/// `handlers._tool_call_failed`.
-///
-/// The `tool_response` shape is not stable across Claude Code versions, so this
-/// probes several plausible spots. When none is present the call is *not* a
-/// failure — no false-positive rows. `Err` is the reference raising; see
-/// [`Aborted`].
-#[must_use = "an Err means the reference aborted the whole fire"]
-pub fn tool_call_failed(payload: &Value) -> Result<bool, Aborted> {
-    for key in ["tool_response", "tool_input"] {
-        match payload.get(key) {
-            Some(blob @ Value::Object(_)) => {
-                if dict_signals_failure(blob)? {
-                    return Ok(true);
-                }
-            }
-            Some(Value::Array(items)) => {
-                for item in items {
-                    if matches!(item, Value::Object(_)) && dict_signals_failure(item)? {
-                        return Ok(true);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(false)
-}
-
-/// A case-insensitive key lookup that reproduces `{str(k).lower(): v for ...}` —
-/// including its collision rule, where the **last** duplicate wins.
-fn lower_get<'a>(blob: &'a Value, key: &str) -> Option<&'a Value> {
-    let Value::Object(entries) = blob else {
-        return None;
-    };
-    entries
-        .iter()
-        .rfind(|(name, _)| name.to_lowercase() == key)
-        .map(|(_, value)| value)
-}
-
-fn dict_signals_failure(blob: &Value) -> Result<bool, Aborted> {
-    for key in EXIT_CODE_KEYS {
-        if let Some(value) = lower_get(blob, key) {
-            match value {
-                // `isinstance(v, bool)` is checked FIRST, and `bool` is a
-                // subclass of `int` in Python — a `True` exit_code is skipped,
-                // not treated as 1.
-                Value::Bool(_) => continue,
-                Value::Int(number) if *number != 0 => return Ok(true),
-                Value::Str(text) if py_int_str(text)?.is_some_and(|number| number != 0) => {
-                    return Ok(true);
-                }
-                // A FLOAT is not an int: `isinstance(1.0, int)` is False, so a
-                // float exit code is silently ignored. Bug-for-bug.
-                _ => {}
-            }
-        }
-    }
-    for key in ERROR_FLAG_KEYS {
-        if let Some(value) = lower_get(blob, key) {
-            match value {
-                Value::Bool(true) => return Ok(true),
-                Value::Str(text) if !text.trim().is_empty() => return Ok(true),
-                _ => {}
-            }
-        }
-    }
-    Ok(matches!(
-        lower_get(blob, "success"),
-        Some(Value::Bool(false))
-    ))
-}
-
-/// `v.strip().lstrip("-").isdigit()` and then, only if that passed, `int(v)`.
-///
-/// Two things about that pair are load-bearing and neither is obvious:
-///
-/// * **The guard and the parse disagree.** `lstrip("-")` removes *every* leading
-///   `-`, so `"--5"` passes `isdigit()` and then `int("--5")` **raises**. The
-///   exception escapes `_tool_call_failed`, escapes `_classify`, and is caught by
-///   `run`'s blanket `except` — so the fire records nothing and prints nothing.
-///   That is [`Aborted`]: not "this key is not a number", but "this whole hook
-///   fire is over". Returning `None` instead would record a row Python never
-///   records.
-/// * **`str.isdigit()` is Unicode-aware** (True for `"١٢٣"`) and `int()` accepts
-///   those digits too, so the reference parses non-ASCII numerals. This narrows
-///   to ASCII: Claude Code writes exit codes as ASCII, so the difference is
-///   unreachable rather than a behaviour change — recorded because "ASCII
-///   digits" is a decision, not an accident.
-///
-/// `Ok(None)` = not an integer-shaped string at all (the ordinary case).
-fn py_int_str(text: &str) -> Result<Option<i64>, Aborted> {
-    let stripped = text.trim();
-    let body = stripped.trim_start_matches('-');
-    if body.is_empty() || !body.chars().all(|c| c.is_ascii_digit()) {
-        return Ok(None); // `isdigit()` said no — the key is simply skipped
-    }
-    // `isdigit()` said yes, so `int()` runs. It accepts at most one sign.
-    let signs = stripped.len() - body.len();
-    if signs > 1 {
-        return Err(Aborted);
-    }
-    let mut value: i64 = 0;
-    for ch in body.chars() {
-        // A digit run longer than i64 is a Python int in the reference and
-        // never zero, so saturating keeps the `!= 0` answer exact.
-        value = value
-            .saturating_mul(10)
-            .saturating_add(i64::from(ch.to_digit(10).unwrap_or(0)));
-    }
-    Ok(Some(if signs == 1 { -value } else { value }))
-}
-
-/// `handlers._extract_exit_code`.
-fn extract_exit_code(payload: &Value) -> Result<Option<i64>, Aborted> {
-    for key in ["tool_response", "tool_input"] {
-        let Some(blob @ Value::Object(_)) = payload.get(key) else {
-            continue;
-        };
-        for candidate in EXIT_CODE_KEYS {
-            if let Some(value) = lower_get(blob, candidate) {
-                match value {
-                    Value::Bool(_) => continue,
-                    Value::Int(number) => return Ok(Some(*number)),
-                    Value::Str(text) => {
-                        if let Some(number) = py_int_str(text)? {
-                            return Ok(Some(number));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    Ok(None)
-}
-
-/// `handlers._extract_error_summary` — a short, single-line excerpt, *not* full
-/// stdout/stderr.
-fn extract_error_summary(payload: &Value) -> Option<String> {
-    let blob @ Value::Object(_) = payload.get("tool_response")? else {
-        return None;
-    };
-    for key in ["error", "message", "stderr"] {
-        if let Some(Value::Str(text)) = lower_get(blob, key)
-            && !text.trim().is_empty()
-        {
-            // `v.strip().splitlines()[0].strip()`.
-            let line = text.trim().split('\n').next().unwrap_or("").trim();
-            // `line[:500] + ("…" if len(line) > 500 else "")` — note this is
-            // NOT `pystr::clip`: the ellipsis is *appended* to a full-width
-            // 500-character slice, so the result can be 501 characters.
-            return Some(if pystr::len_chars(line) > TRUNCATE {
-                format!("{}…", pystr::head(line, TRUNCATE))
-            } else {
-                line.to_string()
-            });
-        }
-    }
-    None
 }
 
 // ── correction heuristic ────────────────────────────────────────────────────
@@ -741,6 +555,7 @@ mod tests {
             weights: (0.5, 0.2, 0.3),
             now_micros: 1_785_456_000_000_000,
             cwd: PathBuf::from("/home/u/proj"),
+            project_dir: None,
             config: None,
             proactive_disabled: None,
             recall_timeout: None,
@@ -802,90 +617,64 @@ mod tests {
         assert_eq!(other, obj(&[("available", Value::Bool(false))]));
     }
 
-    #[test]
-    fn a_successful_tool_call_records_nothing() {
-        let payload = obj(&[(
-            "tool_response",
-            obj(&[
-                ("exit_code", Value::Int(0)),
-                ("stdout", Value::Str("ok".into())),
-            ]),
-        )]);
-        assert!(classify("staxtrace-post-tool-use", &payload, false, &env()).is_none());
+    /// What Claude Code hands over when a shell command failed.
+    fn failed(session: &str, command: &str, error: &str) -> Value {
+        obj(&[
+            ("session_id", Value::Str(session.into())),
+            ("cwd", Value::Str("/home/u/proj".into())),
+            ("hook_event_name", Value::Str("PostToolUseFailure".into())),
+            ("tool_name", Value::Str("Bash".into())),
+            (
+                "tool_input",
+                obj(&[("command", Value::Str(command.into()))]),
+            ),
+            ("error", Value::Str(error.into())),
+            ("is_interrupt", Value::Bool(false)),
+        ])
+    }
+
+    fn with(payload: &Value, key: &str, value: Value) -> Value {
+        let Value::Object(mut entries) = payload.clone() else {
+            panic!("object");
+        };
+        entries.retain(|(name, _)| name != key);
+        entries.push((key.to_string(), value));
+        Value::Object(entries)
     }
 
     #[test]
-    fn a_bool_exit_code_is_skipped_not_coerced() {
-        // `isinstance(v, bool): continue` runs BEFORE the int test, and in
-        // Python `True` IS an int. Recording it as 1 would be wrong.
-        let payload = obj(&[("tool_response", obj(&[("exit_code", Value::Bool(true))]))]);
-        assert_eq!(tool_call_failed(&payload), Ok(false));
-        assert_eq!(extract_exit_code(&payload), Ok(None));
+    fn a_failed_command_is_recorded_without_the_command() {
+        let payload = failed("s", "make test", "Exit code 2\nmake: *** No rule\n");
+        let (kind, stored) =
+            classify("staxtrace-post-tool-use", &payload, false, &env()).expect("failure row");
+        assert_eq!(kind, KIND_FAILURE);
+        assert_eq!(
+            pyjson::dumps_default(&stored),
+            r#"{"hook_event_name": "PostToolUseFailure", "tool_name": "Bash", "exit_code": 2, "cwd": "/home/u/proj", "error_summary": "make: *** No rule"}"#
+        );
+        let long = failed("s", "make test", &format!("Error: {}", "x".repeat(600)));
+        let (_, stored) = classify("staxtrace-post-tool-use", &long, false, &env()).expect("row");
+        let summary = stored.get("error_summary").and_then(Value::as_str);
+        assert_eq!(summary.map(pystr::len_chars), Some(500));
+        assert!(stored.get("exit_code").is_none(), "it had none");
     }
 
     #[test]
-    fn a_float_exit_code_is_invisible() {
-        // `isinstance(1.0, int)` is False. Bug-for-bug.
-        let payload = obj(&[("tool_response", obj(&[("exit_code", Value::Float(1.0))]))]);
-        assert_eq!(tool_call_failed(&payload), Ok(false));
-    }
-
-    #[test]
-    fn failure_is_detected_through_every_documented_shape() {
-        assert_eq!(
-            tool_call_failed(&obj(&[(
-                "tool_response",
-                obj(&[("exitCode", Value::Int(2))])
-            )])),
-            Ok(true)
-        );
-        assert_eq!(
-            tool_call_failed(&obj(&[(
-                "tool_response",
-                obj(&[("returncode", Value::Str("-1".into()))])
-            )])),
-            Ok(true)
-        );
-        assert_eq!(
-            tool_call_failed(&obj(&[(
-                "tool_response",
-                obj(&[("is_error", Value::Bool(true))])
-            )])),
-            Ok(true)
-        );
-        assert_eq!(
-            tool_call_failed(&obj(&[(
-                "tool_response",
-                obj(&[("error", Value::Str("boom".into()))])
-            )])),
-            Ok(true)
-        );
-        assert_eq!(
-            tool_call_failed(&obj(&[(
-                "tool_response",
-                obj(&[("success", Value::Bool(false))])
-            )])),
-            Ok(true)
-        );
-        // A LIST of blocks, one of which errored.
-        assert_eq!(
-            tool_call_failed(&obj(&[(
-                "tool_response",
-                Value::Array(vec![
-                    obj(&[("text", Value::Str("fine".into()))]),
-                    obj(&[("is_error", Value::Bool(true))]),
-                ])
-            )])),
-            Ok(true)
-        );
-        // An empty error string is NOT a failure.
-        assert_eq!(
-            tool_call_failed(&obj(&[(
-                "tool_response",
-                obj(&[("error", Value::Str("   ".into()))])
-            )])),
-            Ok(false)
-        );
+    fn what_did_not_fail_is_not_recorded() {
+        let payload = failed("s", "make test", "Exit code 130");
+        let recorded =
+            |payload: &Value| classify("staxtrace-post-tool-use", payload, false, &env()).is_some();
+        assert!(recorded(&payload));
+        // The user stopped it.
+        assert!(!recorded(&with(
+            &payload,
+            "is_interrupt",
+            Value::Bool(true)
+        )));
+        // An entry from an older version runs after a tool that worked.
+        let worked = Value::Str("PostToolUse".into());
+        assert!(!recorded(&with(&payload, "hook_event_name", worked)));
+        assert!(!recorded(&obj(&[])));
     }
 
     #[test]
@@ -929,27 +718,8 @@ mod tests {
     }
 
     #[test]
-    fn metadata_only_is_the_default_and_drops_nulls() {
-        let payload = obj(&[
-            ("tool_response", obj(&[("exit_code", Value::Int(3))])),
-            ("tool_name", Value::Str("Bash".into())),
-            // No `cwd` at all → the key must not appear in the stored metadata.
-        ]);
-        let (kind, stored) =
-            classify("staxtrace-post-tool-use", &payload, false, &env()).expect("failure row");
-        assert_eq!(kind, KIND_FAILURE);
-        assert_eq!(
-            pyjson::dumps_default(&stored),
-            r#"{"hook_event_name": "PostToolUse", "tool_name": "Bash", "exit_code": 3}"#
-        );
-    }
-
-    #[test]
     fn capture_content_stores_the_whole_payload_verbatim() {
-        let payload = obj(&[
-            ("tool_response", obj(&[("exit_code", Value::Int(3))])),
-            ("prompt", Value::Str("secret".into())),
-        ]);
+        let payload = failed("s", "make test", "Exit code 3");
         let (_, stored) =
             classify("staxtrace-post-tool-use", &payload, true, &env()).expect("failure row");
         assert_eq!(
@@ -1175,23 +945,12 @@ mod tests {
         let scratch = Scratch::new("capture-matrix");
         let env = scratch_env(&scratch, 1_785_456_000_000_000);
 
-        let successful_tool = obj(&[
-            ("session_id", Value::Str("tool-ok".into())),
-            ("tool_response", obj(&[("exit_code", Value::Int(0))])),
-        ]);
-        let _ = run("staxtrace-post-tool-use", &successful_tool, false, &env);
-        let failed_tool = obj(&[
-            ("session_id", Value::Str("tool-failed".into())),
-            ("tool_name", Value::Str("Bash".into())),
-            (
-                "tool_response",
-                obj(&[
-                    ("exit_code", Value::Int(7)),
-                    ("stderr", Value::Str("boom\nmore".into())),
-                ]),
-            ),
-        ]);
-        let _ = run("staxtrace-post-tool-use", &failed_tool, false, &env);
+        let failed_tool = failed("tool-failed", "make test", "Exit code 7\nboom\nmore");
+        let worked = Value::Str("PostToolUse".into());
+        let successful_tool = with(&failed_tool, "hook_event_name", worked);
+        for payload in [&successful_tool, &failed_tool] {
+            let _ = run("staxtrace-post-tool-use", payload, false, &env);
+        }
         let _ = run(
             "staxtrace-user-prompt",
             &obj(&[
@@ -1264,11 +1023,7 @@ mod tests {
         drop(conn);
 
         let content_env = scratch_env(&scratch, 1_785_456_000_000_001);
-        let full_payload = obj(&[
-            ("session_id", Value::Str("content".into())),
-            ("tool_response", obj(&[("exit_code", Value::Int(9))])),
-            ("private_field", Value::Str("opted-in".into())),
-        ]);
+        let full_payload = failed("content", "make test", "Exit code 9");
         let _ = run("staxtrace-post-tool-use", &full_payload, true, &content_env);
         let conn = Connection::open(&content_env.store_path).expect("open content row");
         let stored: String = conn
@@ -1287,7 +1042,7 @@ mod tests {
 
         type EventTable = &'static [(&'static str, &'static str)];
         type FamilyIds = &'static [&'static str];
-        let registries: [(EventTable, FamilyIds); 4] = [
+        let registries: [(EventTable, FamilyIds); 3] = [
             (
                 templates::EVENT_HOOK_IDS.as_slice(),
                 templates::HOOK_IDS.as_slice(),
@@ -1299,10 +1054,6 @@ mod tests {
             (
                 templates::RECALL_EVENT_HOOK_IDS.as_slice(),
                 templates::RECALL_HOOK_IDS.as_slice(),
-            ),
-            (
-                templates::NUDGE_EVENT_HOOK_IDS.as_slice(),
-                templates::NUDGE_HOOK_IDS.as_slice(),
             ),
         ];
         let mut installed = Vec::new();
@@ -1365,53 +1116,5 @@ mod tests {
                 "{hook_id} maps to a different installed event"
             );
         }
-    }
-
-    #[test]
-    fn the_error_summary_takes_the_first_line_and_truncates_at_501() {
-        let long = "x".repeat(600);
-        let payload = obj(&[(
-            "tool_response",
-            obj(&[("stderr", Value::Str(format!("{long}\nsecond line")))]),
-        )]);
-        let summary = extract_error_summary(&payload).expect("summary");
-        assert_eq!(
-            pystr::len_chars(&summary),
-            501,
-            "500 chars plus the ellipsis"
-        );
-        assert!(summary.ends_with('…'));
-
-        let payload = obj(&[(
-            "tool_response",
-            obj(&[("error", Value::Str("  boom\nrest  ".into()))]),
-        )]);
-        assert_eq!(extract_error_summary(&payload).as_deref(), Some("boom"));
-    }
-
-    #[test]
-    fn a_double_signed_exit_code_aborts_the_fire_like_pythons_int_does() {
-        // `"--5".lstrip("-").isdigit()` is True and `int("--5")` then RAISES.
-        // `run`'s blanket except swallows it: no row, no output.
-        assert_eq!(py_int_str("--5"), Err(Aborted));
-        assert_eq!(py_int_str("-5"), Ok(Some(-5)));
-        assert_eq!(py_int_str(" 7 "), Ok(Some(7)));
-        assert_eq!(py_int_str("7a"), Ok(None));
-        assert_eq!(py_int_str("-"), Ok(None));
-        let payload = obj(&[(
-            "tool_response",
-            obj(&[("exit_code", Value::Str("--5".into()))]),
-        )]);
-        assert_eq!(tool_call_failed(&payload), Err(Aborted));
-        assert!(classify("staxtrace-post-tool-use", &payload, false, &env()).is_none());
-    }
-
-    #[test]
-    fn the_case_insensitive_lookup_lets_the_last_duplicate_win() {
-        // `{str(k).lower(): v for k, v in d.items()}` — a later key overwrites.
-        let blob = obj(&[("Code", Value::Int(0)), ("code", Value::Int(7))]);
-        assert_eq!(dict_signals_failure(&blob), Ok(true));
-        let blob = obj(&[("code", Value::Int(7)), ("CODE", Value::Int(0))]);
-        assert_eq!(dict_signals_failure(&blob), Ok(false));
     }
 }

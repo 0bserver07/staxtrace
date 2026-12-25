@@ -9,27 +9,22 @@
 //! this port's process floor at **0.94 ms**, 176× lower, and wave 6 measures the
 //! whole fire end to end rather than asserting it.
 //!
-//! ## The nine entry points
-//!
-//! `hooks/` exposes exactly nine hook ids, in four families. Enumerated here
-//! because "the inject hook" is three of nine, and the other six are where the
-//! writes and the subprocesses live:
+//! ## The eight entry points
 //!
 //! | family | id | event | matcher | what it does |
 //! |---|---|---|---|---|
-//! | capture | `stackunderflow-post-tool-use` | PostToolUse | `Bash` | **writes** a `failure` row |
-//! | capture | `stackunderflow-user-prompt` | UserPromptSubmit | — | **writes** a `correction` row |
-//! | capture | `stackunderflow-stop` | Stop | — | **writes** a `boundary` row + session totals |
-//! | capture | `stackunderflow-pre-compact` | PreCompact | — | **writes** a `snapshot` row |
-//! | inject | `stackunderflow-inject-session-start` | SessionStart | — | reads: the project digest |
-//! | inject | `stackunderflow-inject-user-prompt` | UserPromptSubmit | — | reads: matching past decisions |
-//! | inject | `stackunderflow-inject-pre-tool-use` | PreToolUse | `Edit|Write|MultiEdit` | reads: the file's failure modes |
-//! | recall | `stackunderflow-pretool-recall` | PreToolUse | `Edit|Write|Bash` | **spawns** `memory file --json` |
-//! | nudge | `stackunderflow-posttool-nudge` | PostToolUse | `Bash` | reads two JSON sidecars |
+//! | capture | `staxtrace-post-tool-use` | PostToolUseFailure | `Bash` | **writes** a `failure` row |
+//! | capture | `staxtrace-user-prompt` | UserPromptSubmit | — | **writes** a `correction` row |
+//! | capture | `staxtrace-stop` | Stop | — | **writes** a `boundary` row + session totals |
+//! | capture | `staxtrace-pre-compact` | PreCompact | — | **writes** a `snapshot` row |
+//! | inject | `staxtrace-inject-session-start` | SessionStart | — | reads: the project digest |
+//! | inject | `staxtrace-inject-user-prompt` | UserPromptSubmit | — | reads: what was said before |
+//! | inject | `staxtrace-inject-pre-tool-use` | PreToolUse | `Edit|Write|MultiEdit` | reads: messages of other sessions |
+//! | recall | `staxtrace-pretool-recall` | PreToolUse | `Edit|Write|Bash` | **spawns** `memory file --json` |
 //!
 //! Capture and injection are independently opt-in (`hooks install` /
-//! `hooks install --inject`); the proactive governance layer the last two ride
-//! on is opt-in again on top of that, and off by default.
+//! `hooks install --inject`); [`proactive`], which counts what recall says and
+//! remembers failed commands, is opt-in again on top of that (`--proactive`).
 //!
 //! ## Is the hook path read-only?
 //!
@@ -44,9 +39,8 @@
 //!   recorded fire.
 //! * **Recall — read-only itself, but it spawns a process** that is the Python
 //!   CLI and therefore writes whatever that writes (DIV-026's telemetry).
-//! * **Nudge / governance — never `store.db`,** by explicit design in the
-//!   reference: two small locked JSON files in the app dir, so a hook cannot
-//!   contend with the ingest writer. Preserved exactly.
+//! * **The reminders — never `store.db`:** one small locked JSON file next to
+//!   it, so a hook cannot contend with the ingest writer.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -56,7 +50,6 @@ pub mod handlers;
 pub mod inject;
 pub mod install;
 pub mod jsonerr;
-pub mod patterns;
 pub mod proactive;
 pub mod pystr;
 pub mod recall;

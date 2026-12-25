@@ -36,7 +36,7 @@ use stax_hooks::repair as repairer;
 use stax_hooks::templates;
 
 use crate::click::Output;
-use crate::pyclock;
+use crate::{pyclock, settings};
 
 /// `stax hooks` — the verb group.
 #[derive(Debug, Args)]
@@ -66,6 +66,12 @@ pub enum HooksVerb {
         /// default.
         #[arg(long)]
         inject: bool,
+        /// The same, but remind the agent less often: at most three times in a
+        /// session and never twice of the same thing. Also remember which commands
+        /// failed, and say so when another session is about to run one again.
+        /// Turns on the setting `proactive_enabled`.
+        #[arg(long)]
+        proactive: bool,
     },
     /// Rewrite stale staxtrace hook entries in place (changes nothing else).
     Repair {
@@ -114,7 +120,15 @@ pub fn run_hooks(args: &HooksArgs) -> Result<Output> {
             dry_run,
             capture_content,
             inject,
-        } => install(scope, *dry_run, *capture_content, *inject, &env),
+            proactive,
+        } => {
+            let inject = *inject || *proactive;
+            let mut out = install(scope, *dry_run, *capture_content, inject, &env);
+            if *proactive && out.code == 0 {
+                out.stdout.push_str(turn_on_reminders(*dry_run)?);
+            }
+            out
+        }
         HooksVerb::Repair { scope, dry_run } => repair(scope, *dry_run, &env),
         HooksVerb::Run {
             hook_id,
@@ -235,6 +249,20 @@ pub fn install(
         );
     }
     Output::ok(out)
+}
+
+/// `--proactive`: the setting that the hooks look at.
+fn turn_on_reminders(dry_run: bool) -> Result<&'static str> {
+    if dry_run {
+        return Ok("  would set proactive_enabled to true\n");
+    }
+    match settings::persist("proactive_enabled", Value::Bool(true)) {
+        Ok(()) => {
+            Ok("  reminders:       counted, and about failed commands too (proactive_enabled)\n")
+        }
+        Err(settings::PersistError::Io(error)) => Err(error),
+        Err(settings::PersistError::Value(message)) => Err(anyhow::anyhow!(message)),
+    }
 }
 
 /// `', '.join(sorted(set(xs)))`.
@@ -521,7 +549,7 @@ mod tests {
         assert!(out.stdout.contains("  would write the 'hooks' block:\n"));
         assert!(out.stdout.contains("    {\n"), "{}", out.stdout);
         assert!(
-            out.stdout.contains("      \"PostToolUse\": ["),
+            out.stdout.contains("      \"PostToolUseFailure\": ["),
             "{}",
             out.stdout
         );

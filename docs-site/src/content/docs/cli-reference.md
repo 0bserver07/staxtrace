@@ -1131,6 +1131,7 @@ a file for example. See [hooks](https://github.com/0bserver07/staxtrace/blob/mai
 | `--dry-run` | Show what would change; write nothing |
 | `--capture-content` | Store all that the hooks are given (prompts, what tools printed), not only that something happened. Off by default |
 | `--inject` | Also install the hooks that tell the agent what staxtrace knows: when a session starts, at a prompt, and before a file is changed. Off by default |
+| `--proactive` | The same, but remind the agent less often: at most three times in a session and never twice of the same thing. Also remember which commands failed, and say so when another session is about to run one again. Turns on the setting `proactive_enabled` |
 <!-- end -->
 
 ### `stax hooks status`
@@ -1265,11 +1266,10 @@ The environment comes before `~/.staxtrace/config.json`.
 | `model_aliases` | | none | set with [`stax cfg model-alias`](#stax-cfg-model-alias-set) |
 | `discovery_budget_tokens` | `STAXTRACE_DISCOVERY_BUDGET_TOKENS` | `2000` | how many tokens a memory search may print |
 | `discovery_rank_weights` | `STAXTRACE_DISCOVERY_RANK_WEIGHTS` | `0.5,0.2,0.3` | what counts in their order: how recent, how costly, how relevant |
-| `proactive_enabled` | `STAXTRACE_PROACTIVE_ENABLED` | `false` | let the hooks speak up unasked, see [hooks](https://github.com/0bserver07/staxtrace/blob/main/docs/hooks.md) |
-| `proactive_types` | `STAXTRACE_PROACTIVE_TYPES` | `command-cluster,file-risk` | about what |
+| `proactive_enabled` | `STAXTRACE_PROACTIVE_ENABLED` | `false` | [count the reminders](https://github.com/0bserver07/staxtrace/blob/main/docs/hooks.md#fewer-reminders-and-one-more-kind) of the hooks, and remind of failed commands too |
+| `proactive_types` | `STAXTRACE_PROACTIVE_TYPES` | `failed-command,file-risk` | about what |
 | `proactive_max_per_session` | `STAXTRACE_PROACTIVE_MAX_PER_SESSION` | `3` | how often in a session |
 | `proactive_cooldown_hours` | `STAXTRACE_PROACTIVE_COOLDOWN_HOURS` | `24` | how long before the same is said again |
-| `proactive_dismiss_suppress_after` | | `3` | after how many dismissals a hint stays away |
 
 `auto_reindex_on_ingest`, `currency`, `log_level`, `max_date_range_days` and
 `messages_initial_load` are still accepted and have no effect on what you see.

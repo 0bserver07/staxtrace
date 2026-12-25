@@ -1450,30 +1450,23 @@ export interface PatternsReportData {
 export interface PatternsResponse {
   project: string | null
   since: string
+  dismissed: DismissedReminders
   report: PatternsReportData
 }
 
-/** The nudge kinds the "What almost bit me" panel can dismiss —
- * `proactive.TYPE_*` / `routes/patterns.py::_DISMISS_TYPES`. */
-export type NudgeType = 'command-cluster' | 'file-risk' | 'error-signature'
+/** What the hooks remind the agent of, by the names in `proactive_types`. */
+export type ReminderType = 'failed-command' | 'file-risk'
 
-/** Body for `POST /api/patterns/dismiss` — `routes/patterns.py::DismissRequest`.
- *
- * `scope: 'type'` mutes the whole kind; `scope: 'fingerprint'` (default) mutes
- * this specific nudge. For fingerprint scope, `target_key` + `counts` are fed
- * through the same signal builder Tier-1 uses, so the dismissed fingerprint is
- * byte-identical to the one the in-session hook governance reads. */
-export interface DismissPatternRequest {
-  type: NudgeType
-  scope?: 'fingerprint' | 'type'
-  target_key?: string
-  counts?: [number, number]
+/** What the agent is not told any more: whole types, and files of the report. */
+export interface DismissedReminders {
+  types: ReminderType[]
+  files: string[]
 }
 
-export interface DismissPatternResponse {
-  ok: boolean
-  scope: 'fingerprint' | 'type'
-  dismissed: string
+/** `POST /api/patterns/dismiss`: one file, or without it all of the type. */
+export interface Dismissal {
+  type: ReminderType
+  target_key?: string
 }
 
 // ---------------------------------------------------------------------------

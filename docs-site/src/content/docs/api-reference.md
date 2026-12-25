@@ -130,7 +130,8 @@ between versions, use the `--json` of the [memory commands](/staxtrace/cli-refer
 | GET | [`/api/benchmark`](#get-apibenchmark) | Which model did best on your own work |
 | GET | [`/api/benchmark/recommend`](#get-apibenchmarkrecommend) | Which model to take for a task |
 | GET | [`/api/patterns`](#get-apipatterns) | Errors, commands and files that keep coming back |
-| POST | [`/api/patterns/dismiss`](#post-apipatternsdismiss) | Stop hints about a pattern |
+| POST | [`/api/patterns/dismiss`](#post-apipatternsdismiss) | Don't warn the agent about something |
+| POST | [`/api/patterns/restore`](#post-apipatternsrestore) | Warn about everything again |
 | GET | [`/api/worktrees`](#get-apiworktrees) | Git worktrees the agents worked in |
 | POST | [`/api/worktrees/attribute`](#post-apiworktreesattribute) | Count old worktrees for their project |
 | GET | [`/api/context-budget`](#get-apicontext-budget) | How many tokens a Claude Code session starts with |
@@ -2031,7 +2032,8 @@ and `log_path` narrow it down.
 
 ### GET /api/patterns
 
-Errors, commands and files that keep coming back.
+Errors, commands and files that keep coming back. `dismissed` says about which of them the
+hooks don't warn the agent.
 
 | Parameter | Default | |
 | --- | --- | --- |
@@ -2042,6 +2044,7 @@ Errors, commands and files that keep coming back.
 {
   "project": "-Users-anna-code-shop",
   "since": "90d",
+  "dismissed": {"types": [], "files": []},
   "report": {
     "window": {"since": "2026-09-24T20:14:34+00:00", "days": 90},
     "sources": {"message_tool_mart": true},
@@ -2079,13 +2082,21 @@ Errors, commands and files that keep coming back.
 
 ### POST /api/patterns/dismiss
 
-Stop hints about a pattern.
+Don't warn the agent about something, see [hooks](https://github.com/0bserver07/staxtrace/blob/main/docs/hooks.md#what-the-agent-is-told).
 
-`type` is `command-cluster`, `file-risk` or `error-signature`. With `target_key` and `counts`
-it is only about that one pattern, otherwise about all of the type.
+`type` is `file-risk` or `failed-command`. With `target_key`, the path of a file, it is about
+that file only, otherwise about everything of the type.
 
 ```json
 {"ok": true, "scope": "fingerprint", "dismissed": "0e22cb6fbad4f7502374c6c163fb8fc2873f1c7d"}
+```
+
+### POST /api/patterns/restore
+
+Warn about everything again.
+
+```json
+{"ok": true}
 ```
 
 ### GET /api/worktrees
@@ -2548,10 +2559,9 @@ All settings.
     "discovery_budget_tokens": 2000,
     "discovery_rank_weights": "0.5,0.2,0.3",
     "proactive_enabled": false,
-    "proactive_types": "command-cluster,file-risk",
+    "proactive_types": "failed-command,file-risk",
     "proactive_max_per_session": 3,
-    "proactive_cooldown_hours": 24,
-    "proactive_dismiss_suppress_after": 3
+    "proactive_cooldown_hours": 24
   },
   "currency": {"code": "USD", "symbol": "$", "rate_from_usd": 1.0, "warning": null}
 }

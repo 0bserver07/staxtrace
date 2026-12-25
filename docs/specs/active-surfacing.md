@@ -2,12 +2,22 @@
 
 *Design spec for issue #97. Product design owned by the maintainer — this is a spec, not an implementation. No code, no schema migration, no version edits.*
 
-> **Status:** Phase 0 (governance retrofit), Phase 1 (command-cluster nudge), and
-> **Phase 2 (error-signature foresight + "What almost bit me" dashboard panel)**
-> have shipped (`python-legacy: hooks/proactive.py`, `hooks/handlers.py`+`templates.py`,
-> `routes/patterns.py`, `stackunderflow-ui/.../CodingHealthTab.tsx`). Phase 3
-> (prompt-similarity) remains speculative / embeddings-gated. See §9 for the
-> per-phase "as built" notes.
+> **How it ended up.** The limits on how often something is said (phase 0) are as
+> described here. The two kinds of nudges are not, because neither held up on real
+> sessions. In 65 days with 409 Claude Code sessions:
+>
+> - *Command clusters* (phase 1), "`cargo test` failed in 3 recent sessions", would have
+>   spoken up 22 times, and once the command then failed.
+> - *Error signatures* (phase 2) told what sessions did after the same error. In 7 of 39
+>   cases an earlier session had got past it, and mostly the step was of no use.
+> - Neither ever ran in the Rust version: nothing wrote the file they read from, and the
+>   event they were installed for only fires after a tool that worked.
+>
+> What does hold is narrower: the *very same command line* failed when it last ran in
+> another session. It failed again in all 4 cases. That is the reminder there is now, see
+> [`docs/hooks.md`](../hooks.md#fewer-reminders-and-one-more-kind) and
+> `rust/crates/stax-hooks/src/proactive.rs`. Phase 3, prompts that resemble those of a
+> failed session, was not built.
 
 ## 0. Corrections to the issue body (read first)
 

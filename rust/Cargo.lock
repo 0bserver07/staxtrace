@@ -2176,6 +2176,7 @@ dependencies = [
  "stax-adapters",
  "stax-core",
  "stax-etl",
+ "stax-hooks",
  "stax-memory",
  "stax-reports",
  "stax-sync",
