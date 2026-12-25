@@ -52,10 +52,9 @@ impl Drop for Scratch {
 fn fixture_path(relative: &str) -> String {
     let root = stax_core::queries::paths::canonical(&std::env::temp_dir())
         .expect("canonical temporary root");
-    root.join("stax-fts-query-fixture")
-        .join(relative)
-        .to_string_lossy()
-        .into_owned()
+    let root = root.join("stax-fts-query-fixture");
+    let path = relative.split('/').fold(root, |dir, name| dir.join(name));
+    path.to_string_lossy().into_owned()
 }
 
 /// Schema v030, trimmed to what discovery reads. `messages` is a UNION-ALL view

@@ -1455,8 +1455,15 @@ pub mod paths {
         &path[..length]
     }
 
+    /// `path` as it stands in JSON, where each backslash is doubled.
+    #[must_use]
+    pub fn in_json(path: &str) -> String {
+        path.replace('\\', r"\\")
+    }
+
     /// What `path` has between its folders.
-    fn separator(path: &str) -> char {
+    #[must_use]
+    pub fn separator(path: &str) -> char {
         if path.contains('\\') && !path.starts_with('/') {
             '\\'
         } else {
@@ -1841,22 +1848,20 @@ pub mod rank {
     /// `discovery._relevance_in_path`.
     #[must_use]
     pub fn relevance_in_path(resolved: &str) -> Relevance {
-        let target = resolved.trim_end_matches('/').to_string();
+        let target = super::paths::normalize_path(resolved);
         Box::new(move |session_match: &SessionMatch| {
-            let project = session_match.project_path.trim_end_matches('/');
+            let project = super::paths::normalize_path(&session_match.project_path);
             if project.is_empty() {
-                return 0.0;
+                0.0
+            } else if project == target {
+                1.0
+            } else if super::paths::is_ancestor(&project, &target) {
+                0.5
+            } else if super::paths::is_ancestor(&target, &project) {
+                0.25
+            } else {
+                0.0
             }
-            if project == target {
-                return 1.0;
-            }
-            if target.starts_with(&format!("{project}/")) {
-                return 0.5;
-            }
-            if project.starts_with(&format!("{target}/")) {
-                return 0.25;
-            }
-            0.0
         })
     }
 
@@ -3226,19 +3231,20 @@ fn touching_file(
     budget: Option<&rank::Budget>,
 ) -> Result<(Vec<SessionMatch>, Option<BudgetedResult>)> {
     let resolved = paths::resolve_input_path(file_path);
-    let pattern = format!("%{resolved}%");
 
     // The calls are on record in a mart, by file. Without it the names have to
     // be looked for in the messages, and what was only said about the file
     // always does.
     let any_mode = mode == outcome::Mode::Any;
     let calls = file_calls(conn, &resolved, None, mode)?;
-    let mut looked_in = Vec::new();
+    let (mut looked_in, mut named) = (Vec::new(), Vec::new());
     if calls.is_none() {
-        looked_in.push("m.tools_json LIKE ?1");
+        looked_in.push("m.tools_json LIKE ?");
+        named.push(format!("%{}%", paths::in_json(&resolved)));
     }
     if any_mode {
-        looked_in.push("m.content_text LIKE ?1");
+        looked_in.push("m.content_text LIKE ?");
+        named.push(format!("%{resolved}%"));
     }
     let rows = if looked_in.is_empty() {
         Vec::new()
@@ -3250,7 +3256,7 @@ fn touching_file(
              WHERE ({})",
             looked_in.join(" OR ")
         ))?
-        .query_map([&pattern], |row| {
+        .query_map(rusqlite::params_from_iter(&named), |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, Option<String>>(1)?.unwrap_or_default(),
@@ -3643,8 +3649,9 @@ fn narrow_to_file(
          WHERE m.tools_json LIKE ? OR m.content_text LIKE ?",
     )?;
     let sub_agents = SubAgents::of(conn)?;
+    let called_with = format!("%{}%", paths::in_json(&resolved));
     let mut touched: HashSet<i64> = stmt
-        .query_map([&pattern, &pattern], |row| row.get::<_, i64>(0))?
+        .query_map([&called_with, &pattern], |row| row.get::<_, i64>(0))?
         .map(|session_fk| Ok(sub_agents.session(session_fk?)))
         .collect::<rusqlite::Result<HashSet<_>>>()?;
     let calls = file_calls(conn, &resolved, None, outcome::Mode::Any)?.unwrap_or_default();
@@ -3850,11 +3857,15 @@ fn file_calls(
     }
 
     let tools = outcome::tool_names(mode);
-    // Everything under a directory sorts between `dir/` and `dir0`.
+    // Everything under a folder sorts between `dir/` and `dir0`, or `dir\` and `dir]`.
+    let (from, to) = match paths::separator(resolved) {
+        '/' => ('/', '0'),
+        _ => ('\\', ']'),
+    };
     let mut params = vec![
         Value::Text(resolved.to_owned()),
-        Value::Text(format!("{resolved}/")),
-        Value::Text(format!("{resolved}0")),
+        Value::Text(format!("{resolved}{from}")),
+        Value::Text(format!("{resolved}{to}")),
         Value::Text(since_iso.unwrap_or_default().to_owned()),
     ];
     params.extend(tools.iter().map(|name| Value::Text((*name).to_owned())));
@@ -3935,8 +3946,8 @@ fn places_of_edits(
          FROM messages m JOIN sessions s ON s.id = m.session_fk \
          WHERE m.tools_json LIKE ?",
     );
-    let mut params: Vec<rusqlite::types::Value> =
-        vec![rusqlite::types::Value::Text(format!("%{resolved}%"))];
+    let called_with = format!("%{}%", paths::in_json(resolved));
+    let mut params = vec![rusqlite::types::Value::Text(called_with)];
     if let Some(iso) = since_iso {
         sql.push_str(" AND m.timestamp >= ?");
         params.push(rusqlite::types::Value::Text(iso.to_string()));
@@ -4025,7 +4036,6 @@ pub fn file_risk_summary(
 ) -> Result<RiskSummary> {
     let since_iso = pytime::parse_since(since)?;
     let resolved = paths::resolve_input_path(path);
-    let pattern = format!("%{resolved}%");
 
     let calls = file_calls(conn, &resolved, since_iso.as_deref(), outcome::Mode::Any)?;
     let sub_agents = SubAgents::of(conn)?;
@@ -4040,9 +4050,9 @@ pub fn file_risk_summary(
              FROM messages m JOIN sessions s ON s.id = m.session_fk \
              WHERE (m.tools_json LIKE ? OR m.content_text LIKE ?)",
         );
-        let mut params: Vec<rusqlite::types::Value> = vec![
-            rusqlite::types::Value::Text(pattern.clone()),
-            rusqlite::types::Value::Text(pattern.clone()),
+        let mut params = vec![
+            rusqlite::types::Value::Text(format!("%{}%", paths::in_json(&resolved))),
+            rusqlite::types::Value::Text(format!("%{resolved}%")),
         ];
         if let Some(iso) = &since_iso {
             sql.push_str(" AND m.timestamp >= ?");
@@ -4137,13 +4147,10 @@ pub fn detect_cwd_project_slug(conn: &Connection, cwd: &str) -> Option<String> {
             continue;
         };
         let (matched, score) = match path.filter(|value| !value.is_empty()) {
-            Some(path) => {
-                let anchor = path.trim_end_matches('/');
-                (
-                    cwd == anchor || cwd.starts_with(&format!("{anchor}/")),
-                    i64::try_from(anchor.chars().count()).unwrap_or(i64::MAX),
-                )
-            }
+            Some(path) => (
+                paths::is_ancestor(&path, cwd),
+                i64::try_from(paths::normalize_path(&path).chars().count()).unwrap_or(i64::MAX),
+            ),
             None => (
                 folders.contains_key(&paths::flatten(&slug)),
                 i64::try_from(slug.chars().count()).unwrap_or(i64::MAX),
@@ -4479,7 +4486,7 @@ fn touching_file_fts(
     limit: Limit,
     budget: Option<&rank::Budget>,
 ) -> Result<Option<(Vec<SessionMatch>, Option<BudgetedResult>)>> {
-    let pattern = format!("%{resolved}%");
+    let called_with = format!("%{}%", paths::in_json(resolved));
 
     // Exact tool-arg half. Keyed on `session_id`, not `sessions.id`: the FTS half
     // speaks session ids, so the union is keyed on them.
@@ -4494,7 +4501,7 @@ fn touching_file_fts(
              FROM messages m JOIN sessions s ON s.id = m.session_fk \
              WHERE m.tools_json LIKE ?"
         ))?
-        .query_map([&pattern], |row| {
+        .query_map([&called_with], |row| {
             Ok((
                 row.get::<_, Option<String>>(0)?.unwrap_or_default(),
                 row.get::<_, Option<String>>(1)?,
@@ -4888,7 +4895,8 @@ mod tests {
     /// any platform aliases before the synthetic suffix is appended.
     fn fixture_path(relative: &str) -> String {
         let root = paths::canonical(&std::env::temp_dir()).expect("canonical temporary root");
-        paths::path_to_string(&root.join("stax-query-fixture").join(relative))
+        let root = root.join("stax-query-fixture");
+        paths::path_to_string(&relative.split('/').fold(root, |dir, name| dir.join(name)))
     }
 
     fn alpha_path(relative: &str) -> String {
@@ -6533,6 +6541,14 @@ mod tests {
         };
         assert_eq!((named("edi", None), named("bash", None)), (1, 0));
         assert_eq!(named("edit", Some("-no-such-project")), 0);
+
+        let windows = r"UPDATE message_tool_mart SET file_path = 'C:\code\src\lib.rs'
+                         WHERE file_path = '/srv/alpha/src/lib.rs'";
+        conn.execute_batch(windows).expect("on Windows");
+        for (path, sessions) in [(r"C:\code\src\lib.rs", 1), (r"C:\code", 1), (r"C:\co", 0)] {
+            let risk = file_risk_summary(&conn, path, None, 5).expect("runs");
+            assert_eq!(risk.total_sessions, sessions, "{path}");
+        }
     }
 
     /// What a real store records of one session: an edit the user complained
@@ -6720,6 +6736,22 @@ mod tests {
         assert!(pyjson::loads(&"{\"a\":".repeat(100_000)).is_none());
         let deep_but_fine = format!("{}1{}", "[".repeat(100), "]".repeat(100));
         assert!(pyjson::loads(&deep_but_fine).is_some());
+    }
+
+    #[test]
+    fn a_folder_of_windows_is_found_like_any_other() {
+        let (_scratch, conn) = seeded();
+        conn.execute_batch(
+            r"UPDATE projects SET path = 'C:\code\shop' WHERE slug = '-home-dev-alpha'",
+        )
+        .expect("on Windows");
+        let project = |cwd: &str| detect_cwd_project_slug(&conn, cwd);
+        assert_eq!(
+            project(r"C:\code\shop\src").as_deref(),
+            Some("-home-dev-alpha")
+        );
+        assert_eq!(project(r"C:\code\shopping"), None);
+        assert_eq!(paths::in_json(r"C:\a"), r"C:\\a");
     }
 
     #[test]
