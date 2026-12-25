@@ -644,6 +644,15 @@ fn run_tool(
                 .map(|found| Value::Object(found.to_dict()))
                 .map_err(text)
         }
+        "get_session_grade" => {
+            let id = args.needed("session_id")?;
+            let marks = crate::services::grading::stored(&conn, id).map_err(text)?;
+            let none = || {
+                let how = format!("not graded yet; `stax analyze quality {id}` does it");
+                json!({"session_id": id, "overall_score": null, "note": how})
+            };
+            Ok(marks.unwrap_or_else(none))
+        }
         "recommend_model_for_task" => {
             use crate::services::benchmark::{Weights, recommend_from_history};
             Ok(recommend_from_history(
@@ -1167,7 +1176,7 @@ mod tests {
             let asked = served.await.expect("served");
             assert!(asked[0].0.starts_with("POST /api/chat HTTP/1.1\r\n"));
             assert!(asked[0].0.contains("Authorization: Bearer key\r\n"));
-            assert_eq!(asked[0].1["tools"].as_array().map(Vec::len), Some(17));
+            assert_eq!(asked[0].1["tools"].as_array().map(Vec::len), Some(18));
             let rules = asked[0].1["messages"][0]["content"]
                 .as_str()
                 .expect("rules");

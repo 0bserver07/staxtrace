@@ -1772,8 +1772,32 @@ stax analyze session [OPTIONS] <SESSION_ID>
 
 ### `stax analyze quality`
 
-Has a model in Ollama grade how a session went: how clear the goal was, how direct
-the way, and whether it was reached.
+Has a model in your [Ollama](https://ollama.com) grade how a session went, from 1 to 10.
+
+| Mark | Is a 10 when | Counts |
+| --- | --- | --- |
+| Done and working | what you asked for was done, and it works | 4 |
+| Direct way there | there were no wrong turns and repeated failures | 2 |
+| Tested | the work was tested, with new tests where they were missing | 1 |
+| Clear code | the code is clear and no larger than it has to be | 1 |
+| Edge cases | unusual input and failures were thought of | 1 |
+| Clear request | you said clearly what you wanted | not at all |
+
+The model reads a short record of the session: up to 15 prompts with the answer to each, the
+steps that failed, the files changed, and what became of the commits. It gives no mark where
+the record says nothing.
+
+Marks are the model's opinion. Compare only sessions that the same model graded, and take a
+model with 8 billion parameters or more: smaller ones tend to praise everything. Nothing leaves
+your computer, unless you name a model that runs on Ollama's servers and add `--allow-cloud`,
+or `STAXTRACE_OLLAMA_URL` names [another computer](https://github.com/0bserver07/staxtrace/blob/main/docs/chat.md#ollama-on-another-computer).
+
+With `--all` each session is stored as soon as it is graded, so you can stop at any time and go
+on later.
+
+```sh
+stax analyze quality --all --since 7d --model qwen3:8b
+```
 
 <!-- options stax analyze quality -->
 ```text
@@ -1782,10 +1806,14 @@ stax analyze quality [OPTIONS] [SESSION_ID]
 
 | Option | What it does |
 | --- | --- |
-| `[SESSION_ID]` | The session UUID. Optional when --all is given |
-| `--all` | Grade all sessions that have not been graded yet |
-| `--force` | Force re-grading even if cached grade exists |
-| `--format FORMAT` | Output format. One of `text`, `json`. Default: `text` |
+| `[SESSION_ID]` | The id of the session. Leave it out with --all |
+| `--all` | Grade every session that has no marks yet or went on after it got them, the newest first |
+| `--since TEXT` | With --all: only sessions with something newer than this. Accepts '7d', '1w', '1m', '24h', or an ISO date/datetime |
+| `-N`, `--limit N` | With --all: stop after so many sessions |
+| `--model NAME` | The model to ask, by its name in Ollama. Default: the newest one that runs on this computer |
+| `--force` | Grade again what has marks |
+| `--allow-cloud` | Also take a model that runs on Ollama's servers. The sessions are sent there |
+| `--format FMT` | Output format. One of `text`, `json`. Default: `text` |
 <!-- end -->
 
 ### `stax anchor set`

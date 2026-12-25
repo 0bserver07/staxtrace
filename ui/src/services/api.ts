@@ -40,6 +40,7 @@ import type {
   PrescriptionsResponse,
   ClaudeMdPreviewResponse,
 } from '../types/api'
+import type { SessionGrade } from './grades'
 
 const BASE = '/api'
 
@@ -269,6 +270,16 @@ export async function getJsonlFiles(
   buildFilterParams(params, filters)
   const qs = params.toString()
   return fetchJson(`${BASE}/jsonl-files${qs ? `?${qs}` : ''}`)
+}
+
+/** The marks of a session. Fails if it was never graded. */
+export async function getSessionGrade(sessionId: string): Promise<SessionGrade> {
+  return fetchJson(`${BASE}/grades/session/${encodeURIComponent(sessionId)}`)
+}
+
+/** Have a local model grade a session. Takes as long as the model needs. */
+export async function gradeSession(sessionId: string): Promise<SessionGrade> {
+  return fetchJson(`${BASE}/grades/session/${encodeURIComponent(sessionId)}`, { method: 'POST' })
 }
 
 export async function getJsonlContent(file: string, project?: string): Promise<JsonlContentResponse> {

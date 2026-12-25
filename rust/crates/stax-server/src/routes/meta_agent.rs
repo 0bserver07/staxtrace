@@ -535,6 +535,25 @@ const TOOL_CATALOG_JSON: &str = r#"
         {
             "type": "function",
             "function": {
+                "name": "get_session_grade",
+                "description": "Return the marks (1 to 10) a local model gave one session: whether the task was done, how direct the way was, tests, code, edge cases, how clear the request was, with a reason and suggestions. They are that model's opinion. Use this to answer 'how good was session X?' / 'how did that go?'. ``overall_score`` is null when the session has not been graded yet (suggest the user run ``stax analyze quality <id>``).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "session_id": {
+                            "type": "string",
+                            "description": "Session UUID (matches ``sessions.session_id``)."
+                        }
+                    },
+                    "required": [
+                        "session_id"
+                    ]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "recommend_model_for_task",
                 "description": "Recommend which model to use for a described task, based on the user's own OUTCOMES — not just cost. Where ``recommend_mode`` ranks on cost alone, this consults the comparative benchmark: for the matching task stratum (intent × size) it returns the model that historically won on the composite of success, cost-per-successful-outcome, and effort, with its evidence. Returns 'insufficient_evidence' honestly when the user's history can't support a call. Use for 'which model should I use for this refactor?' style routing.",
                 "parameters": {

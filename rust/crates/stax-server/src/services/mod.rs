@@ -57,7 +57,7 @@ pub mod messages;
 // | [`benchmark_stats`] | `services/benchmark_stats.py` | [`benchmark`] |
 // | [`etl_backfill`] | `etl/backfill_jobs.py`, plus re-exports of `etl/backfill.py` | `routes/etl.rs` |
 // | [`forks`] | `reports/forks.py` | `routes/forks.rs` |
-// | [`grading`] | `services/grading.py` | `routes/quality.rs` |
+// | [`grading`] | `services/grading.py` | `routes/grades.rs` |
 // | [`live`] | `services/live.py` | `routes/live.rs` |
 // | [`ollama_proxy`] | `routes/misc.py::ollama_proxy` | `routes/misc.rs` |
 // | [`patterns`] | `reports/patterns.py` | `routes/patterns.rs` |
@@ -124,7 +124,7 @@ pub mod stats_memo;
 // | [`context_replay`] | `services/context_replay.py` | `routes/context_replay.rs`, `stax-cli` |
 // | [`export`] | `reports/export.py` | `routes/export.rs`, `stax-cli` |
 // | [`forks`] | `reports/forks.py` | `routes/forks.rs` |
-// | [`grading`] | `services/grading.py` | `routes/quality.rs`, `stax-cli` |
+// | [`grading`] | `services/grading.py` | `routes/grades.rs`, `stax-cli` |
 // | [`mart_queries`] | `store/mart_queries.py` | `routes/data.rs`, [`optimize`], [`live`], [`playback`] |
 // | [`mode_recommender`] | `services/mode_recommender.py` | [`prescribe`] |
 // | [`optimize`] | `reports/optimize.py` | `routes/optimize.rs`, `stax-cli` |

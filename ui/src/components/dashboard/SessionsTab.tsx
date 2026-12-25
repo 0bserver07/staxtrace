@@ -25,8 +25,10 @@ import EstimatedCostMarker from '../common/EstimatedCostMarker'
 import SessionEfficiencyTable from '../cost/SessionEfficiencyTable'
 import { formatModelName } from '../../services/format'
 import SessionCompareView from '../cost/SessionCompareView'
+import SessionGradePanel from './SessionGradePanel'
 import { NAV_EVENT, getParam, clearParam, type NavDetail } from '../../services/navigation'
 import { countTurns, getContent, getRole, isNoise } from '../../services/transcript'
+import { byGrade, markText } from '../../services/grades'
 import { useIncrementalRender } from '../../hooks/useIncrementalRender'
 
 interface SessionsTabProps {
@@ -272,6 +274,9 @@ const SessionCard = memo(function SessionCard({
               {fmtCost(file.estimated_cost)}
             </span>
           )}
+          {file.grade != null && (
+            <span title="Quality, graded by your local model">{markText(file.grade)} of 10</span>
+          )}
           {file.model && (
             <span
               className="text-gray-600 dark:text-gray-400 bg-white dark:bg-gray-800 px-1.5 py-0.5 rounded text-[10px]"
@@ -462,9 +467,12 @@ function ConversationMessage({
 
 function SessionViewer({
   data,
+  file,
   onBack,
 }: {
   data: JsonlContentResponse
+  /** Unset for a sub-agent's transcript: it is graded with its session. */
+  file: JsonlFile | undefined
   onBack: () => void
 }) {
   const [showRaw, setShowRaw] = useState(false)
@@ -568,6 +576,8 @@ function SessionViewer({
         </div>
       </div>
 
+      {file && <SessionGradePanel sessionId={toSessionId(file.name)} isGraded={file.grade != null} />}
+
       {/* Filters */}
       <div className="flex gap-2 flex-wrap">
         <div className="relative flex-1 min-w-[200px]">
@@ -662,7 +672,7 @@ const NO_MODELS: string[] = []
 
 export default function SessionsTab({ projectName }: SessionsTabProps) {
   const [selectedFile, setSelectedFile] = useState<string | null>(null)
-  const [sortBy, setSortBy] = useState<'modified' | 'created' | 'size'>('modified')
+  const [sortBy, setSortBy] = useState<'modified' | 'created' | 'size' | 'quality'>('modified')
   const [compareMode, setCompareMode] = useState(false)
   const [comparePair, setComparePair] = useState<string[]>([])
   const [highlightedSession, setHighlightedSession] = useState<string | null>(null)
@@ -780,6 +790,7 @@ export default function SessionsTab({ projectName }: SessionsTabProps) {
     [allFiles],
   )
   const hasFileSizes = useMemo(() => allFiles.some((f) => (f.size ?? 0) > 0), [allFiles])
+  const hasGrades = useMemo(() => allFiles.some((f) => f.grade != null), [allFiles])
   const visibleFiles = useMemo(() => {
     // Model filter is client-side — the backend route doesn't accept ?model=
     // and adding it would require joining messages → sessions in SQL. The list
@@ -790,8 +801,9 @@ export default function SessionsTab({ projectName }: SessionsTabProps) {
       list = list.filter((f) => f.model != null && wanted.has(f.model.toLowerCase()))
     }
     return [...list].sort((a, b) => {
+      if (sortBy === 'quality') return byGrade(a, b)
       if (sortBy === 'size') return b.size - a.size
-      if (sortBy === 'created') return b.created - a.created
+      if (sortBy === 'created') return a.created - b.created
       return b.modified - a.modified
     })
   }, [allFiles, filters.models, sortBy])
@@ -846,7 +858,13 @@ export default function SessionsTab({ projectName }: SessionsTabProps) {
       </div>
     )
     if (contentQuery.data) {
-      return <SessionViewer data={contentQuery.data} onBack={() => setSelectedFile(null)} />
+      return (
+        <SessionViewer
+          data={contentQuery.data}
+          file={allFiles.find((f) => f.name === selectedFile)}
+          onBack={() => setSelectedFile(null)}
+        />
+      )
     }
   }
 
@@ -904,13 +922,15 @@ export default function SessionsTab({ projectName }: SessionsTabProps) {
             Compare
           </button>
           <div className="flex items-center gap-1">
-            {(['modified', 'created', 'size'] as const).filter(s => s !== 'size' || hasFileSizes).map(s => (
+            {(['modified', 'created', 'size', 'quality'] as const)
+              .filter(s => (s !== 'size' || hasFileSizes) && (s !== 'quality' || hasGrades))
+              .map(s => (
               <button
                 key={s}
                 onClick={() => setSortBy(s)}
                 className={`px-2 py-1 rounded ${sortBy === s ? 'bg-gray-200 dark:bg-gray-700 text-gray-800 dark:text-gray-200' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'}`}
               >
-                {s === 'modified' ? 'Recent' : s === 'created' ? 'Oldest' : 'Size'}
+                {{ modified: 'Recent', created: 'Oldest', size: 'Size', quality: 'Quality' }[s]}
               </button>
             ))}
           </div>

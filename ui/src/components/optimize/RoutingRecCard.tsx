@@ -70,7 +70,7 @@ export default function RoutingRecCard({ rec, currency }: Props) {
         )}
         {rec.evidence.avg_quality_score !== null && (
           <span>
-            quality {rec.evidence.avg_quality_score.toFixed(1)}/5 (n=
+            quality {rec.evidence.avg_quality_score.toFixed(1)}/10 (n=
             {rec.evidence.graded_sessions})
           </span>
         )}

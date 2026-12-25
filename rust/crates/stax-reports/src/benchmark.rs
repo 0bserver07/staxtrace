@@ -925,11 +925,12 @@ fn load_grades(conn: &Connection) -> HashMap<String, f64> {
     if !table_or_view_exists(conn, "session_quality_metrics") {
         return out;
     }
-    let Ok(mut stmt) = conn.prepare("SELECT session_id, grades_json FROM session_quality_metrics")
-    else {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT session_id, grades_json FROM session_quality_metrics WHERE rubric_version = ?",
+    ) else {
         return out;
     };
-    let Ok(rows) = stmt.query_map([], |row| {
+    let Ok(rows) = stmt.query_map([crate::grading::RUBRIC], |row| {
         Ok((
             text_or_empty(row.get_ref(0)?),
             row.get_ref(1)?.as_str().unwrap_or_default().to_owned(),

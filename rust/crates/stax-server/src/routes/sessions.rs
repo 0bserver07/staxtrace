@@ -59,6 +59,7 @@ use stax_core::title::session_title;
 use stax_etl::stats::aggregator::round_py;
 use stax_etl::stats::line::line;
 use stax_etl::stats::pydatetime::{PyDateTime, parse_ts};
+use stax_reports::grading::overall_marks;
 
 use crate::currency::active_currency_payload;
 use crate::json::{
@@ -366,6 +367,7 @@ fn jsonl_files_payload(
     let sessions = list_sessions(&conn, &project_ids)?;
     let aggregates = bulk_session_aggregates(&conn, &project_ids)?;
     let usage = bulk_session_usage(&conn, &project_ids)?;
+    let grades = overall_marks(&conn)?;
 
     let mut files: Vec<(f64, Value)> = Vec::with_capacity(sessions.len());
     for session in &sessions {
@@ -406,6 +408,8 @@ fn jsonl_files_payload(
             "estimated_cost".to_owned(),
             Value::from(round_py(usage.cost_usd, 4)),
         );
+        let grade = grades.get(&session.session_id);
+        obj.insert("grade".to_owned(), grade.copied().into());
         obj.insert(
             "provider".to_owned(),
             Value::from(

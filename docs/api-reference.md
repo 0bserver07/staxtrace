@@ -137,8 +137,9 @@ between versions, use the `--json` of the [memory commands](cli-reference.md#mem
 | DELETE | [`/api/budgets`](#delete-apibudgets) | Remove both limits |
 | GET | [`/api/export`](#get-apiexport) | Download the usage as CSV or JSON |
 | GET | [`/api/static-analysis/session/{session_id}`](#get-apistatic-analysissessionsession_id) | How a session changed the code's complexity, lint and types |
-| GET | [`/api/static-analysis/session/{session_id}/quality`](#get-apistatic-analysissessionsession_idquality) | A local model's grade for a session |
-| POST | [`/api/static-analysis/session/{session_id}/grade`](#post-apistatic-analysissessionsession_idgrade) | Grade a session again |
+| GET | [`/api/grades/session/{id}`](#get-apigradessessionid) | The marks a local model gave a session |
+| POST | [`/api/grades/session/{id}`](#post-apigradessessionid) | Have a local model grade a session |
+| GET | [`/api/grades/recent`](#get-apigradesrecent) | The sessions graded last |
 | GET | [`/api/live/stats`](#get-apilivestats) | What is being spent right now |
 | GET | [`/api/live/stream`](#get-apilivestream) | The same as a stream of events |
 | GET | [`/api/health`](#get-apihealth) | Is the server up |
@@ -909,6 +910,7 @@ The sessions of a project.
       "title": "The cart total ignores the discount",
       "tool_calls": 61,
       "estimated_cost": 0.4651,
+      "grade": 7.6,
       "provider": "claude"
     }
   ],
@@ -2345,32 +2347,52 @@ analyses nothing itself. For a session that wasn't analysed the list is empty.
 }
 ```
 
-### GET /api/static-analysis/session/{session_id}/quality
+## Grades
 
-A local model's grade for a session.
+### GET /api/grades/session/{id}
 
-Graded by the model in your Ollama when it is asked for the first time, then stored.
+The marks a local model gave a session.
 
 ```json
 {
   "session_id": "00000000-0000-4000-8000-000000000001",
-  "overall_score": 7.5,
-  "grades": {"goal_clarity": 8.0, "execution_efficiency": 7.0, "success": 7.5},
-  "rationale": "The goal was clear, and the tests passed at the second try.",
+  "overall_score": 7.6,
+  "grades": {
+    "success": 8.0,
+    "execution_efficiency": 7.0,
+    "tests": 9.0,
+    "code_quality": 7.0,
+    "edge_cases": null,
+    "goal_clarity": 9.0
+  },
+  "rationale": "The page works again and a test covers it, after two wrong turns.",
   "suggestions": ["Say which tests to run."],
   "graded_at": "2026-12-23T19:32:59.610331Z",
-  "grade_source": "llm"
+  "grader_model": "qwen3:8b",
+  "outdated": false
 }
 ```
 
-Without Ollama every grade is 5 and `grade_source` is `fallback`. `404` for an unknown
-session.
+Marks go from 1 to 10 and are `null` where the model couldn't tell. `outdated` means that the
+session went on after it was graded. [`stax analyze quality`](cli-reference.md#stax-analyze-quality)
+says what the marks mean. `404` if the session has none.
 
-### POST /api/static-analysis/session/{session_id}/grade
+### POST /api/grades/session/{id}
 
-Grade a session again.
+Have a local model grade a session.
 
-It has no body and answers like `quality`.
+It has no body, answers like the `GET`, and takes as long as the model does. It asks the newest
+model in your Ollama that runs on that machine, never one of Ollama's servers.
+
+`404` for an unknown session, `422` for one without prompts, `503` without Ollama or a model, and
+`502` when the model gave no marks. None of these stores anything.
+
+### GET /api/grades/recent
+
+The sessions graded last.
+
+Takes `min_overall`, from 1 to 10, and `limit`, from 1 to 500 and 50 if left out. Answers
+`{"grades": [...]}` with the same objects.
 
 ## Live
 

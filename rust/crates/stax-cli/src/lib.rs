@@ -30,6 +30,7 @@ mod docs;
 mod doctor;
 mod embeddings;
 mod export;
+mod grade;
 mod guide;
 mod hooks;
 mod ingest;

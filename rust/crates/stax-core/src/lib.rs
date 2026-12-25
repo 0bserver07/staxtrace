@@ -29,6 +29,7 @@ pub mod anchor;
 pub mod api;
 pub mod ask;
 pub mod lexical;
+pub mod ollama;
 pub mod prompt;
 pub mod queries;
 pub mod schema;

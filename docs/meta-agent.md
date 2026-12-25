@@ -22,6 +22,7 @@ A question goes to `POST /api/meta-agent/chat`. The server passes it to Ollama's
 | `get_burn_projection()` | Will I go over my plan this month? |
 | `get_session_playback(session_id, at?)` | Which files did a session change? |
 | `get_session_quality(session_id)` | What did the code checks find in a session's files? |
+| `get_session_grade(session_id)` | What marks did a model give a session? |
 | `get_file_risk(path, since?)` | How often did editing this file go wrong? |
 | `recommend_mode(prompt, current_model?)` | Would a cheaper model do for this task? |
 | `recommend_model_for_task(intent, size?, language?)` | Which model did well on such tasks? |
@@ -31,7 +32,7 @@ A question goes to `POST /api/meta-agent/chat`. The server passes it to Ollama's
 | `attribute_session(session_id)` | Which commits came out of this session? |
 | `get_ci_runs(commit_sha?, status?, repo?, limit?)` | Did CI pass? |
 
-`get_project_summary` and `recommend_skills` use the project open in the dashboard unless the question names another; the others look at all of them. Files and projects can be given by a part of their path or by name. The last two are empty until you fetch a repository's data with `stax ingest github --repo owner/name`, and `get_session_quality` until `stax analyze backfill` has run.
+`get_project_summary` and `recommend_skills` use the project open in the dashboard unless the question names another; the others look at all of them. Files and projects can be given by a part of their path or by name. `get_pr_outcomes` and `get_ci_runs` are empty until you fetch a repository's data with `stax ingest github --repo owner/name`, `get_session_quality` until `stax analyze backfill` has run, and `get_session_grade` until `stax analyze quality` has.
 
 `GET /api/meta-agent/tools` returns the full descriptions as `{tools, names, max_hops}`.
 

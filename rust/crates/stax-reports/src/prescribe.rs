@@ -58,6 +58,7 @@ use serde_json::{Map, Value};
 use stax_etl::pricing::manifest::Model;
 use stax_etl::pricing::{PricingEngine, Usage, today};
 
+use crate::grading::RUBRIC;
 use crate::optimize::{
     CLAUDE_MD_TOKEN_THRESHOLD, WASTE_PRICING_MODEL, WasteKind, approx_tokens, round_half_even,
     tokens_to_usd,
@@ -93,8 +94,9 @@ const SHORT_OUTPUT_TOKENS_PER_EVENT: f64 = 300.0;
 const MIN_SAVINGS_SHARE: f64 = 0.25;
 /// `MIN_WINDOW_SAVINGS_USD = 0.01`.
 const MIN_WINDOW_SAVINGS_USD: f64 = 0.01;
-/// `QUALITY_SCORE_FLOOR = 3.5` — on the 0–5 scale `session_quality_metrics` uses.
-const QUALITY_SCORE_FLOOR: f64 = 3.5;
+/// A model whose sessions have a lower mark on average did not do well. Marks go
+/// from 1 to 10.
+const QUALITY_SCORE_FLOOR: f64 = 7.0;
 /// `BASELINE_MONTH_DAYS = 30`.
 const BASELINE_MONTH_DAYS: f64 = 30.0;
 
@@ -1221,11 +1223,8 @@ fn load_model_rollups(
     }
 }
 
-/// `_load_quality_by_model` — `{model: (avg_overall_score, graded_sessions)}`.
-///
-/// `session_quality_metrics` (v020) is frequently empty; an empty table or a
-/// store without it contributes nothing and no rule that needs a quality signal
-/// fires.
+/// The average mark of the graded sessions a model worked in, and how many there
+/// are, by model. A session counts once, however long it was.
 fn load_quality_by_model(
     conn: &Connection,
     scope: Option<&Scope>,
@@ -1236,13 +1235,12 @@ fn load_quality_by_model(
     }
     let (where_sql, params) = scope_where(scope, project_ids);
     let sql = format!(
-        "SELECT ue.model AS model, \
-                AVG(sq.overall_score) AS avg_score, \
-                COUNT(DISTINCT sq.session_id) AS graded \
-         FROM session_quality_metrics sq \
-         JOIN usage_events ue ON ue.session_id = sq.session_id \
-         WHERE ue.model <> '' {where_sql} \
-         GROUP BY ue.model"
+        "SELECT model, AVG(score), COUNT(*) FROM ( \
+             SELECT DISTINCT ue.model AS model, sq.session_id, sq.overall_score AS score \
+             FROM session_quality_metrics sq \
+             JOIN usage_events ue ON ue.session_id = sq.session_id \
+             WHERE sq.rubric_version = {RUBRIC} AND ue.model <> '' {where_sql}) \
+         GROUP BY model"
     );
     let mut out = HashMap::new();
     let Ok(mut stmt) = conn.prepare(&sql) else {
@@ -1674,7 +1672,7 @@ pub fn build_routing_recommendations(
                     step_up,
                     format!(
                         "{model} spends {} of its output on reasoning but its graded \
-                         sessions average {:.1}/5 (n={graded}). Routing this \
+                         sessions average {:.1}/10 (n={graded}). Routing this \
                          reasoning-heavy work to {} costs ${} more over the window — \
                          an investment in quality, not a saving.",
                         percent(reasoning_share, 0),

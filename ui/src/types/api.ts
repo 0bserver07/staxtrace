@@ -97,6 +97,8 @@ export interface JsonlFile {
   title?: string | null
   tool_calls?: number
   estimated_cost?: number
+  /** The overall mark of a local model, 1 to 10. */
+  grade?: number | null
   // Multi-provider polish (spec.md §6 Step 5). Source provider — `claude`,
   // `codex`, `cursor`, `cline`, etc. Optional during rollout: when missing,
   // ProviderChip renders as gray "unknown".

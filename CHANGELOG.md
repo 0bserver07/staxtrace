@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Install without building.** An install script and a Homebrew formula, and prebuilt binaries for Macs with Intel or Apple chips and for any Linux on x86-64 or ARM. `stax doctor --install` checks the result.
 - **Sub-agents in the dashboard.** The Agents tab lists the sessions that started some, with what each agent was asked, its model and its cost, and opens what it wrote.
 - **`stax attribute`** says which session made a commit, what it cost and what became of it: pull request, checks, later changes to the same files, and whether it was taken back. `stax attribute session` lists the commits of a session. The Yield tab, the API and the chat have it too. Each link says how sure it is and why. It rests on what the session ran and edited; before, a session was given every commit of the day after its start, and those links are replaced.
+- **Marks for sessions that mean something.** `stax analyze quality` has a model in your Ollama grade whether the work got done, how direct the way was, the tests, the code and the edge cases. It takes `--model`, `--since` and `--limit`. The Sessions tab shows the marks, sorts by them and grades a session at the press of a button, and the chat can look them up
 - **Skills for every agent.** `stax skills install` writes the five that come with staxtrace, with `--dest` for an agent that looks elsewhere than Claude Code. `stax skills generate --pattern` writes only the kind you name.
 
 ### Changed
@@ -32,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Dependencies** with a published security fix, and those their authors
   withdrew, are at their current versions.
 - **History plugins** are described by `staxtrace-history-plugin.json`. The earlier file name still works.
-- **The HTTP API.** `/api/jsonl-files` has `prompts` and `replies` where it had `user_messages` and `assistant_messages`, and no `is_subagent`. `/api/jsonl-content` has no message counts, `/api/dashboard-data` no messages. `/api/etl/status` has `events_behind` where it had `lag_seconds`. Compare has `calls_per_session` where it had `retry_rate`. The three `reindex` endpoints answer with a 500 and the reason when they fail, instead of a list of `errors`.
+- **The HTTP API.** `/api/jsonl-files` has `prompts` and `replies` where it had `user_messages` and `assistant_messages`, and no `is_subagent`. `/api/jsonl-content` has no message counts, `/api/dashboard-data` no messages. `/api/etl/status` has `events_behind` where it had `lag_seconds`. Compare has `calls_per_session` where it had `retry_rate`. The three `reindex` endpoints answer with a 500 and the reason when they fail, instead of a list of `errors`. A session's grade is at `/api/grades/session/{id}`, which only reads it with `GET` and grades with `POST`; it was at `/api/static-analysis/session/{id}/quality` and `/grade`.
 
 ### Fixed
 
@@ -50,6 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Messages of recent Claude Code versions are counted once.** Its logs repeat every message it sends in a second kind of line, and each was stored as a message of its own. That inflated message, command and tool counts, and doubled search results and the calls in Playback. A store that has them is cleaned once, at the next `stax start`.
 - **Daily, provider, model, tool and command totals no longer count messages twice** when `stax` is stopped while it is updating them. Stores that already have doubled days are recounted once at the next `stax start`.
 - **`stax report --provider` filters.** It was accepted and did nothing.
+- **No made-up grades.** Without Ollama every grade was a 5, and an answer without marks was stored as fives. Now such a session has no marks and you see why. A model that runs on Ollama's servers is no longer picked by itself. The advice on models read the marks, which go up to 10, as if they went up to 5
 - **The export's tool and activity tables cover the period you asked for.** They counted the project's whole history.
 
 #### Agents
@@ -87,6 +89,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **It says whether sessions are being read**, and how far it is. A second dashboard takes over the reading when the first one stops.
 - **Playback** applies edits it used to call unmatched, and shows a step as done when its result reports no error. The file panel opens at once; it took up to 4 seconds at every step, and over 25 in a session that touched 170 files.
 - **The daily cost chart, the cache card and the Benchmark tab work.**
+- **"Oldest" in the Sessions tab** puts the oldest session first. It put the newest one there.
 
 #### Commands
 
