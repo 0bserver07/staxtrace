@@ -142,9 +142,7 @@ pub fn run_hooks(args: &HooksArgs) -> Result<Output> {
 fn env_from_process() -> installer::Env {
     installer::Env {
         cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
-        home: std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default(),
+        home: stax_core::queries::paths::home_dir().unwrap_or_default(),
         store_path: stax_core::settings::store_path(),
         now_epoch_secs: pyclock::now_epoch_secs(),
     }
@@ -243,7 +241,7 @@ pub fn install(
             "  note: couldn't pre-create the captured_events table; it'll be created on first hook fire.\n",
         );
     }
-    if crate::backup::which("stax-hooks").is_none() {
+    if stax_core::programs::find("stax-hooks").is_none() {
         out.push_str(
             "  note: 'stax-hooks' isn't on your PATH — Claude Code may not be able to run the hook command. Install all three binaries (stax, stax-server, stax-hooks) into one PATH directory.\n",
         );

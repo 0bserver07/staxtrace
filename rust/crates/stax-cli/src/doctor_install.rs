@@ -18,7 +18,10 @@ pub fn run_install_checks() -> Result<Output> {
     writeln!(out, "\n  binary       {}", exe.display())?;
 
     for name in ["stax-server", "stax-hooks"] {
-        match sibling(&exe, name) {
+        match exe
+            .parent()
+            .and_then(|dir| stax_core::programs::in_folder(dir, name))
+        {
             Some(path) => writeln!(out, "  {name:<12} {}", path.display())?,
             None => writeln!(
                 out,
@@ -54,12 +57,6 @@ pub fn run_install_checks() -> Result<Output> {
         "\n  next: `stax audit` · `stax start` · `stax hooks status`"
     )?;
     Ok(Output::ok(out))
-}
-
-fn sibling(exe: &Path, name: &str) -> Option<PathBuf> {
-    exe.parent()
-        .map(|dir| dir.join(name))
-        .filter(|path| path.is_file())
 }
 
 /// Create-and-remove probe; a doctor that only stats can miss a read-only

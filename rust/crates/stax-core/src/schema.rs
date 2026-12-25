@@ -421,7 +421,14 @@ pub fn apply_with(conn: &Connection, hooks: &Hooks<'_>) -> rusqlite::Result<()> 
 /// # Errors
 /// Any SQLite failure, or `v008`'s row-loss check.
 pub fn apply_upto(conn: &Connection, target: i64, hooks: &Hooks<'_>) -> rusqlite::Result<()> {
-    let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let done = |version: i64| version >= target.min(CURRENT_VERSION);
+    if done(user_version(conn)?) {
+        return Ok(());
+    }
+    // Two processes that took the same step would do it twice, or set the
+    // version back. Whoever waited looks again at what is left to do.
+    let alone = Alone::with(conn);
+    let current = user_version(conn)?;
     for migration in MIGRATIONS {
         if migration.version <= current || migration.version > target {
             continue;
@@ -437,7 +444,43 @@ pub fn apply_upto(conn: &Connection, target: i64, hooks: &Hooks<'_>) -> rusqlite
             Body::Rust(run) => run_data_migration(conn, migration, run, hooks)?,
         }
     }
+    if let Some(alone) = alone {
+        alone.finish();
+    }
     Ok(())
+}
+
+/// `PRAGMA user_version`: the last migration that was done.
+fn user_version(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+}
+
+/// While it is held, no other process changes the tables of the same store.
+struct Alone {
+    file: std::fs::File,
+    path: std::path::PathBuf,
+}
+
+impl Alone {
+    /// Waits for whoever is at it. None for a store in memory, and where a file
+    /// can't be locked.
+    fn with(conn: &Connection) -> Option<Self> {
+        let store = conn.path().filter(|path| !path.is_empty())?;
+        let path = std::path::PathBuf::from(format!("{store}-upgrade.lock"));
+        let file = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok()?;
+        file.lock().ok()?;
+        Some(Self { file, path })
+    }
+
+    /// Everything is done, so who still waits for this file has nothing to do.
+    fn finish(self) {
+        let _ = std::fs::remove_file(&self.path);
+        drop(self.file);
+    }
 }
 
 /// `_run_python_migration` — the body and the bump share one transaction.
@@ -515,8 +558,34 @@ mod tests {
     }
 
     fn user_version(conn: &Connection) -> i64 {
-        conn.query_row("PRAGMA user_version", [], |row| row.get(0))
-            .expect("user_version")
+        super::user_version(conn).expect("user_version")
+    }
+
+    #[test]
+    fn a_new_store_may_be_opened_by_several_at_once() {
+        let dir = std::env::temp_dir().join(format!("stax-schema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let store = dir.join("store.db");
+        let begin = std::sync::Barrier::new(6);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    let conn = Connection::open(&store).expect("open");
+                    conn.busy_timeout(std::time::Duration::from_secs(20))
+                        .expect("wait for the others");
+                    begin.wait();
+                    apply(&conn).expect("its tables");
+                    assert_eq!(user_version(&conn), CURRENT_VERSION);
+                });
+            }
+        });
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .expect("the folder")
+            .map(|entry| entry.expect("a file").file_name())
+            .collect();
+        assert_eq!(left, ["store.db"]);
+        std::fs::remove_dir_all(&dir).expect("clean up");
     }
 
     #[test]

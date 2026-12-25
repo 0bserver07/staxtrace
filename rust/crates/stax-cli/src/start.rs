@@ -53,6 +53,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::Result;
 use clap::Args;
+use stax_core::programs;
 use stax_core::settings::{APP_DIR_ENV, app_dir};
 
 use crate::click::{self, Output, UsageError};
@@ -219,14 +220,14 @@ fn exec_self(resolved: &Path) -> Result<Output> {
     ))
 }
 
+/// Windows can't replace a process, so this one waits for the other.
 #[cfg(not(unix))]
 fn exec_self(resolved: &Path) -> Result<Output> {
-    anyhow::bail!(
-        "could not re-exec to apply --data-dir (no exec on this platform). \
-         Run with the environment variable instead: \
-         {APP_DIR_ENV}={} stax start",
-        resolved.display()
-    )
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(std::env::args_os().skip(1))
+        .env(APP_DIR_ENV, resolved)
+        .status()?;
+    std::process::exit(status.code().unwrap_or(1));
 }
 
 /// `Path.expanduser()` — a leading `~` only, as `stax_core::settings` does.
@@ -296,7 +297,7 @@ fn py_resolve(path: &Path) -> PathBuf {
         }
     }
 
-    let mut resolved = std::fs::canonicalize(&existing).unwrap_or(existing);
+    let mut resolved = stax_core::queries::paths::canonical(&existing).unwrap_or(existing);
     for name in tail.iter().rev() {
         resolved.push(name);
     }
@@ -346,7 +347,7 @@ fn marker_json() -> String {
 /// omits it, because the campaign has no sub-second clock and the field is
 /// already unusable for comparison (DIV-303).
 fn local_isoformat(utc_epoch_secs: i64) -> String {
-    let offset = i64::from(crate::pyclock::local_offset_seconds(utc_epoch_secs));
+    let offset = i64::from(stax_core::localtime::offset_seconds(utc_epoch_secs));
     let local = utc_epoch_secs + offset;
     let days = local.div_euclid(86_400);
     let secs = local.rem_euclid(86_400);
@@ -508,8 +509,8 @@ fn boot(
     // store somebody else had migrated.
     apply_schema_at_boot(&store_path)?;
 
-    let server = server_binary();
-    if !server.is_absolute() && !on_path(&server) {
+    let server = programs::own("stax-server");
+    if !server.is_absolute() && programs::find("stax-server").is_none() {
         anyhow::bail!(
             "stax-server is neither next to this binary nor on PATH. The brew tap and \
              install.sh ship all three binaries side by side — a partial install (e.g. \
@@ -668,29 +669,6 @@ fn automatic_sync(home: &Path, store_path: &Path) -> Option<stax_sync::auto::Han
 /// How many of a pass's notes the log gets.
 const MOST_NOTES: usize = 5;
 
-/// Where the `stax-server` binary is.
-///
-/// Next to this executable is the answer for every layout the campaign has —
-/// `target/<profile>/` in development, one install directory in a package — and
-/// the bare name on `$PATH` is the fallback rather than a guess at a prefix.
-/// Is a bare binary name resolvable through `$PATH`?
-fn on_path(name: &Path) -> bool {
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
-}
-
-fn server_binary() -> PathBuf {
-    let sibling = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("stax-server")));
-    match sibling {
-        Some(path) if path.is_file() => path,
-        _ => PathBuf::from("stax-server"),
-    }
-}
-
 /// The lifespan's `db.connect` + `schema.apply`, with the reference's
 /// "log it and keep serving" disposition.
 fn apply_schema_at_boot(store_path: &Path) -> Result<()> {
@@ -717,9 +695,15 @@ fn auto_browser(config: &settings::ConfigFile, env: &dyn settings::Env) -> bool 
     )
 }
 
-/// `threading.Timer(0.4, lambda: webbrowser.open(url))` — DIV-307.
+/// Show `url` in the user's browser. If that doesn't work, it is in the terminal.
 fn open_browser(url: &str) {
-    let _ = std::process::Command::new("xdg-open")
+    let (program, before): (&str, &[&str]) = match std::env::consts::OS {
+        "macos" => ("open", &[]),
+        "windows" => ("rundll32", &["url.dll,FileProtocolHandler"]),
+        _ => ("xdg-open", &[]),
+    };
+    let _ = std::process::Command::new(program)
+        .args(before)
         .arg(url)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -834,20 +818,18 @@ mod tests {
 
     #[test]
     fn a_missing_data_dir_is_the_bodys_unquoted_hint() {
-        let DataDir::Usage(error) =
-            reexec_with_data_dir(Path::new("/nonexistent-stax-parity-dir"), "start")
-                .expect("no io error")
+        let missing = Path::new("/nonexistent-stax-parity-dir");
+        let DataDir::Usage(error) = reexec_with_data_dir(missing, "start").expect("no io error")
         else {
             panic!("a missing directory must be rejected");
         };
         assert_eq!(
-            error.render("stackunderflow"),
-            concat!(
-                "Usage: stackunderflow start [OPTIONS]\n",
-                "Try 'stackunderflow start --help' for help.\n",
-                "\n",
-                "Error: Invalid value for --data-dir: not a directory: ",
-                "/nonexistent-stax-parity-dir\n",
+            error.render("stax"),
+            format!(
+                "Usage: stax start [OPTIONS]\n\
+                 Try 'stax start --help' for help.\n\n\
+                 Error: Invalid value for --data-dir: not a directory: {}\n",
+                py_resolve(missing).display()
             )
         );
     }

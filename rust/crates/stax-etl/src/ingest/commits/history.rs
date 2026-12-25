@@ -48,7 +48,7 @@ impl Places {
     }
 
     fn repo(&mut self, top: &Path, history: PathBuf) -> usize {
-        let history = std::fs::canonicalize(&history).unwrap_or(history);
+        let history = stax_core::queries::paths::canonical(&history).unwrap_or(history);
         if let Some(known) = self.histories.get(&history) {
             return *known;
         }

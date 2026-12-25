@@ -10,8 +10,12 @@
 //! wait for a third line, `reading <files done> <files>` or `correcting`. Only
 //! the lock itself says that somebody runs; what a process that is gone left in
 //! the file is not looked at.
+//!
+//! On Windows nobody else can read a file that is locked, so there it says so in
+//! `server.doing` next to it.
 
 use std::fs::{File, OpenOptions, TryLockError};
+#[cfg(not(windows))]
 use std::io::{Seek as _, SeekFrom, Write as _};
 use std::path::Path;
 use std::time::Duration;
@@ -51,6 +55,17 @@ pub struct Reader {
 pub struct LockHandle {
     file: File,
     since: String,
+    #[cfg(windows)]
+    doing: std::path::PathBuf,
+}
+
+/// The file that says what is going on.
+fn told_in(lock: &Path) -> std::path::PathBuf {
+    if cfg!(windows) {
+        lock.with_extension("doing")
+    } else {
+        lock.to_path_buf()
+    }
 }
 
 impl LockHandle {
@@ -67,12 +82,18 @@ impl LockHandle {
     /// Over what is there and only then cut to length, so that whoever reads the
     /// file meanwhile finds something. Not being able to write is no reason to
     /// give up the lock.
+    #[cfg(not(windows))]
     fn write(&mut self, text: &str) {
         let _ = self
             .file
             .seek(SeekFrom::Start(0))
             .and_then(|_| self.file.write_all(text.as_bytes()))
             .and_then(|()| self.file.set_len(text.len() as u64));
+    }
+
+    #[cfg(windows)]
+    fn write(&mut self, text: &str) {
+        let _ = std::fs::write(&self.doing, text);
     }
 }
 
@@ -113,7 +134,12 @@ pub fn acquire(path: &Path) -> Option<LockHandle> {
         match file.try_lock() {
             Ok(()) => {
                 let since = pytime::isoformat_utc(pytime::now_micros());
-                let mut lock = LockHandle { file, since };
+                let mut lock = LockHandle {
+                    file,
+                    since,
+                    #[cfg(windows)]
+                    doing: told_in(path),
+                };
                 lock.say(Doing::Watching);
                 return Some(lock);
             }
@@ -134,7 +160,7 @@ pub fn reader(path: &Path) -> Option<Reader> {
     if !matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)) {
         return None;
     }
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let text = std::fs::read_to_string(told_in(path)).unwrap_or_default();
     let line = |n| text.lines().nth(n).unwrap_or_default();
     let doing = match line(2).split(' ').collect::<Vec<_>>()[..] {
         ["correcting"] => Doing::Correcting,
@@ -212,7 +238,9 @@ mod tests {
     fn what_a_killed_process_left_is_not_believed() {
         let dir = Dir::new("stale");
         std::fs::create_dir_all(&dir.0).unwrap();
-        std::fs::write(dir.lock(), "4242\n2026-12-01T00:00:00+00:00\nreading 1 2\n").unwrap();
+        std::fs::write(dir.lock(), "").unwrap();
+        let left = "4242\n2026-12-01T00:00:00+00:00\nreading 1 2\n";
+        std::fs::write(told_in(&dir.lock()), left).unwrap();
         assert_eq!(reader(&dir.lock()), None);
         let _lock = acquire(&dir.lock()).expect("nobody has it");
         let pid = Some(std::process::id());

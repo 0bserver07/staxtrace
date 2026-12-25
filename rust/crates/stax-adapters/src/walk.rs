@@ -255,7 +255,7 @@ mod tests {
                 path.strip_prefix(&scratch.0)
                     .expect("prefix")
                     .to_string_lossy()
-                    .into_owned()
+                    .replace('\\', "/")
             })
             .collect();
         // `sorted()` over Path objects compares `str(path)`: '.' (0x2e) sorts

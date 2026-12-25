@@ -94,7 +94,33 @@ const OLD_CURSOR_ENV_VAR: &str = "STACKUNDERFLOW_HISTORY_CURSOR";
 /// Everything else is dropped; a manifest opts specific extra keys back in via
 /// `env_passthrough` (an allowlist, never a denylist). `PATH`/`HOME` let the
 /// command be found and run; the locale trio keeps its text output stable.
-pub const ENV_ALLOWLIST: [&str; 6] = ["PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ"];
+pub const ENV_ALLOWLIST: &[&str] = if cfg!(windows) {
+    // The folders of the system and of the user, without which few programs start.
+    &[
+        "PATH",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "SystemRoot",
+        "SystemDrive",
+        "ComSpec",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+    ]
+} else {
+    &["PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ"]
+};
+
+/// Windows calls it `Path` as well as `PATH`.
+fn is_same_variable(a: &str, b: &str) -> bool {
+    a == b || (cfg!(windows) && a.eq_ignore_ascii_case(b))
+}
 
 /// The roles a `message` line may carry (`_ALLOWED_ROLES`), in `sorted()` order
 /// — which is the order the rejection message prints them in.
@@ -710,7 +736,7 @@ pub fn build_child_env(
         .map(|key| (*key).to_owned())
         .chain(manifest.env_passthrough.iter().cloned());
     for key in keys {
-        if let Some((_, value)) = parent_env.iter().find(|(k, _)| *k == key) {
+        if let Some((_, value)) = parent_env.iter().find(|(k, _)| is_same_variable(k, &key)) {
             set(&key, value.clone());
         }
     }
@@ -1092,7 +1118,7 @@ fn py_oserror(err: &std::io::Error, filename: Option<&str>) -> String {
     let message = rendered
         .rsplit_once(" (os error ")
         .map_or(rendered.as_str(), |(head, _)| head)
-        .to_owned();
+        .trim_end_matches('.');
     let code = err.raw_os_error().unwrap_or(0);
     match filename {
         Some(name) => format!(
@@ -1123,6 +1149,12 @@ fn parse_json_like_python(text: &str) -> std::result::Result<Value, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    const NO_SUCH_FILE: &str = if cfg!(windows) {
+        "The system cannot find the file specified"
+    } else {
+        "No such file or directory"
+    };
 
     fn manifest_value() -> Value {
         json!({
@@ -1538,15 +1570,20 @@ mod tests {
 
     #[test]
     fn an_oserror_reads_like_pythons() {
+        let (denied, words) = if cfg!(windows) {
+            (5, "Access is denied")
+        } else {
+            (13, "Permission denied")
+        };
         let err = std::io::Error::from_raw_os_error(2);
         assert_eq!(
             py_oserror(&err, Some("./nope.sh")),
-            "[Errno 2] No such file or directory: './nope.sh'"
+            format!("[Errno 2] {NO_SUCH_FILE}: './nope.sh'")
         );
-        let err = std::io::Error::from_raw_os_error(13);
+        let err = std::io::Error::from_raw_os_error(denied);
         assert_eq!(
             py_oserror(&err, Some("/x")),
-            "[Errno 13] Permission denied: '/x'"
+            format!("[Errno {denied}] {words}: '/x'")
         );
     }
 
@@ -1592,7 +1629,7 @@ mod tests {
 
     fn parent_env() -> Vec<(String, String)> {
         std::env::vars()
-            .filter(|(key, _)| ENV_ALLOWLIST.contains(&key.as_str()))
+            .filter(|(key, _)| ENV_ALLOWLIST.iter().any(|name| is_same_variable(name, key)))
             .collect()
     }
 
@@ -1715,8 +1752,10 @@ mod tests {
         let err = run_export(&manifest, None, Some(&scratch.0), &parent_env()).expect_err("failed");
         assert_eq!(
             err.to_string(),
-            "could not launch export command './definitely-not-here': \
-             [Errno 2] No such file or directory: './definitely-not-here'"
+            format!(
+                "could not launch export command './definitely-not-here': \
+                 [Errno 2] {NO_SUCH_FILE}: './definitely-not-here'"
+            )
         );
     }
 

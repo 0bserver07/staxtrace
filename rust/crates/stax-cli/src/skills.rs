@@ -631,7 +631,10 @@ mod tests {
         let output = run_skills_with(&args, &env(&dir)).expect("read-only");
         assert_eq!(
             output.stdout,
-            format!("No auto-generated skills in {}/nope.\n", dir.display())
+            format!(
+                "No auto-generated skills in {}.\n",
+                dir.join("nope").display()
+            )
         );
     }
 

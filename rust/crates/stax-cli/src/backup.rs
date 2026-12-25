@@ -55,6 +55,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use stax_adapters::base::SourceAdapter;
+use stax_core::programs;
 use stax_core::settings::app_dir;
 
 use crate::click::Output;
@@ -219,7 +220,7 @@ impl Env {
             home: home_dir(),
             system: platform_system().to_owned(),
             now_epoch_secs: pyclock::now_epoch_secs(),
-            stax_bin: which("stax").or_else(|| std::env::current_exe().ok()),
+            stax_bin: programs::find("stax").or_else(|| std::env::current_exe().ok()),
         }
     }
 
@@ -239,36 +240,7 @@ fn platform_system() -> &'static str {
 }
 
 fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-}
-
-/// `shutil.which(name)` — first executable match on `$PATH`, in `$PATH` order.
-///
-/// `shutil.which` also accepts a name containing a separator as a direct path;
-/// the only caller passes the literal `"stax"`, so that branch is not
-/// reached and is not reproduced.
-#[must_use]
-pub fn which(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).find_map(|dir| {
-        let candidate = dir.join(name);
-        is_executable(&candidate).then_some(candidate)
-    })
-}
-
-fn is_executable(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::metadata(path)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
-    }
+    stax_core::queries::paths::home_dir().unwrap_or_default()
 }
 
 // ── the subprocess seam ──────────────────────────────────────────────────────
@@ -670,7 +642,7 @@ fn py_resolve(path: &Path) -> PathBuf {
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut probe = normalised.clone();
     loop {
-        if let Ok(real) = std::fs::canonicalize(&probe) {
+        if let Ok(real) = stax_core::queries::paths::canonical(&probe) {
             let mut out = real;
             for part in tail.iter().rev() {
                 out.push(part);

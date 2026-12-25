@@ -154,6 +154,7 @@ mod tests {
         for query in ["min_overall=high", "min_overall=11", "limit=0"] {
             assert!(list(query).await.starts_with("400"), "{query}");
         }
+        drop(conn);
         std::fs::remove_dir_all(&home).expect("clean up");
     }
 }

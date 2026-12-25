@@ -29,7 +29,7 @@ impl Shop {
         let dir = std::env::temp_dir().join(format!("stax-commits-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("shop")).unwrap();
-        let dir = std::fs::canonicalize(dir).unwrap();
+        let dir = stax_core::queries::paths::canonical(&dir).unwrap();
         std::fs::write(dir.join("gitconfig"), "").unwrap();
         let conn = Connection::open_in_memory().unwrap();
         stax_core::schema::apply(&conn).unwrap();

@@ -403,10 +403,38 @@ pub fn normpath(path: &str) -> String {
 pub fn abspath(path: &str, cwd: &str) -> String {
     if path.starts_with('/') {
         normpath(path)
+    } else if is_windows_path(path) {
+        path.to_owned()
     } else if cwd.ends_with('/') {
         normpath(&format!("{cwd}{path}"))
     } else {
         normpath(&format!("{cwd}/{path}"))
+    }
+}
+
+/// Whether `path` is an absolute one on Windows: `C:\code`, `C:/code` or
+/// `\\server\code`. A log can come from there whatever system reads it.
+fn is_windows_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with(r"\\")
+        || (bytes.first().is_some_and(u8::is_ascii_alphabetic)
+            && bytes.get(1) == Some(&b':')
+            && matches!(bytes.get(2), Some(b'\\' | b'/')))
+}
+
+/// `path` as seen from the folder `dir`, written as `dir` is.
+#[must_use]
+pub fn join(dir: &str, path: &str) -> String {
+    if dir.is_empty() || path.starts_with('/') || is_windows_path(path) {
+        path.to_owned()
+    } else if is_windows_path(dir) {
+        format!(
+            r"{}\{}",
+            dir.trim_end_matches('\\'),
+            path.replace('/', r"\")
+        )
+    } else {
+        format!("{}/{path}", dir.trim_end_matches('/'))
     }
 }
 
@@ -423,13 +451,30 @@ pub fn slug_for_path(path: &str) -> String {
 /// [`slug_for_path`] of a folder as a log names it.
 #[must_use]
 pub fn slug_for(project_path: &str, cwd: &str) -> String {
-    slug_for_path(abspath(project_path, cwd).trim_end_matches('/'))
+    slug_for_path(abspath(project_path, cwd).trim_end_matches(['/', '\\']))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_folder_on_windows_has_the_name_claude_code_gives_it() {
+        for path in [
+            r"C:\Users\anna\my.shop",
+            r"C:\Users\anna\my.shop\",
+            "C:/Users/anna/my.shop",
+        ] {
+            assert_eq!(slug_for(path, "/work"), "C--Users-anna-my-shop", "{path}");
+        }
+        assert_eq!(slug_for(r"\\box\code", "/work"), "--box-code");
+        assert_eq!(
+            slug_for("c:notes", "/work"),
+            "-work-c-notes",
+            "a file's name"
+        );
+    }
 
     #[test]
     fn py_str_matches_cpython_on_scalars() {

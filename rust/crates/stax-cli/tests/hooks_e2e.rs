@@ -20,6 +20,7 @@ impl Home {
             .args(args)
             .env_clear()
             .env("HOME", &self.0)
+            .env("USERPROFILE", &self.0)
             .env("STAXTRACE_HOME", self.0.join("data"))
             .env("CLAUDE_PROJECT_DIR", self.0.join("shop"))
             .current_dir(self.0.join("shop"))

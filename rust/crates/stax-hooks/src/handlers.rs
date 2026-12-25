@@ -600,6 +600,7 @@ mod tests {
         .unwrap();
         let totals = |id: &str| session_totals(Some(&Value::Str(id.into())), &env);
         let (mine, other) = (totals("mine"), totals("other"));
+        drop(conn);
         std::fs::remove_dir_all(&folder).unwrap();
 
         assert_eq!(

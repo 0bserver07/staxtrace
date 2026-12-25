@@ -68,12 +68,8 @@ pub fn run_context_budget(args: &ContextBudgetArgs) -> Result<Output> {
     let budget = if args.use_global {
         estimate_global_budget(&home)
     } else {
-        // `Path(project_dir).resolve() if project_dir else Path.cwd()`.
-        // `resolve()` is `canonicalize`; a path that does not exist still
-        // resolves in Python 3.6+, so a failure here falls back to the input
-        // rather than erroring — which is what `strict=False` means.
         let target = match &args.project_dir {
-            Some(dir) => dir.canonicalize().unwrap_or_else(|_| dir.clone()),
+            Some(dir) => stax_core::queries::paths::canonical(dir).unwrap_or_else(|_| dir.clone()),
             None => std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
         };
         estimate_context_budget(&target, &home)

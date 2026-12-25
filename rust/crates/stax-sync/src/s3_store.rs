@@ -7,6 +7,9 @@
 
 use std::path::PathBuf;
 
+use stax_core::programs;
+use stax_core::queries::paths;
+
 use crate::bucket::{ObjectNotFound, ObjectStore, StoreError, s3_full_key, s3_strip_prefix};
 use crate::ssh_store::{RemoteInvocation, Transport, TransportFailure, spawn};
 
@@ -50,24 +53,17 @@ impl Transport for AwsProgram {
 
 /// `aws`, or where it usually is: the dashboard's service has a short `PATH`.
 fn program() -> String {
-    let on_path = std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path)
-            .any(|dir| dir.join("aws").is_file() || dir.join("aws.exe").is_file())
-    });
-    if on_path {
-        return "aws".to_owned();
-    }
-    let home = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin"));
-    ["/opt/homebrew/bin", "/usr/local/bin"]
-        .into_iter()
-        .map(PathBuf::from)
-        .chain(home)
-        .map(|dir| dir.join("aws"))
-        .find(|path| path.is_file())
-        .map_or_else(
-            || "aws".to_owned(),
-            |path| path.to_string_lossy().into_owned(),
-        )
+    let home = paths::home_dir().map(|home| home.join(".local/bin"));
+    let elsewhere = || {
+        ["/opt/homebrew/bin", "/usr/local/bin"]
+            .into_iter()
+            .map(PathBuf::from)
+            .chain(home)
+            .find_map(|dir| programs::in_folder(&dir, "aws"))
+    };
+    programs::find("aws")
+        .or_else(elsewhere)
+        .map_or_else(|| "aws".to_owned(), |path| paths::path_to_string(&path))
 }
 
 /// Whether a bucket and an endpoint can be handed to `aws`.

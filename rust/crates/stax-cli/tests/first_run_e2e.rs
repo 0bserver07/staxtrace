@@ -73,6 +73,7 @@ impl Home {
             .args(args)
             .env_clear()
             .env("HOME", &self.0)
+            .env("USERPROFILE", &self.0)
             .env("COLUMNS", "100")
             .envs(settings.iter().copied())
             .output()

@@ -44,9 +44,8 @@ pub fn run_audit(args: &AuditArgs) -> Result<Output> {
         Some(dir) => stax_audit::catalog_from_dir(dir)?,
         None => stax_audit::embedded_catalog()?,
     };
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow::anyhow!("HOME is not set; cannot locate agent configs"))?;
+    let home = stax_core::queries::paths::home_dir()
+        .ok_or_else(|| anyhow::anyhow!("no home folder; cannot locate agent configs"))?;
     // The shell's environment is evidence too: a veto exported in .zshrc is
     // a veto, and Claude Code reads it there as readily as in settings.json.
     let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();

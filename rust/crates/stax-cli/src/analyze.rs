@@ -12,8 +12,6 @@
 //! `analyze session --language` repeats where click uses `multiple=True` — clap's
 //! `action=Append` is the same surface.
 
-use std::path::PathBuf;
-
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -85,21 +83,9 @@ pub fn run_analyze(args: &AnalyzeArgs) -> Result<Output> {
 
 // ── the spawn plumbing ───────────────────────────────────────────────────────
 
-/// The `stax-server` sitting next to this binary, or the bare name — the
-/// `ingest webhook serve` resolution, verbatim.
-fn server_binary() -> PathBuf {
-    let sibling = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("stax-server")));
-    match sibling {
-        Some(path) if path.is_file() => path,
-        _ => PathBuf::from("stax-server"),
-    }
-}
-
 /// Spawn `stax-server --analyze <request>` and parse its one-object answer.
 fn spawn_analyze(request: &Value) -> Result<(Value, i32)> {
-    let output = std::process::Command::new(server_binary())
+    let output = std::process::Command::new(stax_core::programs::own("stax-server"))
         .arg("--analyze")
         .arg(stax_memory::pyjson::dumps_compact(request))
         .arg("--data-dir")

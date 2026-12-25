@@ -157,6 +157,7 @@ mod tests {
             list().await,
             format!(r#"{{"session_id":"s1","forks":[{answer}]}}"#)
         );
+        drop(conn);
         std::fs::remove_dir_all(&home).expect("clean up");
     }
 }

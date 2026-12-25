@@ -507,6 +507,7 @@ mod tests {
             missing_source: vec!["m".to_owned()],
         };
         let (out, err) = render_report(&report, Path::new("/d"));
+        let out = out.replace('\\', "/");
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines[0], "  + installed skill: c → /d/c/SKILL.md");
         assert_eq!(

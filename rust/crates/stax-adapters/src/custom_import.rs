@@ -1104,7 +1104,8 @@ mod tests {
             "{err}"
         );
         assert!(
-            err.contains("plugins/amp/staxtrace-history-plugin.json"),
+            err.replace('\\', "/")
+                .contains("plugins/amp/staxtrace-history-plugin.json"),
             "{err}"
         );
 

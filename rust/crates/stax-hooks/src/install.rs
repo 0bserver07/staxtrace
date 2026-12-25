@@ -133,7 +133,7 @@ pub struct Env {
 /// the file case is the one that is actually exercised.
 #[must_use]
 pub fn git_root(start: &Path) -> PathBuf {
-    let start = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    let start = stax_core::queries::paths::canonical(start).unwrap_or_else(|_| start.to_path_buf());
     let mut candidate: Option<&Path> = Some(start.as_path());
     while let Some(dir) = candidate {
         if dir.join(".git").exists() {

@@ -9,6 +9,7 @@ fn a_hook_that_is_stuck_ends_without_an_error() {
     let mut hook = Command::new(env!("CARGO_BIN_EXE_stax-hooks"))
         .args(["run", "staxtrace-inject-user-prompt"])
         .env("HOME", std::env::temp_dir())
+        .env("USERPROFILE", std::env::temp_dir())
         .env(
             "STAXTRACE_HOME",
             std::env::temp_dir().join("stax-hook-stuck"),

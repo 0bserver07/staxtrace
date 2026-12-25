@@ -197,9 +197,7 @@ impl Env {
     pub fn from_process() -> Self {
         Self {
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
-            home: std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_default(),
+            home: stax_core::queries::paths::home_dir().unwrap_or_default(),
             now_epoch_secs: pyclock::now_epoch_secs(),
         }
     }
@@ -211,7 +209,7 @@ impl Env {
 /// exactly what this campaign runs in), and `Path.exists()` accepts both.
 #[must_use]
 pub fn git_root(start: &Path) -> PathBuf {
-    let start = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    let start = stax_core::queries::paths::canonical(start).unwrap_or_else(|_| start.to_path_buf());
     let mut candidate: Option<&Path> = Some(start.as_path());
     while let Some(dir) = candidate {
         if dir.join(".git").exists() {

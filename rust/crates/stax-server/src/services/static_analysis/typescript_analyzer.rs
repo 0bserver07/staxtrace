@@ -34,6 +34,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
+use stax_core::programs;
 
 /// `_TIMEOUT_S = 60`.
 const TIMEOUT_S: u64 = 60;
@@ -41,35 +42,12 @@ const TIMEOUT_S: u64 = 60;
 /// `ALL_METRICS = ("lint_count", "type_completeness")`.
 pub const ALL_METRICS: [&str; 2] = ["lint_count", "type_completeness"];
 
-/// `shutil.which(program) is not None` — a PATH walk, no fallback to cwd.
-fn on_path(program: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|dir| is_executable(&dir.join(program)))
-}
-
-/// `shutil.which`'s per-candidate test: a regular file with execute access.
-#[cfg(unix)]
-fn is_executable(candidate: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    candidate.is_file()
-        && candidate
-            .metadata()
-            .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(not(unix))]
-fn is_executable(candidate: &Path) -> bool {
-    candidate.is_file()
-}
-
 fn tsc_available() -> bool {
-    on_path("tsc")
+    programs::find("tsc").is_some()
 }
 
 fn eslint_available() -> bool {
-    on_path("eslint")
+    programs::find("eslint").is_some()
 }
 
 /// `available() -> (have_any, "; ".join(reasons))`.
@@ -187,10 +165,10 @@ type MetricOutcome = (Option<Value>, Map<String, Value>, Option<String>);
 /// `_type_completeness_via_tsc` — run `tsc --noEmit` and translate the error
 /// count into a `[0, 1]` score.
 fn type_completeness_via_tsc(file_path: &Path) -> MetricOutcome {
-    if !tsc_available() {
+    let Some(tsc) = programs::find("tsc") else {
         return (None, Map::new(), Some("tsc not on PATH".to_owned()));
-    }
-    let mut cmd = Command::new("tsc");
+    };
+    let mut cmd = Command::new(tsc);
     cmd.args([
         "--noEmit",
         "--pretty",
@@ -243,10 +221,10 @@ fn parse_tsc_stdout(stdout: &str) -> (Value, Map<String, Value>) {
 
 /// `_lint_count` — count of `eslint` problems for the file.
 fn lint_count(file_path: &Path) -> MetricOutcome {
-    if !eslint_available() {
+    let Some(eslint) = programs::find("eslint") else {
         return (None, Map::new(), Some("eslint not on PATH".to_owned()));
-    }
-    let mut cmd = Command::new("eslint");
+    };
+    let mut cmd = Command::new(eslint);
     cmd.args([
         "--format",
         "json",

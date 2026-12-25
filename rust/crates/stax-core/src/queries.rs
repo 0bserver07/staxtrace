@@ -1312,7 +1312,7 @@ pub mod pytime {
 /// `pathlib` and the discovery path helpers, ported as string arithmetic.
 pub mod paths {
     use std::collections::HashMap;
-    use std::path::{Component, Path, PathBuf};
+    use std::path::{Path, PathBuf};
 
     /// The name Claude Code files a folder's sessions under: the path with `-`
     /// for everything but ASCII letters and digits. Other agents keep some of
@@ -1340,10 +1340,10 @@ pub mod paths {
     #[must_use]
     pub fn names_of(name: &str, home: Option<&Path>, cwd: &Path) -> Vec<String> {
         let mut names = vec![name.to_owned()];
-        if name.starts_with(['/', '~', '.']) {
+        if is_absolute(name) || name.starts_with(['~', '.']) {
             names.push(flatten(&resolve_input_path_with(name, home, cwd)));
         } else if let Some(home) = home {
-            names.push(flatten(&path_to_string(&home.join(name))));
+            names.push(flatten(&join(&path_to_string(home), name)));
         }
         names
     }
@@ -1373,9 +1373,10 @@ pub mod paths {
     /// The folder the worktree at `path` was made in, if it is one of an agent.
     #[must_use]
     pub fn worktree_of(path: &str) -> Option<&str> {
+        let slashes = path.replace('\\', "/");
         ["/.claude/worktrees/", "/.worktrees/"]
             .iter()
-            .find_map(|marker| path.find(marker))
+            .find_map(|marker| slashes.find(marker))
             .map(|at| &path[..at])
     }
 
@@ -1429,10 +1430,81 @@ pub mod paths {
         if path == "~" {
             return path_to_string(home);
         }
-        match path.strip_prefix("~/") {
-            Some(rest) => path_to_string(&home.join(rest)),
+        let below = path
+            .strip_prefix("~/")
+            .or_else(|| path.strip_prefix("~\\").filter(|_| cfg!(windows)));
+        match below {
+            Some(rest) => join(&path_to_string(home), rest),
             None => path.to_string(),
         }
+    }
+
+    /// How much of `path` is its top: `/`, `C:\` or `\\`. Logs come from other
+    /// systems too, so this doesn't go by the one it runs on.
+    fn top(path: &str) -> &str {
+        let bytes = path.as_bytes();
+        let drive = bytes.first().is_some_and(u8::is_ascii_alphabetic)
+            && bytes.get(1) == Some(&b':')
+            && matches!(bytes.get(2), Some(b'\\' | b'/'));
+        let length = match path {
+            _ if drive => 3,
+            _ if path.starts_with('/') => 1,
+            _ if path.starts_with(r"\\") => 2,
+            _ => 0,
+        };
+        &path[..length]
+    }
+
+    /// What `path` has between its folders.
+    fn separator(path: &str) -> char {
+        if path.contains('\\') && !path.starts_with('/') {
+            '\\'
+        } else {
+            '/'
+        }
+    }
+
+    /// Whether `path` begins at the top, on this system or on another.
+    #[must_use]
+    pub fn is_absolute(path: &str) -> bool {
+        !top(path).is_empty()
+    }
+
+    /// `path` as seen from the folder `dir`, written as `dir` is.
+    #[must_use]
+    pub fn join(dir: &str, path: &str) -> String {
+        if dir.is_empty() || is_absolute(path) {
+            return path.to_owned();
+        }
+        match separator(dir) {
+            '/' => format!("{}/{path}", dir.trim_end_matches('/')),
+            _ => format!(
+                r"{}\{}",
+                dir.trim_end_matches('\\'),
+                path.replace('/', r"\")
+            ),
+        }
+    }
+
+    /// `path` without `.` and `..`, by its text alone.
+    #[must_use]
+    pub fn tidy(path: &str) -> String {
+        let (top, separator) = (top(path), separator(path));
+        let mut parts: Vec<&str> = Vec::new();
+        for part in path[top.len()..].split(['/', separator]) {
+            match part {
+                "" | "." => {}
+                ".." if parts.last().is_some_and(|last| *last != "..") => {
+                    parts.pop();
+                }
+                ".." if !top.is_empty() => {}
+                part => parts.push(part),
+            }
+        }
+        if parts.is_empty() && top.is_empty() {
+            return ".".to_owned();
+        }
+        format!("{top}{}", parts.join(&separator.to_string()))
     }
 
     /// The user's home directory.
@@ -1476,29 +1548,38 @@ pub mod paths {
         path.to_string_lossy().into_owned()
     }
 
+    /// `path` without symbolic links, as `fs::canonicalize` finds it, but written as
+    /// people and logs write it: Windows answers `\\?\C:\code` where they say `C:\code`.
+    ///
+    /// # Errors
+    /// When there is no such file or folder.
+    pub fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+        let real = std::fs::canonicalize(path)?;
+        let plain = real
+            .to_str()
+            .and_then(|text| text.strip_prefix(r"\\?\"))
+            .filter(|text| text.as_bytes().get(1) == Some(&b':'))
+            .map(PathBuf::from);
+        Ok(plain.unwrap_or(real))
+    }
+
     /// `Path(p).expanduser().resolve(strict=False)` — `discovery._resolve_input_path`.
     ///
     /// Symlinks are resolved for the longest existing prefix and the remainder
     /// is appended lexically, which is what `resolve(strict=False)` does.
     #[must_use]
     pub fn resolve_input_path_with(path: &str, home: Option<&Path>, cwd: &Path) -> String {
-        let expanded = expanduser(path, home);
-        let candidate = if expanded.is_empty() {
-            cwd.to_path_buf()
-        } else {
-            let as_path = PathBuf::from(&expanded);
-            if as_path.is_absolute() {
-                as_path
-            } else {
-                cwd.join(as_path)
-            }
-        };
-        let lexical = lexically_normalize(&candidate);
+        let lexical = tidy(&join(&path_to_string(cwd), &expanduser(path, home)));
+        // A path of another system is nothing to look for in this one.
+        if is_absolute(&lexical) && !Path::new(&lexical).is_absolute() {
+            return lexical;
+        }
+        let lexical = PathBuf::from(lexical);
         // Resolve symlinks over the longest existing prefix.
         let mut prefix = lexical.clone();
         let mut tail: Vec<std::ffi::OsString> = Vec::new();
         loop {
-            if let Ok(resolved) = std::fs::canonicalize(&prefix) {
+            if let Ok(resolved) = canonical(&prefix) {
                 let mut out = resolved;
                 for part in tail.iter().rev() {
                     out.push(part);
@@ -1521,26 +1602,6 @@ pub mod paths {
     pub fn resolve_input_path(path: &str) -> String {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
         resolve_input_path_with(path, home_dir().as_deref(), &cwd)
-    }
-
-    /// Collapse `.` and `..` without touching the filesystem.
-    fn lexically_normalize(path: &Path) -> PathBuf {
-        let mut out = PathBuf::new();
-        for component in path.components() {
-            match component {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if !out.pop() {
-                        out.push("..");
-                    }
-                }
-                other => out.push(other.as_os_str()),
-            }
-        }
-        if out.as_os_str().is_empty() {
-            out.push(".");
-        }
-        out
     }
 
     /// `repr(str)` — the quoting the `memory` titles interpolate with `{!r}`.
@@ -5590,22 +5651,55 @@ mod tests {
     }
 
     #[test]
+    fn a_path_stays_written_as_its_own_system_does() {
+        for (dir, path, joined) in [
+            ("/srv/shop", "src/a.py", "/srv/shop/src/a.py"),
+            ("/", "srv", "/srv"),
+            ("/srv/shop", "../docs/./b.md", "/srv/docs/b.md"),
+            ("/srv", "../../..", "/"),
+            ("/srv/shop", "/srv/docs", "/srv/docs"),
+            ("/srv/shop", r"C:\code\a.py", r"C:\code\a.py"),
+            (r"C:\code\shop", "src/a.py", r"C:\code\shop\src\a.py"),
+            (r"C:\code\shop", r"..\docs", r"C:\code\docs"),
+            (r"C:\", "code", r"C:\code"),
+            (r"C:\code", "/home/dev/a.py", "/home/dev/a.py"),
+            (r"\\nas\code", "a.py", r"\\nas\code\a.py"),
+            ("code", "../../a", "../a"),
+            ("", "a/..", "."),
+        ] {
+            assert_eq!(paths::tidy(&paths::join(dir, path)), joined, "{dir} {path}");
+        }
+        let elsewhere = if cfg!(windows) {
+            ("/home/dev/shop", "/home/dev/shop/a.py")
+        } else {
+            (r"C:\code\shop", r"C:\code\shop\a.py")
+        };
+        for name in ["a.py", "./b/../a.py"] {
+            let cwd = std::path::Path::new(elsewhere.0);
+            let found = paths::resolve_input_path_with(name, None, cwd);
+            assert_eq!(found, elsewhere.1);
+        }
+        let tree = r"C:\code\shop\.claude\worktrees\fix";
+        assert_eq!(paths::worktree_of(tree), Some(r"C:\code\shop"));
+    }
+
+    #[test]
     fn relative_paths_resolve_against_the_cwd() {
         let scratch = Scratch::new();
         let cwd = scratch.path.clone();
         let resolved = paths::resolve_input_path_with("sub/file.py", None, &cwd);
-        let canonical = fs::canonicalize(&cwd).expect("scratch exists");
-        assert_eq!(
-            resolved,
-            format!("{}/sub/file.py", canonical.to_string_lossy())
-        );
-        assert_eq!(
-            paths::resolve_input_path_with("", None, &cwd),
-            canonical.to_string_lossy()
-        );
+        let real = paths::canonical(&cwd).expect("scratch exists");
+        let below = |names: &[&str]| {
+            let path = names
+                .iter()
+                .fold(real.clone(), |path, name| path.join(name));
+            paths::path_to_string(&path)
+        };
+        assert_eq!(resolved, below(&["sub", "file.py"]));
+        assert_eq!(paths::resolve_input_path_with("", None, &cwd), below(&[]));
         assert_eq!(
             paths::resolve_input_path_with("a/../b", None, &cwd),
-            format!("{}/b", canonical.to_string_lossy())
+            below(&["b"])
         );
     }
 

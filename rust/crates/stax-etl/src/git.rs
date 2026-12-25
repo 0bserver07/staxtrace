@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use stax_core::queries::paths;
+
 /// Config overrides for every `git` this crate spawns. The verbs are read-only,
 /// but a repository's own `.git/config` can still make them run programs: the
 /// fsmonitor hook on `status`/`log`, hooks, and GPG through
@@ -160,7 +162,7 @@ pub(crate) fn commit_folders(line: &str, from: &Path) -> Vec<Option<PathBuf>> {
             }
             "cd" | "pushd" => {
                 let to = words.find(|word| !word.starts_with('-'));
-                here = to.map_or_else(home, |to| folder(here.as_deref(), &to));
+                here = to.map_or_else(paths::home_dir, |to| folder(here.as_deref(), &to));
             }
             _ if program == "git" || program.ends_with("/git") => {
                 let mut dir = here.clone();
@@ -184,8 +186,8 @@ pub(crate) fn commit_folders(line: &str, from: &Path) -> Vec<Option<PathBuf>> {
     found
 }
 
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+fn home_text() -> Option<String> {
+    paths::home_dir().map(|home| paths::path_to_string(&home))
 }
 
 /// `to` as seen from `from`. None if it has something in it that is not known.
@@ -194,22 +196,29 @@ fn folder(from: Option<&Path>, to: &str) -> Option<PathBuf> {
         return None;
     }
     let to = match to.strip_prefix('~') {
-        Some("") => return home(),
-        Some(rest) => home()?.join(rest.strip_prefix('/')?),
-        None => PathBuf::from(to),
+        Some("") => return paths::home_dir(),
+        Some(rest) => paths::join(&home_text()?, rest.strip_prefix('/')?),
+        None => to.to_owned(),
     };
-    if to.is_absolute() {
-        return Some(to);
-    }
-    let mut path = from?.to_path_buf();
-    for part in to.components() {
-        match part {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => drop(path.pop()),
-            part => path.push(part),
-        }
-    }
-    Some(path)
+    let from = from.map(paths::path_to_string);
+    let windows = from.as_ref().is_some_and(|from| from.contains('\\'));
+    let to = match drive_of_git_bash(&to).filter(|_| windows) {
+        Some(path) => path,
+        None if paths::is_absolute(&to) => to,
+        None => paths::join(&from?, &to),
+    };
+    Some(PathBuf::from(paths::tidy(&to)))
+}
+
+/// Git Bash, where agents on Windows run their commands, writes `C:\code` as
+/// `/c/code`.
+fn drive_of_git_bash(path: &str) -> Option<String> {
+    let mut parts = path.strip_prefix('/')?.splitn(2, '/');
+    let drive = parts.next().filter(|drive| {
+        drive.len() == 1 && drive.starts_with(|ch: char| ch.is_ascii_alphabetic())
+    })?;
+    let rest = parts.next().unwrap_or_default().replace('/', r"\");
+    Some(format!(r"{}:\{rest}", drive.to_ascii_uppercase()))
 }
 
 /// `NAME=value`.
@@ -235,7 +244,7 @@ fn expand(word: &str, variables: &HashMap<String, String>) -> String {
             .unwrap_or(after.len());
         let (name, left) = braced.unwrap_or_else(|| after.split_at(end));
         let known = variables.get(name).cloned();
-        match known.or_else(|| (name == "HOME").then(|| std::env::var(name).ok()).flatten()) {
+        match known.or_else(|| (name == "HOME").then(home_text).flatten()) {
             Some(value) => {
                 out.push_str(&value);
                 rest = left;
@@ -431,6 +440,22 @@ mod tests {
         }
         let twice = "git commit -m x && cd /srv && git commit -m y";
         assert_eq!(folders(twice), ["/shop", "/srv"]);
+    }
+
+    #[test]
+    fn git_bash_has_its_own_name_for_a_drive() {
+        let shop = Path::new(r"C:\code\shop");
+        for (to, found) in [
+            ("/d/docs", r"D:\docs"),
+            ("/c", r"C:\"),
+            ("../docs", r"C:\code\docs"),
+            (r"D:\docs", r"D:\docs"),
+            ("/tmp/x", "/tmp/x"),
+        ] {
+            assert_eq!(folder(Some(shop), to), Some(PathBuf::from(found)), "{to}");
+        }
+        let unix = folder(Some(Path::new("/shop")), "/d/docs");
+        assert_eq!(unix, Some(PathBuf::from("/d/docs")));
     }
 
     #[test]

@@ -36,6 +36,7 @@ fn stax(home: &TempHome, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_stax"))
         .args(args)
         .env("HOME", &home.0)
+        .env("USERPROFILE", &home.0)
         .env("COLUMNS", "100")
         .output()
         .expect("spawn stax")

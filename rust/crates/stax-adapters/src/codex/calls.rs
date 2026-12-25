@@ -4,8 +4,6 @@
 //! `command`, a change is an `Edit` of a `file_path` from an `old_string` to a
 //! `new_string`. Tools that have no counterpart keep their own names.
 
-use std::path::Path;
-
 use serde_json::{Map, Value, json};
 
 use super::script;
@@ -277,7 +275,7 @@ fn absolute(file: &str, dir: &str) -> String {
     if file.is_empty() || file.starts_with("${") {
         return file.to_owned();
     }
-    Path::new(dir).join(file).to_string_lossy().into_owned()
+    crate::pyval::join(dir, file)
 }
 
 #[cfg(test)]

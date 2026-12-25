@@ -11,6 +11,7 @@ fn doctor_install_reports_the_environment() {
     let out = Command::new(env!("CARGO_BIN_EXE_stax"))
         .args(["doctor", "--install"])
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("COLUMNS", "100")
         .output()
         .expect("spawn stax");

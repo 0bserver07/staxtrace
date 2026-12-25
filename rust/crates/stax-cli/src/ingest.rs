@@ -13,8 +13,6 @@
 //! What is received is stored by the functions the webhook endpoints use
 //! (`stax_server::routes::webhooks`).
 
-use std::path::PathBuf;
-
 use anyhow::Result;
 use clap::{Args, Subcommand};
 
@@ -180,7 +178,7 @@ fn run_webhook_serve(args: &ServeArgs) -> Result<Output> {
         let _ = stdout.write_all(banner.as_bytes());
         let _ = stdout.flush();
     }
-    let mut child = std::process::Command::new(server_binary())
+    let mut child = std::process::Command::new(stax_core::programs::own("stax-server"))
         .arg("--webhooks-only")
         .arg("--stop-with-stdin")
         .arg("--host")
@@ -197,21 +195,6 @@ fn run_webhook_serve(args: &ServeArgs) -> Result<Output> {
         stderr: String::new(),
         code: status.code().unwrap_or(1),
     })
-}
-
-/// The `stax-server` sitting next to this binary, or the bare name.
-///
-/// Identical resolution to `start`'s, and deliberately a copy of two lines
-/// rather than a shared helper reaching into another module's privates: both
-/// are three lines and the alternative is a `pub` on `start`'s internals.
-fn server_binary() -> PathBuf {
-    let sibling = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("stax-server")));
-    match sibling {
-        Some(path) if path.is_file() => path,
-        _ => PathBuf::from("stax-server"),
-    }
 }
 
 // ── the REST layer, ported without a client (DIV-199) ────────────────────────

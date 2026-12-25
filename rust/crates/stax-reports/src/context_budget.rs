@@ -344,16 +344,9 @@ impl PyPath {
         }
     }
 
-    /// `self / name` — `posixpath.join`, then a re-parse. The join must not
-    /// double the separator when `self` is the root: `Path("/") / ".claude"` is
-    /// `/.claude`, not `//.claude`, and `//` would have been a *different root*.
+    /// `self / name`.
     fn join(&self, name: &str) -> Self {
-        let joined = if self.text.ends_with('/') {
-            format!("{}{name}", self.text)
-        } else {
-            format!("{}/{name}", self.text)
-        };
-        Self::new(&joined)
+        Self::new(&stax_core::queries::paths::join(&self.text, name))
     }
 
     fn as_path(&self) -> &Path {

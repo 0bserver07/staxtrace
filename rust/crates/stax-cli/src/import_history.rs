@@ -99,7 +99,7 @@ pub fn run_import(args: &ImportArgs) -> Result<Output> {
     let roots = search_roots(&state_dir);
 
     // `Path(name).expanduser()` — `~` against `$HOME`, resolved per call.
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = stax_core::queries::paths::home_dir();
     // A bare name skips the direct (cwd-relative) forms: it is looked up
     // under the state dir and nowhere else.
     let manifest = if is_bare_name(&args.history_source) {

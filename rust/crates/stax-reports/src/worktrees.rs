@@ -189,7 +189,7 @@ impl Host for SystemHost {
         // can and does not require the path to exist; `canonicalize` requires
         // it. The caller's `except OSError` fallback covers the gap, and the one
         // live input is a git common dir, which exists by construction.
-        std::fs::canonicalize(path).ok()
+        paths::canonical(path).ok()
     }
 }
 
@@ -971,12 +971,7 @@ fn git_common_dir(host: &dyn Host, path: &str) -> Option<String> {
         return None;
     }
     let first = split_lines(out.trim()).first().copied().unwrap_or("");
-    let common = Path::new(first);
-    let common = if common.is_absolute() {
-        common.to_path_buf()
-    } else {
-        Path::new(&normalised).join(common)
-    };
+    let common = PathBuf::from(paths::join(&normalised, first));
     // `except OSError: return str(common)` — an unresolvable path still yields
     // a dedup key, it just may not be canonical.
     Some(

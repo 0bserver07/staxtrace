@@ -44,7 +44,7 @@ type MetricOutcome = (Option<f64>, Map<String, Value>, Option<String>);
 /// one semicolon-joined reason line per absent tool.
 #[must_use]
 pub fn available() -> (bool, String) {
-    available_given(tool_on_path("go"), tool_on_path("gocyclo"))
+    available_given(on_path("go"), on_path("gocyclo"))
 }
 
 /// The pure half of [`available`], split out so the reason strings are
@@ -107,7 +107,7 @@ pub fn analyze(path: &Path, content: &str) -> super::FileMetrics {
 
 /// `_lint_count_via_go_vet` — count of `go vet` issues on the file.
 fn lint_count_via_go_vet(file_path: &Path) -> MetricOutcome {
-    if !tool_on_path("go") {
+    if !on_path("go") {
         return (None, Map::new(), Some("go not on PATH".to_owned()));
     }
     let mut cmd = Command::new("go");
@@ -153,7 +153,7 @@ fn parse_go_vet_stderr(raw_stderr: &str) -> MetricOutcome {
 
 /// `_complexity_via_gocyclo` — average cyclomatic complexity via `gocyclo`.
 fn complexity_via_gocyclo(file_path: &Path) -> MetricOutcome {
-    if !tool_on_path("gocyclo") {
+    if !on_path("gocyclo") {
         return (None, Map::new(), Some("gocyclo not on PATH".to_owned()));
     }
     let mut cmd = Command::new("gocyclo");
@@ -292,26 +292,8 @@ fn drain<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::Joi
     })
 }
 
-/// `shutil.which(name) is not None` — is the tool on `PATH` at all.
-fn tool_on_path(name: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|dir| {
-        let candidate = dir.join(name);
-        candidate.is_file() && is_executable(&candidate)
-    })
-}
-
-#[cfg(unix)]
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(not(unix))]
-fn is_executable(_path: &Path) -> bool {
-    true
+fn on_path(name: &str) -> bool {
+    stax_core::programs::find(name).is_some()
 }
 
 #[cfg(test)]
@@ -422,7 +404,7 @@ mod tests {
             Path::new("/nonexistent/session-tmpdir/main.go"),
             "package main\n",
         );
-        if !tool_on_path("gocyclo") {
+        if !on_path("gocyclo") {
             assert!(
                 out.warnings
                     .contains(&"complexity: gocyclo not on PATH".to_owned()),
@@ -432,7 +414,7 @@ mod tests {
             assert!(!out.metrics.contains_key("complexity"));
             assert!(!out.details.contains_key("complexity"));
         }
-        if !tool_on_path("go") {
+        if !on_path("go") {
             assert!(
                 out.warnings
                     .contains(&"lint_count: go not on PATH".to_owned()),

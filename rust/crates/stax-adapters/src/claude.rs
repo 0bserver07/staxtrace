@@ -730,7 +730,7 @@ mod tests {
     fn legacy_log_dir_is_claude_only() {
         let root = Path::new("/root/projects");
         assert_eq!(
-            resolve_legacy_log_dir(Some("claude"), None, "-a-b", Some(root)),
+            resolve_legacy_log_dir(Some("claude"), None, "-a-b", Some(root)).replace('\\', "/"),
             "/root/projects/-a-b"
         );
         assert_eq!(

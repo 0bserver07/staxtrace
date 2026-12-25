@@ -134,7 +134,7 @@ fn is_pruned(name: &str) -> bool {
 /// arbitrary — DIV-258 records the sort as the deliberate difference.
 #[must_use]
 pub fn scan_settings_files(root: &Path, max_depth: usize) -> (Vec<PathBuf>, usize) {
-    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root = stax_core::queries::paths::canonical(root).unwrap_or_else(|_| root.to_path_buf());
     let mut found: Vec<PathBuf> = Vec::new();
     let mut pruned = 0_usize;
     let mut stack: Vec<(PathBuf, usize)> = vec![(root, 0)];

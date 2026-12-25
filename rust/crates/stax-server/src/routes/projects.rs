@@ -169,7 +169,7 @@ fn locate_logs(project_dir: &str) -> Option<String> {
 /// The name of Claude Code's folder for the sessions in `project_dir`.
 fn project_path_to_slug(project_dir: &str) -> String {
     let folder = abspath(project_dir);
-    paths::flatten(folder.trim_end_matches(std::path::MAIN_SEPARATOR))
+    paths::flatten(folder.trim_end_matches(['/', '\\']))
 }
 
 /// `os.path.abspath` — `normpath(join(cwd, path))`, purely lexical.
@@ -178,20 +178,8 @@ fn project_path_to_slug(project_dir: &str) -> String {
 /// on a path that does not exist. `normpath` collapses `.`, `..` and repeated
 /// separators and drops a trailing separator (except on the root itself).
 fn abspath(path: &str) -> String {
-    let joined = if Path::new(path).is_absolute() {
-        PathBuf::from(path)
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("/"))
-            .join(path)
-    };
-    let normalised = resolve_lexically(&joined);
-    let text = normalised.to_string_lossy().into_owned();
-    if text.is_empty() {
-        std::path::MAIN_SEPARATOR.to_string()
-    } else {
-        text
-    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    paths::tidy(&paths::join(&paths::path_to_string(&cwd), path))
 }
 
 /// `_candidate_dirs` — the slug, plus its leading-hyphen-stripped form when
@@ -2068,7 +2056,7 @@ mod tests {
     fn legacy_log_dir_is_claude_only() {
         let root = PathBuf::from("/home/u/.claude/projects");
         assert_eq!(
-            resolve_legacy_log_dir(Some("claude"), None, "-a-b", Some(&root)),
+            resolve_legacy_log_dir(Some("claude"), None, "-a-b", Some(&root)).replace('\\', "/"),
             "/home/u/.claude/projects/-a-b"
         );
         assert_eq!(

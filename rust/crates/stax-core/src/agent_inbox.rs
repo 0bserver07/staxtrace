@@ -362,7 +362,7 @@ pub fn list_messages(include_seen: bool, root: Option<&Path>) -> Vec<Message> {
 /// listing. On POSIX `_str_normcase` is `str(path)` with no case folding.
 fn sort_parts(path: &Path) -> Vec<String> {
     path.to_string_lossy()
-        .split('/')
+        .split(std::path::is_separator)
         .map(str::to_owned)
         .collect()
 }

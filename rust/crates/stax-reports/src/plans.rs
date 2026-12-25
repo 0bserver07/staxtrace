@@ -58,8 +58,6 @@
 //! writer in a request path that can never reach it. Recorded as DIV-094 rather
 //! than written blind.
 
-use std::path::Path;
-
 use serde_json::{Map, Value};
 
 /// `PRESETS` — canonical preset name → monthly USD.
@@ -181,20 +179,13 @@ impl Date {
     /// `date.today()` — the **local wall-clock** date, which is a different
     /// thing (see the module docs and DIV-092).
     ///
-    /// The zone comes from `/etc/localtime`, parsed as TZif. `$TZ` is
-    /// deliberately not consulted: `bin/stax-server.rs` states that nothing
-    /// below it reads the environment, and `/etc/localtime` is precisely what
-    /// libc resolves when `$TZ` is unset — the harness's configuration and the
-    /// maintainer's. A process running with `$TZ` set to a *different* zone
-    /// would diverge; that is DIV-093.
-    ///
-    /// An unreadable or unparseable zone file degrades to UTC rather than
-    /// failing: a plan widget must not 500 because `/etc` is odd.
+    /// See [`stax_core::localtime`]. If the zone can't be found out, it is UTC.
     #[must_use]
     pub fn today_local() -> Self {
         let now = unix_seconds();
         Self {
-            epoch_day: (now + local_utc_offset_seconds(now)).div_euclid(86_400),
+            epoch_day: (now + i64::from(stax_core::localtime::offset_seconds(now)))
+                .div_euclid(86_400),
         }
     }
 }
@@ -249,133 +240,6 @@ const fn days_from_civil(year: i64, month: u32, day: i64) -> i64 {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
-}
-
-// ── the zone `date.today()` reads ────────────────────────────────────────────
-
-/// The UTC offset in effect at `at`, in seconds east.
-///
-/// Zero when the zone cannot be determined, which makes local == UTC — the same
-/// answer libc gives for an unset `$TZ` and a missing `/etc/localtime`.
-fn local_utc_offset_seconds(at: i64) -> i64 {
-    std::fs::read(Path::new("/etc/localtime"))
-        .ok()
-        .and_then(|bytes| tzif_offset(&bytes, at))
-        .unwrap_or(0)
-}
-
-/// The six 32-bit counts in a TZif header (RFC 8536 §3.1).
-struct TzifCounts {
-    isutcnt: usize,
-    isstdcnt: usize,
-    leapcnt: usize,
-    timecnt: usize,
-    typecnt: usize,
-    charcnt: usize,
-}
-
-/// Resolve the UTC offset at `at` out of a TZif file.
-///
-/// Only what is needed to answer "what is the offset right now" is read: the
-/// transition list, the transition-type index, and the `ttinfo` records. The
-/// footer's POSIX TZ string — which extrapolates *past* the last transition —
-/// is not evaluated. Every zone file tzdata ships carries transitions through
-/// 2037, so the footer is unreachable for any plausible clock, and a
-/// hand-rolled POSIX-rule evaluator is a large surface for a branch no test can
-/// reach.
-fn tzif_offset(data: &[u8], at: i64) -> Option<i64> {
-    let mut base = 0usize;
-    let mut width = 4usize;
-    let mut counts = tzif_counts(data, base)?;
-
-    // A version-2+ file repeats the whole thing with 64-bit transition times.
-    // The second block is the authoritative one; the first exists only for
-    // readers that predate it, and `zic -b slim` leaves it empty.
-    if data.get(4).copied().unwrap_or(0) >= b'2' {
-        let next = base + 44 + tzif_block_len(&counts, width);
-        if data.get(next..next.saturating_add(4)) == Some(b"TZif") {
-            counts = tzif_counts(data, next)?;
-            base = next;
-            width = 8;
-        }
-    }
-
-    let transitions = base + 44;
-    let indices = transitions + counts.timecnt * width;
-    let ttinfo = indices + counts.timecnt;
-    if counts.typecnt == 0 || data.len() < ttinfo + counts.typecnt * 6 {
-        return None;
-    }
-
-    // The last transition at or before `at`. Walked rather than bisected: the
-    // list is a few hundred entries and the linear form is the one a reader can
-    // check against the RFC.
-    let mut chosen: Option<usize> = None;
-    for index in 0..counts.timecnt {
-        let start = transitions + index * width;
-        let when = read_be_signed(data.get(start..start + width)?)?;
-        if when > at {
-            break;
-        }
-        chosen = Some(index);
-    }
-
-    let type_index = match chosen {
-        Some(index) => usize::from(*data.get(indices + index)?),
-        // RFC 8536: before the first transition, use the first non-DST record;
-        // if every record is DST, use the first record.
-        None => (0..counts.typecnt)
-            .find(|index| data.get(ttinfo + index * 6 + 4).copied() == Some(0))
-            .unwrap_or(0),
-    };
-    if type_index >= counts.typecnt {
-        return None;
-    }
-    let start = ttinfo + type_index * 6;
-    read_be_signed(data.get(start..start + 4)?)
-}
-
-/// Read the six counts at `offset`, checking the magic first.
-fn tzif_counts(data: &[u8], offset: usize) -> Option<TzifCounts> {
-    if data.get(offset..offset.checked_add(4)?)? != b"TZif" {
-        return None;
-    }
-    let field = |n: usize| -> Option<usize> {
-        let start = offset + 20 + n * 4;
-        let raw: [u8; 4] = data.get(start..start + 4)?.try_into().ok()?;
-        usize::try_from(u32::from_be_bytes(raw)).ok()
-    };
-    Some(TzifCounts {
-        isutcnt: field(0)?,
-        isstdcnt: field(1)?,
-        leapcnt: field(2)?,
-        timecnt: field(3)?,
-        typecnt: field(4)?,
-        charcnt: field(5)?,
-    })
-}
-
-/// The size of one data block, so the version-1 block can be skipped whole.
-///
-/// A leap-second record is `time_width + 4` bytes: the occurrence time in the
-/// block's time width, then a 4-byte correction.
-const fn tzif_block_len(counts: &TzifCounts, time_width: usize) -> usize {
-    counts.timecnt * time_width
-        + counts.timecnt
-        + counts.typecnt * 6
-        + counts.charcnt
-        + counts.leapcnt * (time_width + 4)
-        + counts.isstdcnt
-        + counts.isutcnt
-}
-
-/// A big-endian two's-complement integer of 4 or 8 bytes.
-fn read_be_signed(bytes: &[u8]) -> Option<i64> {
-    match bytes.len() {
-        4 => Some(i64::from(i32::from_be_bytes(bytes.try_into().ok()?))),
-        8 => Some(i64::from_be_bytes(bytes.try_into().ok()?)),
-        _ => None,
-    }
 }
 
 // ── settings I/O ─────────────────────────────────────────────────────────────
@@ -974,55 +838,6 @@ mod tests {
         // (that is DIV-092), but never by more.
         let drift = Date::today_local().days_since(Date::today_utc());
         assert!((-1..=1).contains(&drift), "local vs utc drift {drift}");
-    }
-
-    #[test]
-    fn a_junk_zone_file_degrades_to_utc_instead_of_failing() {
-        assert!(tzif_offset(b"not a zone file", 0).is_none());
-        assert!(tzif_offset(b"", 0).is_none());
-        assert!(tzif_offset(b"TZif2", 0).is_none());
-    }
-
-    #[test]
-    fn the_tzif_reader_finds_the_transition_covering_an_instant() {
-        // A hand-built version-1 file: two types (+0s and +3600s) and one
-        // transition at t=100 into the second type.
-        let mut file = Vec::new();
-        file.extend_from_slice(b"TZif");
-        file.push(0); // version 1
-        file.extend_from_slice(&[0u8; 15]);
-        for count in [0u32, 0, 0, 1, 2, 0] {
-            file.extend_from_slice(&count.to_be_bytes());
-        }
-        file.extend_from_slice(&100_i32.to_be_bytes()); // transition time
-        file.push(1); // …into type 1
-        file.extend_from_slice(&0_i32.to_be_bytes()); // type 0: utoff 0
-        file.extend_from_slice(&[0, 0]); //             isdst 0, abbr 0
-        file.extend_from_slice(&3600_i32.to_be_bytes()); // type 1: utoff +1h
-        file.extend_from_slice(&[1, 0]); //                isdst 1, abbr 0
-
-        // Before the transition: the first NON-DST record, per RFC 8536.
-        assert_eq!(tzif_offset(&file, 0), Some(0));
-        assert_eq!(tzif_offset(&file, 99), Some(0));
-        // At and after it: the transition's own type.
-        assert_eq!(tzif_offset(&file, 100), Some(3600));
-        assert_eq!(tzif_offset(&file, 10_000), Some(3600));
-    }
-
-    #[test]
-    fn the_real_zone_file_parses_if_the_platform_has_one() {
-        // Not an assertion about WHICH zone — the harness runs in
-        // America/Los_Angeles and CI may not — only that a whole real TZif file
-        // yields a plausible offset rather than the silent UTC fallback.
-        let Ok(bytes) = std::fs::read("/etc/localtime") else {
-            return;
-        };
-        if let Some(offset) = tzif_offset(&bytes, unix_seconds()) {
-            assert!(
-                (-50_400..=50_400).contains(&offset),
-                "implausible offset {offset}"
-            );
-        }
     }
 
     #[test]
