@@ -319,7 +319,7 @@ mod tests {
         assert_eq!(payload["total_tokens"], Value::from(3100));
         assert_eq!(
             payload["slices"][1]["source_path"],
-            Value::from(format!("{path}/CLAUDE.md"))
+            Value::from(dir.join("CLAUDE.md").to_string_lossy())
         );
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -4887,7 +4887,7 @@ mod tests {
     /// fixtures.  The root itself exists, so `resolve(strict=False)` resolves
     /// any platform aliases before the synthetic suffix is appended.
     fn fixture_path(relative: &str) -> String {
-        let root = fs::canonicalize(std::env::temp_dir()).expect("canonical temporary root");
+        let root = paths::canonical(&std::env::temp_dir()).expect("canonical temporary root");
         paths::path_to_string(&root.join("stax-query-fixture").join(relative))
     }
 

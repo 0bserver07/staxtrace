@@ -984,11 +984,8 @@ mod tests {
             .find(|s| s.name == "mcp:extra")
             .expect("extra");
         assert!(
-            extra
-                .source_path
-                .as_deref()
-                .expect("source")
-                .ends_with("/.claude/settings.json"),
+            Path::new(extra.source_path.as_deref().expect("source"))
+                .ends_with(".claude/settings.json"),
             "{extra:?}"
         );
         std::fs::remove_dir_all(&root).ok();

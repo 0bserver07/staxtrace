@@ -24,7 +24,7 @@
 use std::path::PathBuf;
 
 use stax_core::queries::pyjson;
-use stax_core::queries::{pytime, rank};
+use stax_core::queries::{paths, pytime, rank};
 use stax_core::settings;
 
 /// The resolved environment for one hook fire.
@@ -232,89 +232,17 @@ pub fn resolve_weights(env: Option<&str>, config: Option<&pyjson::Value>) -> (f6
     }
 }
 
-/// `os.path.abspath(path)` — `normpath(join(cwd, path))`, lexical only.
-///
-/// **Not** `Path::canonicalize` and not `discovery._resolve_input_path`: this
-/// one never touches the filesystem and never resolves a symlink, which is what
-/// `handlers._resolve_project_id` and `inject._slug_from_cwd` call. A hook's
-/// `cwd` is usually a real directory, so the two agree in practice — but the
-/// slug is a *database key*, and agreeing "in practice" is how a lookup misses.
+/// `path` in full, by its text alone: the slug made of it is a key in the store, so
+/// a symbolic link in it must stay.
 #[must_use]
 pub fn abspath(path: &str, cwd: &std::path::Path) -> String {
-    let joined = if path.starts_with('/') {
-        PathBuf::from(path)
-    } else {
-        cwd.join(path)
-    };
-    let text = joined.to_string_lossy().into_owned();
-    normpath(&text)
-}
-
-/// `os.path.normpath` for POSIX: collapse `.`, resolve `..` lexically, squeeze
-/// separators, and keep the leading-`//` special case CPython keeps.
-#[must_use]
-pub fn normpath(path: &str) -> String {
-    if path.is_empty() {
-        return ".".to_string();
-    }
-    let absolute = path.starts_with('/');
-    // POSIX says exactly two leading slashes are implementation-defined and
-    // CPython preserves them; three or more collapse to one.
-    let leading = if absolute && path.starts_with("//") && !path.starts_with("///") {
-        "//"
-    } else if absolute {
-        "/"
-    } else {
-        ""
-    };
-
-    let mut parts: Vec<&str> = Vec::new();
-    for component in path.split('/') {
-        match component {
-            "" | "." => {}
-            ".." => {
-                // An absolute path can always drop a `..` (`/..` is `/`); a
-                // relative one can only drop it when there is a real component
-                // to cancel, otherwise the `..` is kept.
-                if absolute || parts.last().is_some_and(|last| *last != "..") {
-                    parts.pop();
-                } else {
-                    parts.push("..");
-                }
-            }
-            other => parts.push(other),
-        }
-    }
-    let joined = parts.join("/");
-    if joined.is_empty() {
-        if absolute {
-            leading.to_string()
-        } else {
-            ".".to_string()
-        }
-    } else {
-        format!("{leading}{joined}")
-    }
+    paths::tidy(&paths::join(&cwd.to_string_lossy(), path))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
-
-    #[test]
-    fn normpath_matches_posixpath() {
-        // Each pair was produced by `python3 -c "import posixpath; ..."`.
-        assert_eq!(normpath("/a/b/../c"), "/a/c");
-        assert_eq!(normpath("/a/./b//c/"), "/a/b/c");
-        assert_eq!(normpath("a/b/../../.."), "..");
-        assert_eq!(normpath("/.."), "/");
-        assert_eq!(normpath("//a/b"), "//a/b");
-        assert_eq!(normpath("///a/b"), "/a/b");
-        assert_eq!(normpath(""), ".");
-        assert_eq!(normpath("."), ".");
-        assert_eq!(normpath("/"), "/");
-    }
 
     #[test]
     fn abspath_joins_against_the_cwd() {
@@ -324,6 +252,7 @@ mod tests {
         assert_eq!(abspath("../sibling", cwd), "/home/u/sibling");
         // No `~` expansion — `os.path.abspath` does not do one.
         assert_eq!(abspath("~/x", cwd), "/home/u/proj/~/x");
+        assert_eq!(abspath(r"C:\code\.\app", cwd), r"C:\code\app");
     }
 
     #[test]

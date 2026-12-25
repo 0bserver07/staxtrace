@@ -1176,7 +1176,8 @@ mod tests {
         use std::time::{Duration, UNIX_EPOCH};
         // The one field the parity harness cannot diff, pinned here instead.
         let dir = std::env::temp_dir().join(format!("stax-cursor-agent-{}", std::process::id()));
-        let transcripts = dir.join("projects/proj/agent-transcripts");
+        let project = dir.join("projects").join("proj");
+        let transcripts = project.join("agent-transcripts");
         std::fs::create_dir_all(&transcripts).expect("scratch");
         std::fs::write(transcripts.join("legacy.txt"), "user: hi\nA: hello there\n")
             .expect("transcript");

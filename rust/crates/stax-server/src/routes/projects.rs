@@ -2055,13 +2055,14 @@ mod tests {
     #[test]
     fn legacy_log_dir_is_claude_only() {
         let root = PathBuf::from("/home/u/.claude/projects");
+        let folder = root.join("-a-b").to_string_lossy().into_owned();
         assert_eq!(
-            resolve_legacy_log_dir(Some("claude"), None, "-a-b", Some(&root)).replace('\\', "/"),
-            "/home/u/.claude/projects/-a-b"
+            resolve_legacy_log_dir(Some("claude"), None, "-a-b", Some(&root)),
+            folder
         );
         assert_eq!(
             resolve_legacy_log_dir(Some("anthropic"), None, "-a-b", Some(&root)),
-            "/home/u/.claude/projects/-a-b"
+            folder
         );
         // A stored path always wins, whatever the provider.
         assert_eq!(
@@ -2076,7 +2077,7 @@ mod tests {
         // `provider or "claude"` — None and "" both mean claude.
         assert_eq!(
             resolve_legacy_log_dir(None, None, "-a-b", Some(&root)),
-            "/home/u/.claude/projects/-a-b"
+            folder
         );
     }
 

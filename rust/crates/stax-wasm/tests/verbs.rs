@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use stax_core::queries::paths::canonical;
 use stax_wasm::db;
 use stax_wasm::verbs::{self, Options, Request};
 
@@ -89,7 +90,7 @@ fn fixture() -> (Scratch, PathBuf) {
     let path = scratch.join("store.db");
     let project = scratch.join("project");
     std::fs::create_dir_all(&project).expect("project fixture");
-    let project = std::fs::canonicalize(project).expect("canonical project fixture");
+    let project = canonical(&project).expect("canonical project fixture");
     let project_text = project.to_string_lossy().into_owned();
     let app_text = project.join("app.py").to_string_lossy().into_owned();
     let conn = rusqlite::Connection::open(&path).expect("create fixture");
@@ -154,7 +155,7 @@ fn project_path(store: &Path) -> PathBuf {
         .parent()
         .expect("fixture store parent")
         .join("project");
-    std::fs::canonicalize(&path).unwrap_or(path)
+    canonical(&path).unwrap_or(path)
 }
 
 fn project_text(store: &Path) -> String {

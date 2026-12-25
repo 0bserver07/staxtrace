@@ -463,12 +463,13 @@ struct Alone {
 
 impl Alone {
     /// Waits for whoever is at it. None for a store in memory, and where a file
-    /// can't be locked.
+    /// can't be locked. (Windows locks none that is open only for appending.)
     fn with(conn: &Connection) -> Option<Self> {
         let store = conn.path().filter(|path| !path.is_empty())?;
         let path = std::path::PathBuf::from(format!("{store}-upgrade.lock"));
         let file = std::fs::File::options()
             .create(true)
+            .read(true)
             .append(true)
             .open(&path)
             .ok()?;

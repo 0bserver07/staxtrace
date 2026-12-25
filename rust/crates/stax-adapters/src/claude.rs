@@ -729,18 +729,19 @@ mod tests {
     #[test]
     fn legacy_log_dir_is_claude_only() {
         let root = Path::new("/root/projects");
+        let folder = root.join("-a-b").to_string_lossy().into_owned();
         assert_eq!(
-            resolve_legacy_log_dir(Some("claude"), None, "-a-b", Some(root)).replace('\\', "/"),
-            "/root/projects/-a-b"
+            resolve_legacy_log_dir(Some("claude"), None, "-a-b", Some(root)),
+            folder
         );
         assert_eq!(
             resolve_legacy_log_dir(None, None, "-a-b", Some(root)),
-            "/root/projects/-a-b",
+            folder,
             "a missing provider defaults to claude"
         );
         assert_eq!(
             resolve_legacy_log_dir(Some("anthropic"), None, "-a-b", Some(root)),
-            "/root/projects/-a-b"
+            folder
         );
         assert_eq!(
             resolve_legacy_log_dir(Some("codex"), None, "-a-b", Some(root)),

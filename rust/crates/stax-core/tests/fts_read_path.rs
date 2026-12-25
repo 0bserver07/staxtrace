@@ -50,7 +50,8 @@ impl Drop for Scratch {
 /// The suffix need not exist: the production resolver canonicalizes the
 /// longest existing prefix and appends the rest lexically.
 fn fixture_path(relative: &str) -> String {
-    let root = std::fs::canonicalize(std::env::temp_dir()).expect("canonical temporary root");
+    let root = stax_core::queries::paths::canonical(&std::env::temp_dir())
+        .expect("canonical temporary root");
     root.join("stax-fts-query-fixture")
         .join(relative)
         .to_string_lossy()

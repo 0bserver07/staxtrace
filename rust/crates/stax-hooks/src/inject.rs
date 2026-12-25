@@ -445,7 +445,7 @@ mod tests {
         let scratch = Scratch::new(tag);
         let project_dir = scratch.path.join("project");
         fs::create_dir_all(project_dir.join("src")).expect("create seeded project tree");
-        let project_dir = fs::canonicalize(project_dir).expect("resolve seeded project tree");
+        let project_dir = paths::canonical(&project_dir).expect("resolve seeded project tree");
         let project_path = project_dir.to_string_lossy().into_owned();
         let file_path = project_dir
             .join("src/lib.rs")
