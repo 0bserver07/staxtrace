@@ -282,6 +282,7 @@ programs, the reports take `--format json`; `memory`, `resume`, `audit`, `doctor
 | | |
 |---|---|
 | `context-replay` | reconstruct what the model *saw* at step N |
+| `fork session` | have a local model answer at step N in its place, and compare |
 | `analyze` | per-session static-analysis pass: complexity / lint / type deltas |
 | `store` · `store tail` | schema + row counts · new messages for a session |
 | `doctor` | read-only health and delivery check across every provider |

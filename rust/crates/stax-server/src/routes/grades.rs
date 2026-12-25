@@ -1,8 +1,5 @@
 //! `/api/grades`: the marks a model in the user's Ollama gave to sessions.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use axum::Router;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
@@ -14,6 +11,7 @@ use stax_core::ollama::{Server, Trouble};
 use crate::json::{HandlerResult, HttpError, JsonBody, join_failure};
 use crate::qs::Query;
 use crate::services::grading::{GradeError, Grader, recent, stored};
+use crate::slow;
 use crate::state::AppState;
 
 /// This module's routes, added to `router`.
@@ -68,41 +66,26 @@ async fn grade_session(State(state): State<AppState>, Path(id): Path<String>) ->
     grade_with(state, id, Server::from_env()).await
 }
 
-/// Tells the model to stop when nobody waits for its answer any more.
-struct Waiting(Arc<AtomicBool>);
-
-impl Drop for Waiting {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-}
-
 async fn grade_with(state: AppState, id: String, server: Server) -> HandlerResult {
-    let gone = Arc::new(AtomicBool::new(false));
-    let _waiting = Waiting(Arc::clone(&gone));
-    let work = move || {
+    slow::run(move |stop| {
         let conn = state.connect().map_err(failed)?;
         if !is_known(&conn, &id).map_err(failed)? {
             return Err(HttpError::not_found(format!("No session {id}")));
         }
-        let stop = || gone.load(Ordering::Relaxed);
-        Grader::new(server, None, false)
+        let marks = Grader::new(server, None, false)
             .map_err(GradeError::Model)
-            .and_then(|grader| grader.grade(&conn, &id, &stop))
-            .map_err(|why| {
-                let status = match &why {
-                    GradeError::Model(Trouble::NoModel(_)) => StatusCode::SERVICE_UNAVAILABLE,
-                    GradeError::Model(_) => StatusCode::BAD_GATEWAY,
-                    GradeError::Empty => StatusCode::UNPROCESSABLE_ENTITY,
-                    GradeError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
-                };
-                HttpError::new(status, why.to_string())
-            })
-    };
-    let marks = tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|err| join_failure(&err))??;
-    Ok(JsonBody::ok(marks))
+            .and_then(|grader| grader.grade(&conn, &id, stop));
+        marks.map(JsonBody::ok).map_err(|why| {
+            let status = match &why {
+                GradeError::Model(Trouble::NoModel(_)) => StatusCode::SERVICE_UNAVAILABLE,
+                GradeError::Model(_) => StatusCode::BAD_GATEWAY,
+                GradeError::Empty => StatusCode::UNPROCESSABLE_ENTITY,
+                GradeError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            HttpError::new(status, why.to_string())
+        })
+    })
+    .await
 }
 
 fn is_known(conn: &Connection, id: &str) -> rusqlite::Result<bool> {

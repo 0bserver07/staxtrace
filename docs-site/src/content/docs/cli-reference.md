@@ -811,6 +811,80 @@ stax context-replay [OPTIONS] <SESSION_ID>
 | `--format FMT` | Output format. 'json' emits the stable agent-output envelope. One of `text`, `json`. Default: `text` |
 <!-- end -->
 
+### `stax fork session`
+
+What would another model have done here? This has a model in your [Ollama](https://ollama.com)
+read what the session's own model had read up to a message, and answer in its place. You get
+both next to each other.
+
+```sh
+stax replay 4f1c2a9e-0b7d-4c55-9a51-2f3f6f1f7a10      # shows the numbers of the messages
+stax fork session 4f1c2a9e-0b7d-4c55-9a51-2f3f6f1f7a10 --at-message 48213 --swap-model qwen3:8b
+```
+
+```text
+Fix the failing cart test
+
+After message 47102
+
+claude-opus-5-5 did this:
+  $ pytest -q tests/test_cart.py
+
+qwen3:8b would do this:
+  I'll look at the test before I run it.
+  Read {"file_path":"tests/test_cart.py"}
+
+It read 9410 tokens and wrote 187 in 12.4 seconds. The tools it asks for were not run.
+15 earlier steps were shortened to make it fit.
+```
+
+- **It is one answer, not a session.** The tools the model asks for are written down and never
+  run: your files have changed since. So you see its next step, not where it would have ended up.
+- **It doesn't get everything the agent had.** Logs lack the agent's own instructions and the
+  descriptions of its tools. The model is told that it is a coding agent and in which folder,
+  or what is in the file you give with `--swap-system-prompt`. It is offered the tools the
+  session used.
+- **Long sessions are shortened** from the oldest step on: the output of tools and long inputs
+  are left out until the rest fits in `--context`. What you and the agent said stays. If even
+  that is too much, nothing is asked. After a compaction it reads the summary, like the agent.
+- **An answer is kept.** The same question again shows it, and `--force` asks anew.
+- **It stays on your computer**, unless you name a model that runs on Ollama's servers and add
+  `--allow-cloud`, or `STAXTRACE_OLLAMA_URL` names
+  [another computer](https://github.com/0bserver07/staxtrace/blob/main/docs/chat.md#ollama-on-another-computer).
+
+In the dashboard this is "Fork from here" on the Playback tab.
+
+<!-- options stax fork session -->
+```text
+stax fork session [OPTIONS] --at-message <N> <SESSION_ID>
+```
+
+| Option | What it does |
+| --- | --- |
+| `SESSION_ID` | The id of the session |
+| `--at-message N` | The number of the message to go on from, as `stax replay` and the Playback tab show it. If the agent wrote that message, the model answers in its place. Required |
+| `--swap-model NAME` | The model to ask, by its name in Ollama. Default: the newest one that runs on this computer |
+| `--swap-system-prompt FILE` | A file with what to tell the model first. The logs don't have what the agent was told. Default: that it is a coding agent, and the folder it works in |
+| `--reason TEXT` | A note for the list |
+| `--context TOKENS` | How many tokens the model may read and write. More takes more memory. If a session is longer, what the tools gave back in its oldest steps is left out. Default: `16384` |
+| `--force` | Ask again if there is an answer already |
+| `--allow-cloud` | Also take a model that runs on Ollama's servers. The session is sent there |
+| `--format FMT` | Output format. One of `text`, `json`. Default: `text` |
+<!-- end -->
+
+### `stax fork list`
+
+<!-- options stax fork list -->
+```text
+stax fork list [OPTIONS] <SESSION_ID>
+```
+
+| Option | What it does |
+| --- | --- |
+| `SESSION_ID` | The id of the session |
+| `--format FMT` | Output format. One of `text`, `json`. Default: `text` |
+<!-- end -->
+
 ### Single searches
 
 The searches behind `stax memory`, each with more options. They search every

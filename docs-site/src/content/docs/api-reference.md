@@ -96,6 +96,8 @@ between versions, use the `--json` of the [memory commands](/staxtrace/cli-refer
 | GET | [`/api/playback/{session_id}`](#get-apiplaybacksession_id) | What a session did, tool call by tool call |
 | GET | [`/api/playback/project/{project_slug}`](#get-apiplaybackprojectproject_slug) | The same for all sessions of a project |
 | GET | [`/api/playback/{session_id}/fs`](#get-apiplaybacksession_idfs) | The files as they were at one moment |
+| POST | [`/api/playback/{session_id}/fork`](#post-apiplaybacksession_idfork) | What another model would have done at one point |
+| GET | [`/api/playback/{session_id}/forks`](#get-apiplaybacksession_idforks) | The answers other models gave |
 | GET | [`/api/agent-teams`](#get-apiagent-teams) | Sessions that started sub-agents |
 | GET | [`/api/agent-teams/{session_id}`](#get-apiagent-teamssession_id) | One session and its sub-agents |
 | GET | [`/api/agent-teams/{session_id}/agent/{agent_session_id}`](#get-apiagent-teamssession_idagentagent_session_id) | The transcript of one sub-agent |
@@ -1063,6 +1065,7 @@ What a session did, tool call by tool call.
       "seq": 0,
       "ts": "2026-12-23T14:57:32.611Z",
       "message_id": 2496,
+      "message_seq": 1824,
       "tool_name": "Grep",
       "summary": "Grep total",
       "target_path": "/Users/anna/code/shop",
@@ -1078,8 +1081,8 @@ What a session did, tool call by tool call.
 }
 ```
 
-`success` is `null` if the log has no result. `truncated` says that `limit` cut the list.
-`404` for an unknown session.
+`success` is `null` if the log has no result. `message_seq` is the number of the message in the
+session. `truncated` says that `limit` cut the list. `404` for an unknown session.
 
 ### GET /api/playback/project/{project_slug}
 
@@ -1128,6 +1131,71 @@ wrote as a whole. What didn't fit is in `warnings`. A file that earlier sessions
 took back also has a `risk` block with the counts.
 
 ## Agent teams
+
+### POST /api/playback/{session_id}/fork
+
+Has a model in Ollama answer in place of the session's own, see
+[`stax fork session`](/staxtrace/cli-reference/#stax-fork-session). Waits for the answer, which can take
+minutes. Closing the connection stops the model.
+
+| Field | Default | |
+| --- | --- | --- |
+| `at_message` | | the number of the message to go on from. For one the agent wrote, that reply is asked for again |
+| `model` | the newest one on this computer | its name in Ollama. One that runs elsewhere is refused |
+| `system_prompt` | a short one | what the model is told first |
+| `reason` | | a note |
+| `context` | `16384` | how many tokens the model may read and write, 2048 or more |
+| `again` | `false` | ask even if there is an answer |
+
+```json
+{
+  "id": 3,
+  "session_id": "00000000-0000-4000-8000-000000000009",
+  "at_message": 1207,
+  "model": "qwen3:8b",
+  "system_prompt": "",
+  "reason": "",
+  "asked_at": "2026-12-24T18:02:11.480213Z",
+  "seconds": 12.4,
+  "answer": "I'll look at the test before I run it.",
+  "calls": [
+    {
+      "name": "Read",
+      "summary": "Read tests/test_cart.py",
+      "input": {"file_path": "tests/test_cart.py"}
+    }
+  ],
+  "input_tokens": 9410,
+  "output_tokens": 187,
+  "shortened": 15,
+  "cut": false,
+  "session_did": {
+    "model": "claude-opus-5-5",
+    "first_message": 1824,
+    "last_message": 1824,
+    "answer": "",
+    "calls": [
+      {
+        "name": "Grep",
+        "summary": "Grep total",
+        "input": {"pattern": "total", "path": "/Users/anna/code/shop"}
+      }
+    ]
+  }
+}
+```
+
+`at_message` is the last message the model read. `calls` are the tools it asked for; they were
+not run. `shortened` is the number of earlier steps that were shortened to make it fit, and
+`cut` says that the answer isn't complete. `session_did` is what the session did at this point,
+`null` if it ended there.
+
+`404` for an unknown session, `422` if there is nothing to ask at this message or too much to
+read, `503` without Ollama or the model, and `502` if the model gives no answer.
+
+### GET /api/playback/{session_id}/forks
+
+`{"session_id": "…", "forks": […]}`: every such answer for the session, in its order.
 
 ### GET /api/agent-teams
 

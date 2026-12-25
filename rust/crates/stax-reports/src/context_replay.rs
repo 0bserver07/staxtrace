@@ -671,7 +671,7 @@ pub fn summarize_tool_call(tool_name: &str, tool_input: &Value) -> String {
 /// `sqlite3.Error`, so this swallow is total in practice. The port swallows the
 /// column conversions too; Python performs those *outside* the `try` and would
 /// raise on a NULL `id`, which `INTEGER PRIMARY KEY` makes unreachable.
-fn resolve_session(conn: &Connection, session_id: &str) -> Option<(i64, String)> {
+pub(crate) fn resolve_session(conn: &Connection, session_id: &str) -> Option<(i64, String)> {
     conn.query_row(
         "SELECT id, session_id FROM sessions WHERE session_id = ? \
          ORDER BY last_ts DESC NULLS LAST, id DESC LIMIT 1",

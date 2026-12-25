@@ -47,6 +47,7 @@ pub mod pricing;
 pub mod projects;
 pub mod qa;
 pub mod search;
+pub mod session_forks;
 pub mod sessions;
 pub mod static_analysis;
 pub mod sync;
@@ -83,6 +84,7 @@ pub fn register_all(router: Router<AppState>) -> Router<AppState> {
     let router = etl::register(router);
     let router = agent_teams::register(router);
     let router = playback::register(router);
+    let router = session_forks::register(router);
     let router = meta_agent::register(router);
     let router = live::register(router);
     let router = webhooks::register(router);

@@ -110,7 +110,9 @@ export default function PlaybackEventDetail({ event }: { event: PlaybackEvent | 
             <span className={`text-[11px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded ${accent.chip}`}>
               {event.tool_name}
             </span>
-            <span className="text-xs text-gray-500">step {event.seq}</span>
+            <span className="text-xs text-gray-500">
+              step {event.seq} · message {event.message_seq}
+            </span>
             <SuccessBadge success={event.success} />
           </div>
           <h3 className="text-base font-semibold text-gray-900 dark:text-gray-100 mt-1 break-words">

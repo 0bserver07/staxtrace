@@ -1176,6 +1176,8 @@ export interface PlaybackEvent {
   ts: string
   /** `messages.id` of the issuing assistant message. */
   message_id: number
+  /** Its number in the session, as `stax replay` shows it. */
+  message_seq: number
   tool_name: string
   /** One-line label, e.g. "Edit routes/cost.py", "Bash: pytest". */
   summary: string

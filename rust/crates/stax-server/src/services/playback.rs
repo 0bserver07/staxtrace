@@ -150,6 +150,9 @@ pub struct PlaybackEvent {
     pub ts: String,
     /// `messages.id`, or `0` when the row had none.
     pub message_id: i64,
+    /// `messages.seq`: the number of the message in its session, which
+    /// `stax replay` shows and `stax fork` takes.
+    pub message_seq: i64,
     /// The tool name, or `"?"` for the unparseable marker.
     pub tool_name: String,
     /// The one-line human label — [`summarize_tool_call`].
@@ -177,6 +180,7 @@ pub fn playback_event_to_dict(event: &PlaybackEvent) -> Value {
     obj.insert("seq".to_owned(), Value::from(event.seq));
     obj.insert("ts".to_owned(), Value::from(event.ts.clone()));
     obj.insert("message_id".to_owned(), Value::from(event.message_id));
+    obj.insert("message_seq".to_owned(), Value::from(event.message_seq));
     obj.insert("tool_name".to_owned(), Value::from(event.tool_name.clone()));
     obj.insert("summary".to_owned(), Value::from(event.summary.clone()));
     obj.insert(
@@ -1060,6 +1064,7 @@ impl<'a> Events<'a> {
                 seq: this_idx,
                 ts: row.timestamp.clone().unwrap_or_default(),
                 message_id: row.id,
+                message_seq: row.seq,
                 tool_name: tname.unwrap_or("?").to_owned(),
                 summary: "(unparseable)".to_owned(),
                 target_path: None,
@@ -1754,13 +1759,14 @@ mod tests {
             let page = session_playback_page(&conn, "sess", None, 100, true);
             page.expect("query").expect("known").0
         };
+        conn.execute_batch("UPDATE messages SET seq = seq * 10;")
+            .expect("room");
         let before = page();
         assert_eq!(before[0].duration_ms, Some(2000));
         // Every line twice more: ahead of the original, which puts the copied
         // result between the call and its own, and at the end.
         conn.execute_batch(
-            "UPDATE messages SET seq = seq * 10;
-             INSERT INTO messages (id, session_fk, seq, timestamp, role, raw_json)
+            "INSERT INTO messages (id, session_fk, seq, timestamp, role, raw_json)
              SELECT id + shift, session_fk, seq + shift - 10, '', role,
                     json_set(raw_json, '$.type', 'api-request-blob')
              FROM messages, (SELECT 5 AS shift UNION SELECT 500);",
@@ -1827,6 +1833,7 @@ mod tests {
             seq: 0,
             ts: "t".to_owned(),
             message_id: 1,
+            message_seq: 4,
             tool_name: "Read".to_owned(),
             summary: "Read a".to_owned(),
             target_path: None,
@@ -1838,7 +1845,7 @@ mod tests {
         };
         assert_eq!(
             stax_memory::pyjson::dumps_http(&playback_event_to_dict(&event)),
-            r#"{"seq":0,"ts":"t","message_id":1,"tool_name":"Read","summary":"Read a","target_path":null,"byte_count":null,"success":null,"duration_ms":null,"payload_excerpt":"","session_id":"s"}"#
+            r#"{"seq":0,"ts":"t","message_id":1,"message_seq":4,"tool_name":"Read","summary":"Read a","target_path":null,"byte_count":null,"success":null,"duration_ms":null,"payload_excerpt":"","session_id":"s"}"#
         );
     }
 }

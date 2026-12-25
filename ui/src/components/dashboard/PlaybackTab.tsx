@@ -40,6 +40,7 @@ import EmptyState from '../common/EmptyState'
 import PlaybackScrubber from './PlaybackScrubber'
 import PlaybackEventList from './PlaybackEventList'
 import PlaybackEventDetail from './PlaybackEventDetail'
+import PlaybackForkPanel from './PlaybackForkPanel'
 import PlaybackFsPanel from './PlaybackFsPanel'
 import { FILTER_CHIP_TOOLS } from './playbackColors'
 import type { JsonlFile } from '../../types/api'
@@ -452,6 +453,13 @@ export default function PlaybackTab({ projectName }: PlaybackTabProps) {
             </div>
             <div className="lg:col-span-7 space-y-4">
               <PlaybackEventDetail event={currentEvent} />
+              {selectedSession && currentEvent && (
+                <PlaybackForkPanel
+                  key={selectedSession}
+                  sessionId={selectedSession}
+                  message={currentEvent.message_seq}
+                />
+              )}
               {selectedSession && (
                 <PlaybackFsPanel
                   sessionId={selectedSession}

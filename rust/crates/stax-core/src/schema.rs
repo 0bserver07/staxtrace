@@ -60,7 +60,7 @@ mod v005;
 mod v008;
 
 /// `schema.CURRENT_VERSION` — the version a fully migrated store reports.
-pub const CURRENT_VERSION: i64 = 33;
+pub const CURRENT_VERSION: i64 = 34;
 
 /// What a migration *is*: a file of DDL, or Rust that reads rows first.
 enum Body {
@@ -330,6 +330,13 @@ const MIGRATIONS: &[Migration] = &[
         name: "v033_grader",
         body: Body::Sql(include_str!("../../../assets/migrations/v033_grader.sql")),
     },
+    Migration {
+        version: 34,
+        name: "v034_session_forks",
+        body: Body::Sql(include_str!(
+            "../../../assets/migrations/v034_session_forks.sql"
+        )),
+    },
 ];
 
 /// `_ADD_COLUMN_GUARDS` — `version → (table, column)`.
@@ -355,6 +362,7 @@ const ADD_COLUMN_GUARDS: &[(i64, &str, &str)] = &[
     (31, "usage_events", "reply_id"),
     (32, "message_tool_mart", "commits"),
     (33, "session_quality_metrics", "grader_model"),
+    (34, "session_forks", "at_message"),
 ];
 
 /// `_discover()`'s result, as `(version, file stem)` pairs in run order.
@@ -515,7 +523,7 @@ mod tests {
             "there is no v015 migration in the reference tree"
         );
         assert_eq!(versions.last().copied(), Some(CURRENT_VERSION));
-        assert_eq!(versions.len(), 32);
+        assert_eq!(versions.len(), 33);
     }
 
     #[test]

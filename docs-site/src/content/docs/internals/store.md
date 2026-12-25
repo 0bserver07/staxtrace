@@ -16,7 +16,7 @@ read a second time, and the summaries are worked out from the rest.
 
 - Times are UTC, as in `2026-12-01T10:00:00.000Z`. A `day` is a day in UTC.
 - Costs are US dollars at the vendor's list prices ([how](https://github.com/0bserver07/staxtrace/blob/main/docs/multi-provider.md)).
-- `PRAGMA user_version` is the version of the schema, 33 now. `stax` brings an older store up to
+- `PRAGMA user_version` is the version of the schema, 34 now. `stax` brings an older store up to
   date when it opens it. Columns of `projects`, `sessions`, `messages` and `usage_events` are
   added, not renamed or removed. The summaries can change.
 
@@ -151,6 +151,7 @@ In these tables `message_count` is the number of requests to the model. `user_me
 | `commit_outcomes` | what became of each of those commits: its pull request, the commits of the next 30 days that changed the same files, and the one that took it back |
 | `static_analysis_findings` | what `stax analyze` found in the files a session changed |
 | `session_quality_metrics` | the marks a local model gave a session, with the model and the version of the rubric |
+| `session_forks` | what another model answered at a point of a session (`stax fork`), and the tools it asked for |
 | `mode_recommendations` | answers of `stax recommend mode`, kept for a day |
 | `sync_identity`, `sync_outbox`, `sync_cursors`, `sync_remote_devices` | `stax sync`: this device, and what was sent to and read from others |
 | `daily_mart_remote`, `provider_day_mart_remote`, `model_day_mart_remote`, `session_mart_remote`, `project_mart_remote` | the summaries of your other devices |

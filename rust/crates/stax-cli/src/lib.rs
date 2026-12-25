@@ -30,6 +30,7 @@ mod docs;
 mod doctor;
 mod embeddings;
 mod export;
+mod fork;
 mod grade;
 mod guide;
 mod hooks;
@@ -115,6 +116,7 @@ pub use doctor::{
     run_store_health_checks,
 };
 pub use export::{ExportArgs, run_export_cmd};
+pub use fork::{ForkArgs, ForkListArgs, ForkSessionArgs, ForkVerb, run_fork};
 pub use guide::{GuideArgs, GuideVerb, run_guide};
 pub use hooks::{HooksArgs, HooksVerb, run_hooks};
 pub use ingest::{
@@ -438,6 +440,9 @@ pub enum Command {
     )]
     #[command(hide = true)]
     Analyze(crate::analyze::AnalyzeArgs),
+    /// What another model would have done at a point of a session.
+    #[command(hide = true)]
+    Fork(ForkArgs),
     /// PR / CI ingest group.
     #[command(
         about = "Fetch a repository's pull requests and CI runs into the store.",
@@ -565,6 +570,7 @@ pub fn dispatch(cli: &Cli) -> Result<ExitCode> {
         // ── TELEPHONE (this leg) — appended at the tail, never interleaved ──
         Command::Msg(args) => run_msg(args)?.emit(),
         Command::Analyze(args) => crate::analyze::run_analyze(args)?.emit(),
+        Command::Fork(args) => run_fork(args)?.emit(),
         Command::Ingest(args) => run_ingest(args)?.emit(),
         // ── RS-8-101 (the import leg) — appended at the tail ────────────────
         Command::Import(args) => run_import(args)?.emit(),

@@ -653,6 +653,17 @@ fn run_tool(
             };
             Ok(marks.unwrap_or_else(none))
         }
+        "list_forks" => {
+            let id = args.needed("session_id")?;
+            let forks = crate::services::session_forks::stored(&conn, id).map_err(text)?;
+            let mut found = json!({"session_id": id, "forks": forks});
+            if forks.is_empty() {
+                found["note"] = Value::from(format!(
+                    "no other model was asked yet; `stax fork session {id} --at-message N` does it"
+                ));
+            }
+            Ok(found)
+        }
         "recommend_model_for_task" => {
             use crate::services::benchmark::{Weights, recommend_from_history};
             Ok(recommend_from_history(
@@ -1176,7 +1187,7 @@ mod tests {
             let asked = served.await.expect("served");
             assert!(asked[0].0.starts_with("POST /api/chat HTTP/1.1\r\n"));
             assert!(asked[0].0.contains("Authorization: Bearer key\r\n"));
-            assert_eq!(asked[0].1["tools"].as_array().map(Vec::len), Some(18));
+            assert_eq!(asked[0].1["tools"].as_array().map(Vec::len), Some(19));
             let rules = asked[0].1["messages"][0]["content"]
                 .as_str()
                 .expect("rules");

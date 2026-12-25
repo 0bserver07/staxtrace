@@ -20,6 +20,9 @@ export interface OllamaModel {
   name: string
   modified_at: string
   size: number
+  /** Set when Ollama only passes on what it is asked to this host. */
+  remote_host?: string
+  capabilities?: string[]
 }
 
 export interface OllamaChatMessage {

@@ -139,7 +139,7 @@ pub mod stats_memo;
 pub use stax_reports::{
     aggregate, anomaly, benchmark, benchmark_stats, burn, compare, context_budget, context_replay,
     export, forks, grading, mart_queries, mode_recommender, optimize, outcome_attribution,
-    patterns, plans, prescribe, risk, scope, worktrees, yield_tracker,
+    patterns, plans, prescribe, risk, scope, session_forks, worktrees, yield_tracker,
 };
 
 // ── T2v3: `etl/status.py` joined them, for the same reason ───────────────────

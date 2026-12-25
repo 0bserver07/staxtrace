@@ -47,6 +47,7 @@ pub mod qs;
 pub mod routes;
 pub mod security_headers;
 pub mod services;
+mod slow;
 pub mod spa;
 pub mod state;
 

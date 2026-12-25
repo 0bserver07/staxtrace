@@ -84,6 +84,15 @@ impl Model {
     }
 }
 
+/// What a model is able to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Skills {
+    /// How many tokens it can deal with at most, if the server says so.
+    pub context: Option<u32>,
+    /// Whether it can ask for tools to be run.
+    pub tools: bool,
+}
+
 /// The whole answer of a model.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Reply {
@@ -190,6 +199,30 @@ impl Server {
             )),
             Some(model) => Ok(model.name.clone()),
         }
+    }
+
+    /// What `model` is able to do.
+    ///
+    /// # Errors
+    /// When the server doesn't answer or doesn't have it.
+    pub fn skills(&self, model: &str) -> Result<Skills, Trouble> {
+        let asked = json!({"model": model}).to_string();
+        let mut answer = self.send("POST", "/api/show", &asked, &|| false)?;
+        let about: Value = serde_json::from_slice(&answer.rest()?)
+            .map_err(|_| Trouble::NoModel(format!("{} is not an Ollama server", self.base)))?;
+        // Under the name of the kind of model, like `qwen3.context_length`.
+        let context = about.get("model_info").and_then(Value::as_object);
+        let context = context.into_iter().flatten().find_map(|(name, value)| {
+            let tokens = name
+                .ends_with(".context_length")
+                .then(|| value.as_u64())??;
+            u32::try_from(tokens).ok()
+        });
+        let can = about.get("capabilities").and_then(Value::as_array);
+        Ok(Skills {
+            context,
+            tools: can.into_iter().flatten().any(|can| can == "tools"),
+        })
     }
 
     /// Ask, and wait until the answer is complete. `request` is what
@@ -424,7 +457,8 @@ pub mod stand_in {
 
     impl StandIn {
         /// One that offers `models` and answers the questions with `answers` in turn,
-        /// the last one again and again: a status and a body.
+        /// the last one again and again: a status and a body. What a model is able to
+        /// do is in its entry: `context_length` and `capabilities`.
         ///
         /// # Panics
         /// When there is no port for it.
@@ -433,7 +467,8 @@ pub mod stand_in {
             let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
             let base = format!("http://{}", listener.local_addr().expect("its address"));
             let asked = Arc::new(Mutex::new(Vec::new()));
-            let (heard, models) = (Arc::clone(&asked), json!({"models": models}).to_string());
+            let (heard, models) = (Arc::clone(&asked), models.clone());
+            let listed = json!({"models": models}).to_string();
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
                     let mut lines = BufReader::new(stream);
@@ -449,7 +484,17 @@ pub mod stand_in {
                     let mut body = vec![0; length];
                     let _ = lines.read_exact(&mut body);
                     let (status, said) = if first.starts_with("GET /api/tags ") {
-                        (200, models.clone())
+                        (200, listed.clone())
+                    } else if first.starts_with("POST /api/show ") {
+                        let wanted: Value = serde_json::from_slice(&body).unwrap_or_default();
+                        let model = models.as_array().into_iter().flatten();
+                        let model = model.into_iter().find(|has| has["name"] == wanted["model"]);
+                        let model = model.cloned().unwrap_or_default();
+                        let about = json!({
+                            "model_info": {"any.context_length": model["context_length"]},
+                            "capabilities": model["capabilities"],
+                        });
+                        (200, about.to_string())
                     } else {
                         let mut heard = heard.lock().expect("no test failed here");
                         let nth = heard.len().min(answers.len() - 1);
@@ -544,6 +589,21 @@ mod tests {
             [json!({"model": "m", "stream": true,
                 "options": {"temperature": 0, "num_ctx": CONTEXT_TOKENS}})]
         );
+    }
+
+    #[test]
+    fn a_model_says_what_it_is_able_to_do() {
+        let server = StandIn::new(
+            &json!([
+                {"name": "big", "context_length": 40960, "capabilities": ["completion", "tools"]},
+                {"name": "plain"},
+            ]),
+            vec![(200, lines("yes"))],
+        );
+        let skills = |model| Server::at(&server.base).skills(model).expect("an answer");
+        let (big, plain) = (skills("big"), skills("plain"));
+        assert_eq!((big.context, big.tools), (Some(40960), true));
+        assert_eq!((plain.context, plain.tools), (None, false));
     }
 
     #[test]
