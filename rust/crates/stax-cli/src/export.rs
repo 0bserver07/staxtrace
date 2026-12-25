@@ -126,6 +126,11 @@ pub fn run_export_cmd(args: &ExportArgs) -> Result<Output> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
+
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -257,7 +262,7 @@ mod tests {
         let real = dir.as_path().join("real.csv");
         std::fs::write(&real, "real").expect("seed");
         let link = dir.as_path().join("link.csv");
-        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        symlink(&real, &link).expect("symlink");
         for force in [false, true] {
             let err = safe_write_text(&link, "new", force).expect_err("refuses");
             let WriteError::Exists(message) = err else {
@@ -282,7 +287,7 @@ mod tests {
         // message rather than a silent write through the link.
         let dir = scratch("dangling");
         let link = dir.as_path().join("dangling.csv");
-        std::os::unix::fs::symlink(dir.as_path().join("nope"), &link).expect("symlink");
+        symlink(dir.as_path().join("nope"), &link).expect("symlink");
         let err = safe_write_text(&link, "x", true).expect_err("refuses");
         assert!(matches!(err, WriteError::Exists(ref m) if m.contains("through symlink:")));
     }
@@ -292,7 +297,7 @@ mod tests {
         let dir = scratch("tmplink");
         let target = dir.as_path().join("out.csv");
         let tmp = dir.as_path().join("out.csv.tmp");
-        std::os::unix::fs::symlink(dir.as_path().join("elsewhere"), &tmp).expect("symlink");
+        symlink(dir.as_path().join("elsewhere"), &tmp).expect("symlink");
         let err = safe_write_text(&target, "x", false).expect_err("refuses");
         let WriteError::Exists(message) = err else {
             panic!("expected FileExistsError");

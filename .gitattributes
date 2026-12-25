@@ -1,0 +1,3 @@
+# The same bytes on every system. Tests compare files byte by byte, and git on
+# Windows would otherwise write CRLF.
+* -text

@@ -141,9 +141,12 @@ pub fn note_missing_reference(test: &str) {
 
 /// Symlink `target` to `link` — used to expose a read-only fixture directory as
 /// a claude projects root without copying it.
-#[cfg(unix)]
 pub fn symlink_dir(target: &Path, link: &Path) {
-    std::os::unix::fs::symlink(target, link).expect("symlink fixture root");
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_dir as symlink;
+    symlink(target, link).expect("symlink fixture root");
 }
 
 /// Compare two multi-line dumps and fail with the first differing line.
