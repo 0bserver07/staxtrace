@@ -588,10 +588,12 @@ fn boot(
     } else {
         resident_watcher(&home, &store_path, args.no_lock)
     };
+    let sync = (!args.no_watcher).then(|| automatic_sync(&home, &store_path));
 
     // `handle.wait_forever()` — the reference swallows the KeyboardInterrupt and
     // falls through to the closing line, so a Ctrl-C is a clean exit here too.
     let _ = child.wait();
+    drop(sync);
     drop(watcher);
     Ok(Output::ok("\nStopped.\n"))
 }
@@ -644,6 +646,22 @@ fn resident_watcher(
         },
     )
     .map_err(|err| eprintln!("  watcher: could not start ({err}); serving without one"))
+    .ok()
+}
+
+/// Do what `stax sync auto` asks for, for as long as the dashboard runs. Half-read
+/// totals are not sent: it waits until everything is in the store.
+fn automatic_sync(home: &Path, store_path: &Path) -> Option<stax_sync::auto::Handle> {
+    use stax_etl::ingest::{guard, lock};
+
+    let store = store_path.to_path_buf();
+    let lock_file = home.join(lock::FILE_NAME);
+    stax_sync::auto::start(
+        move || guard::open_resident(&store).ok(),
+        move || lock::reader(&lock_file).is_none_or(|by| by.doing == lock::Doing::Watching),
+        home.to_path_buf(),
+    )
+    .map_err(|err| eprintln!("  sync: could not start ({err})"))
     .ok()
 }
 

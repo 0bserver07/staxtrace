@@ -1648,6 +1648,16 @@ export interface SyncPeer {
 
 /** GET /api/sync/status — local sync config + known peers + availability.
  *  Works whether sync is on or off; never touches the network. */
+export interface SyncAuto {
+  every_minutes: number
+  /** Months before the current one that stay in the bucket; null for all. */
+  keep_months: number | null
+  tried_at: string | null
+  succeeded_at: string | null
+  /** Why the last round failed, or null. */
+  error: string | null
+}
+
 export interface SyncStatus {
   enabled: boolean
   device_uuid: string | null
@@ -1658,6 +1668,8 @@ export interface SyncStatus {
   pending: string[]
   pending_count: number
   last_push_ts: string | null
+  /** `stax sync auto`, or null while that is off. */
+  auto: SyncAuto | null
   peers: SyncPeer[]
   peer_count: number
   /** Total rows landed across every `<mart>_remote` table (0 ⇒ nothing pulled). */

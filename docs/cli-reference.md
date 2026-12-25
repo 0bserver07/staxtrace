@@ -1662,9 +1662,35 @@ stax msg send --to <DEST_URL> <TEXT>
 
 ### `stax sync init`
 
-Sync adds up the figures of several machines. It copies the totals by day, project
-and session, encrypted on this machine, to a folder you name. No message text is in
-them, but the names of your projects are.
+Sync adds up the figures of several machines. Each one encrypts its totals by day,
+project and session and puts them in a place all of them reach: a folder on a machine
+you have ssh to, or a bucket. No message text is in them, but the names of your
+projects are.
+
+On the first machine this makes a key:
+
+```sh
+stax sync init --bucket ssh://anna@box.example/home/anna/stax-sync
+stax sync push
+```
+
+The other machines need the same one. Copy the key file it names there, by a way you
+trust, and run:
+
+```sh
+stax sync init --bucket ssh://anna@box.example/home/anna/stax-sync --key sync-identity
+stax sync pull
+```
+
+The Devices tab of the dashboard then shows all of them together. Whoever has the key
+can read the totals, and nobody can without it, so keep a copy in your password
+manager. staxtrace keeps it in the data folder, in a file only you can read. If it is
+in your keychain (service `staxtrace-sync`) or in `STAXTRACE_SYNC_KEY`, that one counts.
+
+For `s3://bucket` or `s3://bucket/folder` you need the
+[`aws` program](https://aws.amazon.com/cli/), and it needs to be signed in. staxtrace
+never sees those credentials. `--endpoint` is for storage that isn't Amazon's, such as
+Cloudflare R2, Backblaze B2 or MinIO.
 
 <!-- options stax sync init -->
 ```text
@@ -1673,12 +1699,15 @@ stax sync init [OPTIONS] --bucket <BUCKET_URL>
 
 | Option | What it does |
 | --- | --- |
-| `--bucket BUCKET_URL` | Where to sync: ssh://[user@]host[:port]/abs/path, a folder on a machine you can reach. Required |
-| `--endpoint ENDPOINT_URL` | Custom object-store endpoint URL (set it for non-default storage providers) |
+| `--bucket BUCKET_URL` | Where to sync: ssh://[user@]host[:port]/abs/path, a folder on a machine you can reach, or s3://bucket[/folder] with the `aws` program. Required |
+| `--endpoint ENDPOINT_URL` | The address of a storage service other than Amazon's, for s3:// |
+| `--key FILE` | The key of a machine that syncs already, to add this one to it: its key file, or - to read it from standard input |
 | `--force` | Replace this machine's key. What was encrypted with the old one can't be read without it, so save that first |
 <!-- end -->
 
 ### `stax sync push`
+
+Sends the totals of this machine that changed since the last time.
 
 <!-- options stax sync push -->
 ```text
@@ -1688,6 +1717,8 @@ stax sync push
 
 ### `stax sync pull`
 
+Reads what your other machines sent.
+
 <!-- options stax sync pull -->
 
 | Option | What it does |
@@ -1695,7 +1726,29 @@ stax sync push
 | `--json` | Emit machine-readable JSON |
 <!-- end -->
 
+### `stax sync auto`
+
+Does both every so often, for as long as `stax start` runs on this machine. Without an
+option it says whether that is on and how the last time went. If a machine can't reach
+the place, it tries again five minutes later.
+
+With `--keep-months 12`, older months are deleted from the place once every other
+machine has read them. Those machines keep them. One that you add later doesn't get
+them, and `stax sync pull` says so.
+
+<!-- options stax sync auto -->
+
+| Option | What it does |
+| --- | --- |
+| `--enable` | Sync by itself from now on |
+| `--disable` | Stop doing that |
+| `--every MINUTES` | How often. Default: `30` |
+| `--keep-months MONTHS` | Remove older months from the bucket once every other machine has read them. This many before the current one stay |
+<!-- end -->
+
 ### `stax sync status`
+
+What is set up on this machine and what waits to be sent. It doesn't go online.
 
 <!-- options stax sync status -->
 

@@ -330,7 +330,7 @@ fn dump_bucket(root: &Path) -> Value {
 }
 
 fn decode_manifest(root: &Path, device: &str) -> Value {
-    let path = root.join(runner::manifest_key(device, runner::DEFAULT_PREFIX));
+    let path = root.join(runner::manifest_key(device));
     let Ok(body) = std::fs::read(&path) else {
         return Value::Null;
     };
@@ -474,7 +474,7 @@ fn url_scheme(url: &str) -> Result<(), String> {
         ("scheme", Value::from(stax_sync::bucket::scheme_of(url))),
         (
             "requires_boto3",
-            Value::Bool(stax_sync::bucket::requires_boto3(url)),
+            Value::Bool(stax_sync::bucket::scheme_of(url) != "ssh"),
         ),
         (
             "supported",
@@ -617,17 +617,10 @@ fn object_keys(device: &str, shard_key: &str) -> Result<(), String> {
     emit(&obj(vec![
         (
             "object_key",
-            Value::from(runner::object_key(
-                device,
-                shard_key,
-                runner::DEFAULT_PREFIX,
-            )),
+            Value::from(runner::object_key(device, shard_key)),
         ),
-        (
-            "manifest_key",
-            Value::from(runner::manifest_key(device, runner::DEFAULT_PREFIX)),
-        ),
-        ("prefix", Value::from(runner::DEFAULT_PREFIX)),
+        ("manifest_key", Value::from(runner::manifest_key(device))),
+        ("prefix", Value::from(runner::PREFIX)),
         ("schema", Value::from(runner::MANIFEST_SCHEMA)),
     ]))
 }
@@ -799,7 +792,7 @@ fn push_op(
             "fp0123456789abcd",
             &identity_encryptor,
             now,
-            runner::DEFAULT_PREFIX,
+            None,
         )
         .map_err(|err| err.to_string())?;
         results.push(result.to_json());
@@ -839,7 +832,7 @@ fn pull_op(
             "fp0123456789abcd",
             &identity_encryptor,
             "2026-07-01T00:00:00+00:00",
-            runner::DEFAULT_PREFIX,
+            None,
         )
         .map_err(|err| err.to_string())?;
     }
@@ -850,14 +843,7 @@ fn pull_op(
     let rounds = if mode == "twice" { 2 } else { 1 };
     let mut results = Vec::new();
     for _ in 0..rounds {
-        match runner::pull(
-            &conn,
-            &mut store,
-            self_uuid,
-            &identity_encryptor,
-            now,
-            runner::DEFAULT_PREFIX,
-        ) {
+        match runner::pull(&conn, &mut store, self_uuid, &identity_encryptor, now) {
             Ok(result) => results.push(result.to_json()),
             Err(err) => {
                 // The reference RAISES out of `pull` for a bad `generation`; an
@@ -907,7 +893,7 @@ fn python_exception_name(err: &runner::SyncError) -> &'static str {
 /// The failure-injection mutations, mirrored line-for-line in the Python half.
 #[allow(clippy::too_many_lines)]
 fn apply_mode(mode: &str, root: &Path, peer: &str, target: &Connection) -> Result<(), String> {
-    let manifest_path = root.join(runner::manifest_key(peer, runner::DEFAULT_PREFIX));
+    let manifest_path = root.join(runner::manifest_key(peer));
     match mode {
         "normal" | "twice" | "self-only" => {}
         "corrupt-shard" => {
@@ -970,7 +956,7 @@ fn apply_mode(mode: &str, root: &Path, peer: &str, target: &Connection) -> Resul
 }
 
 fn first_shard_key(root: &Path, device: &str) -> Option<String> {
-    let dir = format!("{}/{device}/shards", runner::DEFAULT_PREFIX);
+    let dir = format!("{}/{device}/shards", runner::PREFIX);
     let mut keys: Vec<String> = walk(&root.join(&dir))
         .into_iter()
         .filter(|name| name.ends_with(".age"))
@@ -985,7 +971,7 @@ fn rewrite_manifest(
     device: &str,
     mutate: &dyn Fn(&mut Map<String, Value>),
 ) -> Result<(), String> {
-    let path = root.join(runner::manifest_key(device, runner::DEFAULT_PREFIX));
+    let path = root.join(runner::manifest_key(device));
     let body = std::fs::read(&path).map_err(|err| err.to_string())?;
     let mut value = stax_sync::pyerr::loads(&body).map_err(|err| err.to_string())?;
     let map = value

@@ -36,7 +36,10 @@ pub const ENV_KEY: &str = "STAXTRACE_SYNC_KEY";
 const OLD_ENV_KEY: &str = "STACKUNDERFLOW_SYNC_KEY";
 
 /// macOS keychain service name for a manually-stored key (read-only leg).
-pub const KEYCHAIN_SERVICE: &str = "stackunderflow-sync";
+pub const KEYCHAIN_SERVICE: &str = "staxtrace-sync";
+
+/// The same item under its old name, read when there is none with the new one.
+const OLD_KEYCHAIN_SERVICE: &str = "stackunderflow-sync";
 
 /// Filename of the `0600` on-disk key inside the state dir.
 pub const IDENTITY_FILENAME: &str = "sync-identity";
@@ -87,6 +90,25 @@ pub fn generate_identity() -> AgeIdentity {
         recipient,
         fingerprint,
     }
+}
+
+/// The key in `text`: the key file of another machine, or one that `age-keygen`
+/// wrote with comments around it.
+///
+/// # Errors
+/// When there is none in it.
+pub fn identity_from(text: &str) -> Result<AgeIdentity, String> {
+    let secret = text
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("AGE-SECRET-KEY-"))
+        .ok_or("there is no key in it; one starts with AGE-SECRET-KEY-1")?;
+    let recipient = recipient_for(secret)?;
+    Ok(AgeIdentity {
+        secret: secret.to_owned(),
+        fingerprint: fingerprint(&recipient),
+        recipient,
+    })
 }
 
 /// `recipient_for(secret)` — the public `age1…` for a secret identity string.
@@ -180,7 +202,7 @@ impl SecretSources<'_> {
 }
 
 fn default_keychain_reader() -> Option<String> {
-    read_keychain(KEYCHAIN_SERVICE)
+    read_keychain(KEYCHAIN_SERVICE).or_else(|| read_keychain(OLD_KEYCHAIN_SERVICE))
 }
 
 /// `resolve_secret(state_dir, env=…, keychain_reader=…)` — env → keychain → file.
@@ -319,6 +341,15 @@ mod tests {
         // `fingerprint("age1x")` are different values, and a port that added a
         // helpful `.trim()` would break every stored `key_fingerprint`.
         assert_ne!(fingerprint(" age1x "), fingerprint("age1x"));
+    }
+
+    #[test]
+    fn a_key_is_found_among_comments() {
+        let made = generate_identity();
+        let file = format!("# created: today\n# public key: age1\n{}\n", made.secret);
+        assert_eq!(identity_from(&file), Ok(made));
+        assert!(identity_from("age1notthesecret").is_err());
+        assert!(identity_from("AGE-SECRET-KEY-1NOTONE").is_err());
     }
 
     #[test]

@@ -246,8 +246,8 @@ mod tests {
     #[test]
     fn valid_json_still_parses() {
         assert_eq!(
-            loads(br#"{"schema":"stackunderflow.sync/1"}"#).expect("ok"),
-            serde_json::json!({"schema": "stackunderflow.sync/1"})
+            loads(br#"{"schema":"staxtrace.sync/1"}"#).expect("ok"),
+            serde_json::json!({"schema": "staxtrace.sync/1"})
         );
     }
 

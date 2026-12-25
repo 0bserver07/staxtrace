@@ -150,7 +150,7 @@ pub use start::{
 };
 pub use status::{StatusArgs, run_status};
 pub use store::{StoreArgs, render_store, run_store};
-pub use sync::{SyncArgs, SyncInitArgs, SyncJsonArgs, SyncVerb, run_sync};
+pub use sync::{SyncArgs, SyncAutoArgs, SyncInitArgs, SyncJsonArgs, SyncVerb, run_sync};
 pub use worktrees::{
     ListArgs as WorktreesListArgs, WorktreesArgs, WorktreesVerb, render_worktrees_text,
     run_worktrees, short_worktree_path,

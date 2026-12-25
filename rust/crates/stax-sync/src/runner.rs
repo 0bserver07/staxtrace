@@ -1,41 +1,38 @@
-//! `sync/runner.py` — `init` / `push` / `pull` / `status` orchestration.
+//! Sending the totals of this machine, and reading those of the others.
 //!
-//! The core [`push`] and [`pull`] are dependency-free by construction on both
-//! sides: crypto and the object store are *injected*, so idempotency, the
-//! outbox, the two-phase commit and the cursor semantics are fully testable
-//! without any transport at all. That is what makes this wave's differ possible
-//! under a brief that forbids live ssh — the interesting behaviour was already
-//! factored away from the network by the reference's own design.
+//! The object store and the cipher are passed in, so [`push`] and [`pull`] are
+//! tested without a network. `docs/specs/multi-device-sync.md` is the design.
 //!
-//! # Push is two-phase and crash-safe (§4.2)
+//! # Sending
 //!
-//! 1. Upload every changed shard object (`PUT` is atomic per object).
-//! 2. Overwrite `manifest.age` **last** — the only object a puller trusts.
+//! 1. The shards that changed are uploaded. One `put` is all or nothing.
+//! 2. `manifest.age` is written last, and others read only what it names. Whoever
+//!    reads in between, or after a push broke off, finds the state before.
+//! 3. What this machine left in the bucket and its manifest doesn't name is
+//!    removed.
 //!
-//! A crash between phases leaves orphan shards the current manifest does not
-//! reference; a reader never sees a half-applied state. Idempotency (§5.4): a
-//! shard whose content-hash equals its `last_pushed_hash` is skipped, and when
-//! nothing changed the manifest is not rewritten either — **zero puts**, which
-//! the differ asserts through the store's own call counters rather than through
-//! the result object.
+//! If there is nothing new to say, nothing is written.
 //!
-//! # Pull is strictly read-only against the bucket
+//! # Reading
 //!
-//! `list`/`get` on other devices' prefixes, never a write — the "merge doesn't
-//! write to remote on read" invariant (§4.1). Per-device and per-shard failures
-//! never raise: they collect into `warnings` and the pull continues, so one
-//! corrupt blob or unreachable peer cannot abort the whole read. A manifest
-//! whose generation is *lower* than the last accepted for that device is
-//! rejected as a replay (§3.4).
+//! Never writes to the bucket. What is wrong with a machine or with one shard is
+//! a warning, and the rest is read. A manifest older than the last one that was
+//! read of a machine is refused.
 //!
-//! # The wall-clock stamps
+//! # What leaves the bucket
 //!
-//! [`utcnow_iso`] is `datetime.now(timezone.utc).replace(microsecond=0)
-//! .isoformat()` — seconds precision, **never** microseconds, and explicitly
-//! "not part of any content hash". It is a DIV-073 non-deterministic value, so
-//! every differ case injects `now` rather than letting either side read a clock.
+//! A manifest says under `merged` up to where its machine has read the others.
+//! With [`Keep`], old months that all the others have read are named under
+//! `removed` and no longer under `shards`; they keep them. A shard that is under
+//! neither is one that its machine doesn't have any more, and goes everywhere.
+//!
+//! # Times
+//!
+//! [`utcnow_iso`] has whole seconds. No time goes into a content hash.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::Path;
 
 use rusqlite::Connection;
 use serde_json::{Map, Value};
@@ -44,11 +41,11 @@ use crate::bucket::{ObjectStore, StoreError};
 use crate::pyvalue::PyValue;
 use crate::serialize::{self, Shard};
 
-/// `DEFAULT_PREFIX` — the readable object-key layout root (§4.1/§11).
-pub const DEFAULT_PREFIX: &str = "stackunderflow/v1";
+/// The folder in the bucket. Names in it are readable (§4.1).
+pub const PREFIX: &str = "staxtrace/v1";
 
-/// `MANIFEST_SCHEMA` — the schema tag inside the (encrypted) manifest.
-pub const MANIFEST_SCHEMA: &str = "stackunderflow.sync/1";
+/// The schema tag inside the (encrypted) manifest.
+pub const MANIFEST_SCHEMA: &str = "staxtrace.sync/1";
 
 /// The reference's operational error hierarchy, flattened to one enum.
 ///
@@ -63,6 +60,8 @@ pub enum SyncError {
     KeyMissing(String),
     /// `SyncKeyMismatch` — the key does not match the recorded fingerprint.
     KeyMismatch(String),
+    /// Another sync is running on this machine.
+    Busy(String),
     /// Anything the store or the crypto raised through.
     Other(String),
 }
@@ -73,6 +72,7 @@ impl std::fmt::Display for SyncError {
             Self::NotConfigured(m)
             | Self::KeyMissing(m)
             | Self::KeyMismatch(m)
+            | Self::Busy(m)
             | Self::Other(m) => f.write_str(m),
         }
     }
@@ -132,18 +132,35 @@ pub fn new_device_uuid() -> String {
     out
 }
 
-// ── object keys ──────────────────────────────────────────────────────────────
-
-/// `object_key(device_uuid, shard_key, prefix=…)` (§4.1).
+/// The id this machine has had, from its data folder. It is kept there and not only
+/// in the store: under a second id, a machine whose store was lost or made anew would
+/// count twice on the others.
 #[must_use]
-pub fn object_key(device_uuid: &str, shard_key: &str, prefix: &str) -> String {
-    format!("{prefix}/{device_uuid}/shards/{shard_key}.age")
+pub fn known_device(state_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(state_dir.join(DEVICE_FILE)).ok()?;
+    let id = text.trim();
+    (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_owned())
 }
 
-/// `manifest_key(device_uuid, prefix=…)` — the commit point.
+const DEVICE_FILE: &str = "sync-device";
+
+// ── object keys ──────────────────────────────────────────────────────────────
+
+/// Where a shard is (§4.1).
 #[must_use]
-pub fn manifest_key(device_uuid: &str, prefix: &str) -> String {
-    format!("{prefix}/{device_uuid}/manifest.age")
+pub fn object_key(device_uuid: &str, shard_key: &str) -> String {
+    format!("{}{shard_key}.age", shards_of(device_uuid))
+}
+
+/// The folder with the shards of a machine.
+fn shards_of(device_uuid: &str) -> String {
+    format!("{PREFIX}/{device_uuid}/shards/")
+}
+
+/// Where the manifest of a machine is.
+#[must_use]
+pub fn manifest_key(device_uuid: &str) -> String {
+    format!("{PREFIX}/{device_uuid}/manifest.age")
 }
 
 // ── identity (sync_identity table) ───────────────────────────────────────────
@@ -199,7 +216,8 @@ pub fn is_enabled(conn: &Connection) -> rusqlite::Result<bool> {
     Ok(load_identity(conn)?.is_some())
 }
 
-/// `write_identity(...)` — `INSERT OR REPLACE` the single-row record.
+/// Who this machine is and where it syncs to. With another key or another bucket
+/// nothing that was sent before counts, so everything is sent again.
 ///
 /// # Errors
 /// Any SQLite failure.
@@ -217,7 +235,18 @@ pub fn write_identity(conn: &Connection, identity: &Identity) -> rusqlite::Resul
             identity.created_at,
         ],
     )?;
+    conn.execute(
+        "UPDATE sync_outbox SET last_pushed_hash = NULL, removed_at = NULL",
+        [],
+    )?;
     Ok(())
+}
+
+/// The hash of what the last manifest said; [`write_identity`] clears it.
+fn last_manifest(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    let mut stmt = conn.prepare("SELECT manifest_hash FROM sync_identity")?;
+    let mut rows = stmt.query([])?;
+    rows.next()?.map_or(Ok(None), |row| row.get(0))
 }
 
 // ── outbox (sync_outbox table) ───────────────────────────────────────────────
@@ -236,6 +265,8 @@ pub struct OutboxRow {
     pub last_pushed_hash: Option<String>,
     /// `last_pushed_ts`. Nullable.
     pub last_pushed_ts: Option<String>,
+    /// When it left the bucket because every other machine had it.
+    pub removed_at: Option<String>,
 }
 
 /// `_load_outbox(conn)` — keyed by `shard_key`.
@@ -244,7 +275,8 @@ pub struct OutboxRow {
 /// Any SQLite failure.
 pub fn load_outbox(conn: &Connection) -> rusqlite::Result<BTreeMap<String, OutboxRow>> {
     let mut stmt = conn.prepare(
-        "SELECT shard_key, content_hash, generation, dirty, last_pushed_hash, last_pushed_ts \
+        "SELECT shard_key, content_hash, generation, dirty, last_pushed_hash, last_pushed_ts, \
+                removed_at \
          FROM sync_outbox",
     )?;
     let mut rows = stmt.query([])?;
@@ -258,6 +290,7 @@ pub fn load_outbox(conn: &Connection) -> rusqlite::Result<BTreeMap<String, Outbo
                 dirty: row.get(3)?,
                 last_pushed_hash: row.get(4)?,
                 last_pushed_ts: row.get(5)?,
+                removed_at: row.get(6)?,
             },
         );
     }
@@ -284,7 +317,8 @@ pub fn record_pushed(
            generation = excluded.generation, \
            dirty = 0, \
            last_pushed_hash = excluded.last_pushed_hash, \
-           last_pushed_ts = excluded.last_pushed_ts",
+           last_pushed_ts = excluded.last_pushed_ts, \
+           removed_at = NULL",
         rusqlite::params![shard_key, content_hash, generation, content_hash, pushed_at],
     )?;
     Ok(())
@@ -307,6 +341,10 @@ pub struct PushResult {
     pub manifest_written: bool,
     /// The shard keys uploaded, in build order.
     pub shard_keys: Vec<String>,
+    /// How many objects of this machine left the bucket.
+    pub removed: usize,
+    /// What went wrong after the manifest was written, which does no harm.
+    pub warnings: Vec<String>,
 }
 
 impl PushResult {
@@ -343,14 +381,74 @@ pub type Encryptor<'a> = &'a dyn Fn(&[u8]) -> Result<Vec<u8>, String>;
 /// The injected `decryptor`.
 pub type Decryptor<'a> = &'a dyn Fn(&[u8]) -> Result<Vec<u8>, String>;
 
-/// `push(conn, store, ...)` — encrypt and upload changed shards, then commit.
+/// What may leave the bucket.
+#[derive(Debug, Clone, Copy)]
+pub struct Keep<'a> {
+    /// How many months before the current one stay.
+    pub months: u32,
+    /// The other machines in the bucket, and up to which generation of this one
+    /// each has read ([`PullResult::read_by`]).
+    pub read_by: &'a BTreeMap<String, i64>,
+}
+
+impl Keep<'_> {
+    /// Whether the shard of `month`, sent in `generation`, may go: it is old,
+    /// there are other machines, and all of them have it.
+    fn lets_go(&self, month: &str, generation: i64, now: &str) -> bool {
+        is_month(month)
+            && *month < *oldest_kept(now, self.months)
+            && !self.read_by.is_empty()
+            && self.read_by.values().all(|read| *read >= generation)
+    }
+}
+
+/// `YYYY-MM`, and not `all` or `unknown`.
+fn is_month(text: &str) -> bool {
+    text.len() == 7
+        && text.bytes().enumerate().all(|(at, b)| {
+            if at == 4 {
+                b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        })
+}
+
+/// The month `months` before the one of the ISO time `now`. Before all others if
+/// that is no time.
+fn oldest_kept(now: &str, months: u32) -> String {
+    let number = |at: std::ops::Range<usize>| now.get(at)?.parse::<i64>().ok();
+    let Some((year, month)) = number(0..4).zip(number(5..7)) else {
+        return String::new();
+    };
+    let month = year * 12 + month - 1 - i64::from(months);
+    format!(
+        "{:04}-{:02}",
+        month.div_euclid(12),
+        month.rem_euclid(12) + 1
+    )
+}
+
+/// The ISO time `now` in seconds; 0 if that is no time.
+fn seconds(now: &str) -> i64 {
+    #[allow(clippy::cast_possible_truncation)]
+    stax_core::queries::pytime::parse_iso(now).map_or(0, |time| time as i64)
+}
+
+/// A shard that has to be uploaded.
+struct Upload {
+    shard_key: String,
+    object_key: String,
+    body: Vec<u8>,
+    content_hash: String,
+}
+
+/// Send what changed. See the module's description.
 ///
 /// # Errors
-/// Whatever `store.put` or the encryptor raises. On a mid-push failure the
-/// already-recorded outbox rows persist (autocommit — `store/db.py` opens with
-/// `isolation_level=None`, and rusqlite is autocommit too) while the failed
-/// shard stays un-pushed and the manifest is not written, so a retry
-/// re-uploads and readers keep the previous manifest.
+/// What the store of objects or the cipher says. The shards sent until then are
+/// recorded and the manifest is the one before, so the next push goes on from
+/// there and nobody has seen half of it.
 pub fn push(
     conn: &Connection,
     store: &mut dyn ObjectStore,
@@ -358,102 +456,182 @@ pub fn push(
     key_fingerprint: &str,
     encryptor: Encryptor<'_>,
     now: &str,
-    prefix: &str,
+    keep: Option<Keep<'_>>,
 ) -> Result<PushResult, SyncError> {
     let shards = serialize::build_shards(conn)?;
     let outbox = load_outbox(conn)?;
-    // `max((row["generation"] …), default=0)`.
-    let current_gen = outbox.values().map(|row| row.generation).max().unwrap_or(0);
+    let mut generation = outbox.values().map(|row| row.generation).max().unwrap_or(0);
 
-    let mut manifest_shards: BTreeMap<String, Value> = BTreeMap::new();
-    // (shard_key, object_key, body, content_hash)
-    let mut to_upload: Vec<(String, String, Vec<u8>, String)> = Vec::new();
+    let mut named: BTreeMap<String, Value> = BTreeMap::new();
+    let mut removed: BTreeMap<String, Value> = BTreeMap::new();
+    let mut leaving: Vec<String> = Vec::new();
+    let mut uploads: Vec<Upload> = Vec::new();
     for shard in &shards {
         let body = shard.to_bytes();
-        let content_hash = shard.content_hash();
+        let content_hash = serialize::hex_digest(&body);
         let shard_key = shard.shard_key();
-        let key = object_key(device_uuid, &shard_key, prefix);
-        let mut entry = Map::new();
-        // `sort_keys=True` sorts this inner dict too: bytes, content_hash,
-        // object_key. Built in that order so `preserve_order` renders it right.
-        entry.insert("bytes".into(), Value::from(body.len()));
-        entry.insert("content_hash".into(), Value::from(content_hash.clone()));
-        entry.insert("object_key".into(), Value::from(key.clone()));
-        manifest_shards.insert(shard_key.clone(), Value::Object(entry));
-
-        // `prev is None or prev["last_pushed_hash"] != content_hash` — a NULL
-        // watermark is not equal to any hash, so a row that exists but was
-        // never pushed is still pending.
-        let pending = outbox
+        let sent = outbox
             .get(&shard_key)
-            .is_none_or(|prev| prev.last_pushed_hash.as_deref() != Some(content_hash.as_str()));
-        if pending {
-            to_upload.push((shard_key, key, body, content_hash));
+            .filter(|row| row.last_pushed_hash.as_ref() == Some(&content_hash));
+        if let Some(row) = sent {
+            let gone = row.removed_at.is_some();
+            if gone || keep.is_some_and(|keep| keep.lets_go(&shard.month, row.generation, now)) {
+                if !gone {
+                    leaving.push(shard_key.clone());
+                }
+                removed.insert(shard_key, Value::from(content_hash));
+                continue;
+            }
+        }
+        let object_key = object_key(device_uuid, &shard_key);
+        named.insert(
+            shard_key.clone(),
+            serde_json::json!({
+                "bytes": body.len(),
+                "content_hash": content_hash,
+                "object_key": object_key,
+            }),
+        );
+        if sent.is_none() {
+            uploads.push(Upload {
+                shard_key,
+                object_key,
+                body,
+                content_hash,
+            });
         }
     }
-
-    if to_upload.is_empty() {
-        // Fully idempotent no-op: no puts, no manifest rewrite. Note
-        // `shard_keys` keeps its `field(default_factory=list)` empty default
-        // here — the reference does not pass it on this path.
-        return Ok(PushResult {
-            uploaded: 0,
-            skipped: shards.len(),
-            bytes_uploaded: 0,
-            generation: current_gen,
-            manifest_written: false,
-            shard_keys: Vec::new(),
-        });
+    // Sent once, and no longer here.
+    let lost: Vec<&String> = outbox
+        .iter()
+        .filter(|(key, row)| {
+            row.last_pushed_hash.is_some()
+                && !named.contains_key(*key)
+                && !removed.contains_key(*key)
+        })
+        .map(|(key, _)| key)
+        .collect();
+    // The time of the last change of what this machine has, so that it goes on from
+    // where it was when the store was made anew. That it has read another machine is
+    // no change, or two of them would answer each other for ever.
+    if !uploads.is_empty() || !lost.is_empty() {
+        generation = seconds(now).max(generation + 1);
     }
 
-    let new_gen = current_gen + 1;
-    let mut total_bytes = 0_usize;
-    // Phase 1 — upload changed shard objects.
-    for (shard_key, key, body, content_hash) in &to_upload {
-        let ciphertext = encryptor(body).map_err(SyncError::Other)?;
-        store.put(key, &ciphertext)?;
-        total_bytes += ciphertext.len();
-        record_pushed(conn, shard_key, content_hash, new_gen, now)?;
+    let merged = merged_generations(conn)?;
+    let objects: BTreeSet<String> = named
+        .keys()
+        .map(|shard_key| object_key(device_uuid, shard_key))
+        .collect();
+    let silent = named.is_empty() && removed.is_empty() && merged.is_empty();
+    let mut manifest = serde_json::json!({
+        "device_uuid": device_uuid,
+        "key_fingerprint": key_fingerprint,
+        "layout_version": 1,
+        "merged": merged,
+        "removed": removed,
+        "schema": MANIFEST_SCHEMA,
+        "shards": named,
+    });
+    let said = serialize::hex_digest(stax_memory::pyjson::dumps_compact(&manifest).as_bytes());
+    let before = last_manifest(conn)?;
+    let mut result = PushResult {
+        uploaded: uploads.len(),
+        skipped: shards.len() - uploads.len(),
+        bytes_uploaded: 0,
+        generation,
+        manifest_written: false,
+        shard_keys: Vec::new(),
+        removed: 0,
+        warnings: Vec::new(),
+    };
+    if uploads.is_empty() && (before.as_ref() == Some(&said) || (before.is_none() && silent)) {
+        return Ok(result);
     }
 
-    // Phase 2 — overwrite the manifest last.
-    let mut manifest = Map::new();
-    // `sort_keys=True`: created_at, device_uuid, generation, key_fingerprint,
-    // layout_version, schema, shards.
-    manifest.insert("created_at".into(), Value::from(now));
-    manifest.insert("device_uuid".into(), Value::from(device_uuid));
-    manifest.insert("generation".into(), Value::from(new_gen));
-    manifest.insert("key_fingerprint".into(), Value::from(key_fingerprint));
-    manifest.insert("layout_version".into(), Value::from(1));
-    manifest.insert("schema".into(), Value::from(MANIFEST_SCHEMA));
-    manifest.insert(
-        "shards".into(),
-        Value::Object(manifest_shards.into_iter().collect()),
-    );
-    // `json.dumps(manifest, sort_keys=True, separators=(",", ":"))` — the
-    // DEFAULT `ensure_ascii=True`, unlike the shard writer. Every value in the
-    // manifest is ASCII by construction (hex uuids, hex hashes, ISO stamps,
-    // generated object keys), so the two writers agree on this payload today —
-    // recorded because they would not on a payload that grew a display name.
-    let manifest_bytes = stax_memory::pyjson::dumps_compact(&Value::Object(manifest)).into_bytes();
-    let ciphertext = encryptor(&manifest_bytes).map_err(SyncError::Other)?;
-    store.put(&manifest_key(device_uuid, prefix), &ciphertext)?;
+    for upload in uploads {
+        let sealed = encryptor(&upload.body).map_err(SyncError::Other)?;
+        store.put(&upload.object_key, &sealed)?;
+        result.bytes_uploaded += sealed.len();
+        record_pushed(
+            conn,
+            &upload.shard_key,
+            &upload.content_hash,
+            generation,
+            now,
+        )?;
+        result.shard_keys.push(upload.shard_key);
+    }
 
-    Ok(PushResult {
-        uploaded: to_upload.len(),
-        skipped: shards.len() - to_upload.len(),
-        bytes_uploaded: total_bytes,
-        generation: new_gen,
-        manifest_written: true,
-        shard_keys: to_upload.into_iter().map(|(key, ..)| key).collect(),
-    })
+    manifest["created_at"] = Value::from(now);
+    manifest["generation"] = Value::from(generation);
+    let sealed = encryptor(stax_memory::pyjson::dumps_compact(&manifest).as_bytes())
+        .map_err(SyncError::Other)?;
+    store.put(&manifest_key(device_uuid), &sealed)?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("UPDATE sync_identity SET manifest_hash = ?", [&said])?;
+    for shard_key in lost {
+        tx.execute(
+            "UPDATE sync_outbox SET last_pushed_hash = NULL, removed_at = NULL, generation = ? \
+             WHERE shard_key = ?",
+            rusqlite::params![generation, shard_key],
+        )?;
+    }
+    for shard_key in &leaving {
+        tx.execute(
+            "UPDATE sync_outbox SET removed_at = ? WHERE shard_key = ?",
+            [now, shard_key],
+        )?;
+    }
+    tx.commit()?;
+    result.manifest_written = true;
+    clear_out(store, device_uuid, &objects, &mut result);
+    Ok(result)
+}
+
+/// Remove the shards of this machine that its manifest doesn't name (`objects`).
+/// Nobody reads them, so not getting it done is only a warning.
+fn clear_out(
+    store: &mut dyn ObjectStore,
+    device_uuid: &str,
+    objects: &BTreeSet<String>,
+    result: &mut PushResult,
+) {
+    let folder = shards_of(device_uuid);
+    let there = match store.list(&folder) {
+        Ok(keys) => keys,
+        Err(err) => {
+            result
+                .warnings
+                .push(format!("could not look for old shards: {err}"));
+            return;
+        }
+    };
+    for key in there {
+        if key.starts_with(&folder) && !objects.contains(&key) {
+            match store.delete(&key) {
+                Ok(()) => result.removed += 1,
+                Err(err) => result
+                    .warnings
+                    .push(format!("could not remove an old shard: {err}")),
+            }
+        }
+    }
+}
+
+/// Up to which generation each other machine has been read here in full.
+fn merged_generations(conn: &Connection) -> rusqlite::Result<BTreeMap<String, i64>> {
+    conn.prepare(
+        "SELECT remote_device_uuid, merged_generation FROM sync_remote_devices \
+         WHERE merged_generation > 0",
+    )?
+    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect()
 }
 
 // ── pull (Phase 2) ───────────────────────────────────────────────────────────
 
-/// `_remote_device_uuids(store, self_device_uuid, prefix=…)`.
-///
-/// LIST the sync root and return every *other* device's UUID.
+/// Every *other* machine with a folder in the bucket.
 ///
 /// # Errors
 /// Whatever `store.list` raises — the one place in `pull` where a failure IS
@@ -462,9 +640,8 @@ pub fn push(
 pub fn remote_device_uuids(
     store: &mut dyn ObjectStore,
     self_device_uuid: &str,
-    prefix: &str,
 ) -> Result<Vec<String>, StoreError> {
-    let root = format!("{prefix}/");
+    let root = format!("{PREFIX}/");
     let mut uuids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for key in store.list(&root)? {
         // The reference re-checks the prefix even though it just asked for it:
@@ -577,25 +754,7 @@ pub fn advance_cursor(
 /// otherwise build `None_remote` should say so.
 pub fn land_shard(conn: &Connection, remote_uuid: &str, shard: &Shard) -> rusqlite::Result<()> {
     let table = serialize::remote_table(&shard.family);
-    let month_col = serialize::month_column(&shard.family).ok_or_else(|| {
-        rusqlite::Error::InvalidParameterName(format!("unknown mart family {}", shard.family))
-    })?;
-    match month_col {
-        None => {
-            conn.execute(
-                &format!("DELETE FROM {table} WHERE device_uuid = ?"),
-                rusqlite::params![remote_uuid],
-            )?;
-        }
-        Some(column) => {
-            conn.execute(
-                &format!(
-                    "DELETE FROM {table} WHERE device_uuid = ? AND substr({column}, 1, 7) = ?"
-                ),
-                rusqlite::params![remote_uuid, shard.month],
-            )?;
-        }
-    }
+    clear_landed(conn, remote_uuid, &shard.family, &shard.month)?;
     let columns: Vec<String> = std::iter::once("device_uuid".to_owned())
         .chain(shard.columns.iter().cloned())
         .collect();
@@ -615,6 +774,35 @@ pub fn land_shard(conn: &Connection, remote_uuid: &str, shard: &Shard) -> rusqli
     Ok(())
 }
 
+/// Remove what `remote_uuid` has in one shard. The names of the table and the
+/// column come from [`serialize::SPECS`] only.
+fn clear_landed(
+    conn: &Connection,
+    remote_uuid: &str,
+    family: &str,
+    month: &str,
+) -> rusqlite::Result<()> {
+    let table = serialize::remote_table(family);
+    let month_column = serialize::month_column(family).ok_or_else(|| {
+        rusqlite::Error::InvalidParameterName(format!("unknown mart family {family}"))
+    })?;
+    match month_column {
+        None => conn.execute(
+            &format!("DELETE FROM {table} WHERE device_uuid = ?"),
+            [remote_uuid],
+        )?,
+        // As `serialize::month_of` tells them apart.
+        Some(column) => conn.execute(
+            &format!(
+                "DELETE FROM {table} WHERE device_uuid = ?1 AND ?2 = \
+                 CASE WHEN length({column}) >= 7 THEN substr({column}, 1, 7) ELSE 'unknown' END"
+            ),
+            [remote_uuid, month],
+        )?,
+    };
+    Ok(())
+}
+
 /// `PullResult`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PullResult {
@@ -630,6 +818,11 @@ pub struct PullResult {
     pub warnings: Vec<String>,
     /// Every *other* device UUID the listing found — including rejected ones.
     pub device_uuids: Vec<String>,
+    /// Shards that their machine no longer has, removed here too.
+    pub dropped: usize,
+    /// Up to which generation of this machine each other one in the bucket has
+    /// read; 0 if it doesn't say, or can't be read.
+    pub read_by: BTreeMap<String, i64>,
 }
 
 impl PullResult {
@@ -664,230 +857,249 @@ impl PullResult {
     }
 }
 
-/// `pull(conn, store, ...)` — fetch, decrypt and land every other device's shards.
+/// Read what the others sent. See the module's description.
 ///
 /// # Errors
-/// Only the initial `store.list`. Every per-peer and per-shard failure becomes
-/// a warning, which is the §9 failure-injection contract.
-#[allow(clippy::too_many_lines)]
+/// When the bucket can't be listed or this store can't be written. What is wrong
+/// with one machine is a warning.
 pub fn pull(
     conn: &Connection,
     store: &mut dyn ObjectStore,
     self_device_uuid: &str,
     decryptor: Decryptor<'_>,
     now: &str,
-    prefix: &str,
 ) -> Result<PullResult, SyncError> {
-    let remote_uuids = remote_device_uuids(store, self_device_uuid, prefix)?;
-    let mut warnings: Vec<String> = Vec::new();
-    let mut seen = 0_usize;
-    let mut ingested = 0_usize;
-    let mut downloaded = 0_usize;
-    let mut skipped = 0_usize;
+    let mut result = PullResult {
+        device_uuids: remote_device_uuids(store, self_device_uuid)?,
+        ..PullResult::default()
+    };
+    for uuid in result.device_uuids.clone() {
+        let peer = Peer {
+            conn,
+            uuid: &uuid,
+            decryptor,
+            now,
+        };
+        result.read_by.insert(uuid.clone(), 0);
+        match peer.manifest(store) {
+            Ok(manifest) => {
+                let read = manifest
+                    .merged
+                    .get(self_device_uuid)
+                    .and_then(Value::as_i64);
+                result.read_by.insert(uuid.clone(), read.unwrap_or(0));
+                peer.read(store, &manifest, &mut result)?;
+            }
+            Err(why) => result.warnings.push(format!("{uuid}: {why}")),
+        }
+    }
+    Ok(result)
+}
 
-    for remote_uuid in &remote_uuids {
-        let manifest_ct = match store.get(&manifest_key(remote_uuid, prefix)) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                warnings.push(format!("{remote_uuid}: manifest unreadable ({err})"));
-                continue;
-            }
-        };
-        let manifest = match decryptor(&manifest_ct)
+/// What a manifest says.
+struct Manifest {
+    generation: i64,
+    fingerprint: Option<String>,
+    shards: BTreeMap<String, Value>,
+    removed: BTreeMap<String, Value>,
+    merged: BTreeMap<String, Value>,
+}
+
+/// Reading one other machine.
+struct Peer<'a> {
+    conn: &'a Connection,
+    uuid: &'a str,
+    decryptor: Decryptor<'a>,
+    now: &'a str,
+}
+
+impl Peer<'_> {
+    fn manifest(&self, store: &mut dyn ObjectStore) -> Result<Manifest, String> {
+        let sealed = store
+            .get(&manifest_key(self.uuid))
+            .map_err(|err| format!("manifest unreadable ({err})"))?;
+        let manifest = (self.decryptor)(&sealed)
             .and_then(|plain| crate::pyerr::loads(&plain).map_err(|err| err.to_string()))
-        {
-            Ok(value) => value,
-            Err(err) => {
-                warnings.push(format!(
-                    "{remote_uuid}: manifest decrypt/parse failed ({err})"
-                ));
-                continue;
-            }
-        };
-        // `not isinstance(manifest, dict) or manifest.get("schema") != …`
-        let schema_ok = manifest
-            .as_object()
-            .and_then(|obj| obj.get("schema"))
-            .and_then(Value::as_str)
-            == Some(MANIFEST_SCHEMA);
-        if !schema_ok {
-            warnings.push(format!("{remote_uuid}: unrecognised manifest schema"));
-            continue;
+            .map_err(|err| format!("manifest decrypt/parse failed ({err})"))?;
+        if manifest.get("schema").and_then(Value::as_str) != Some(MANIFEST_SCHEMA) {
+            return Err("unrecognised manifest schema".to_owned());
         }
         // L14 of the 2026-11-13 review: bind the manifest to the folder it was
         // read from. A host WITHOUT the key can still copy another device's
         // encrypted manifest into a new device folder; the pull then ingested
         // that device's sessions a second time under the new label.
         let claimed = manifest.get("device_uuid").and_then(Value::as_str);
-        if claimed != Some(remote_uuid.as_str()) {
-            warnings.push(format!(
-                "{remote_uuid}: manifest belongs to {} — rejected",
+        if claimed != Some(self.uuid) {
+            return Err(format!(
+                "manifest belongs to {} — rejected",
                 claimed.unwrap_or("no device")
             ));
-            continue;
         }
-
-        // `int(manifest.get("generation", 0))` — `int()` of a float truncates
-        // toward zero and of a numeric string parses; of anything else it
-        // raises, which the reference does NOT catch here.
-        let generation = match manifest.get("generation") {
-            None => 0,
-            Some(value) => match crate::pyerr::py_int(value) {
-                Ok(number) => number,
-                Err(err) => {
-                    // The reference would raise out of `pull` entirely. Ported
-                    // as a hard error rather than a warning, because turning a
-                    // crash into a warning is a behaviour change dressed as
-                    // robustness.
-                    return Err(SyncError::Other(err));
-                }
-            },
+        let entries = |name: &str| -> Option<BTreeMap<String, Value>> {
+            let map = manifest.get(name)?.as_object()?;
+            Some(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
         };
-        let last_gen = last_generation(conn, remote_uuid)?;
-        if generation < last_gen {
-            warnings.push(format!(
-                "{remote_uuid}: stale manifest (generation {generation} < accepted {last_gen}) — rejected"
+        let last = last_generation(self.conn, self.uuid).map_err(|err| err.to_string())?;
+        let generation = manifest
+            .get("generation")
+            .and_then(Value::as_i64)
+            .ok_or("manifest without a generation")?;
+        if generation < last {
+            return Err(format!(
+                "stale manifest (generation {generation} < accepted {last}) — rejected"
             ));
-            continue;
         }
-
-        seen += 1;
-        let fingerprint = manifest.get("key_fingerprint").and_then(Value::as_str);
-        upsert_remote_device(conn, remote_uuid, fingerprint, generation, now)?;
-
-        // `sorted(manifest.get("shards", {}).items())`.
-        let entries: Vec<(String, Value)> = manifest
-            .get("shards")
-            .and_then(Value::as_object)
-            .map(|obj| {
-                let mut items: Vec<(String, Value)> = obj
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect();
-                items.sort_by(|a, b| a.0.cmp(&b.0));
-                items
-            })
-            .unwrap_or_default();
-
-        for (shard_key, entry) in entries {
-            let expected = entry.get("content_hash").and_then(Value::as_str);
-            // `_cursor_hash(...) == expected` — with `expected` possibly None,
-            // in which case a device with no cursor row (also None) SKIPS. The
-            // reference has that hole and so does this; a manifest entry with
-            // no `content_hash` is malformed either way.
-            if cursor_hash(conn, remote_uuid, &shard_key)?.as_deref() == expected {
-                skipped += 1;
-                continue;
-            }
-            // `entry.get("object_key")` — `None` when absent, and `store.get`
-            // then raises, which lands in the warning below.
-            let object = entry.get("object_key").and_then(Value::as_str);
-            // L14: an entry may only name its own device's object.
-            if let Some(key) = object
-                && key != object_key(remote_uuid, &shard_key, prefix)
-            {
-                warnings.push(format!(
-                    "{remote_uuid}/{shard_key}: object outside the device's folder — skipped"
-                ));
-                continue;
-            }
-            let shard_ct = match object
-                .ok_or_else(|| StoreError::Transport("None".to_owned()))
-                .and_then(|key| store.get(key))
-            {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    warnings.push(format!(
-                        "{remote_uuid}/{shard_key}: object unreadable ({err})"
-                    ));
-                    continue;
-                }
-            };
-            downloaded += 1;
-            let shard =
-                match decryptor(&shard_ct).and_then(|plain| serialize::shard_from_bytes(&plain)) {
-                    Ok(shard) => shard,
-                    Err(err) => {
-                        warnings.push(format!(
-                            "{remote_uuid}/{shard_key}: decrypt/parse failed ({err})"
-                        ));
-                        continue;
-                    }
-                };
-            if Some(shard.content_hash().as_str()) != expected {
-                warnings.push(format!(
-                    "{remote_uuid}/{shard_key}: content-hash mismatch — skipped"
-                ));
-                continue;
-            }
-            let Some(canonical) = serialize::shard_columns(&shard.family) else {
-                warnings.push(format!(
-                    "{remote_uuid}/{shard_key}: unknown family {} — skipped",
-                    stax_core::queries::paths::py_repr(&shard.family)
-                ));
-                continue;
-            };
-            if shard.columns.len() != canonical.len()
-                || shard
-                    .columns
-                    .iter()
-                    .zip(canonical)
-                    .any(|(actual, expected)| actual != expected)
-            {
-                warnings.push(format!(
-                    "{remote_uuid}/{shard_key}: shard columns differ from local schema — skipped"
-                ));
-                continue;
-            }
-            land_shard(conn, remote_uuid, &shard)?;
-            advance_cursor(
-                conn,
-                remote_uuid,
-                &shard_key,
-                expected.unwrap_or_default(),
-                now,
-            )?;
-            ingested += 1;
-        }
+        Ok(Manifest {
+            generation,
+            fingerprint: manifest
+                .get("key_fingerprint")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            shards: entries("shards").ok_or("manifest without shards")?,
+            removed: entries("removed").unwrap_or_default(),
+            merged: entries("merged").unwrap_or_default(),
+        })
     }
 
-    Ok(PullResult {
-        devices_seen: seen,
-        shards_ingested: ingested,
-        downloaded,
-        skipped,
-        warnings,
-        device_uuids: remote_uuids,
-    })
+    /// Bring what the store has of this machine to what its manifest says.
+    fn read(
+        &self,
+        store: &mut dyn ObjectStore,
+        manifest: &Manifest,
+        result: &mut PullResult,
+    ) -> Result<(), SyncError> {
+        result.devices_seen += 1;
+        let (conn, uuid) = (self.conn, self.uuid);
+        upsert_remote_device(
+            conn,
+            uuid,
+            manifest.fingerprint.as_deref(),
+            manifest.generation,
+            self.now,
+        )?;
+
+        let mut complete = true;
+        for (shard_key, entry) in &manifest.shards {
+            let hash = entry.get("content_hash").and_then(Value::as_str);
+            if hash.is_some() && cursor_hash(conn, uuid, shard_key)?.as_deref() == hash {
+                result.skipped += 1;
+                continue;
+            }
+            match self.fetch(store, shard_key, entry, &mut result.downloaded) {
+                Ok(shard) => {
+                    let tx = conn.unchecked_transaction()?;
+                    land_shard(&tx, uuid, &shard)?;
+                    advance_cursor(&tx, uuid, shard_key, &shard.content_hash(), self.now)?;
+                    tx.commit()?;
+                    result.shards_ingested += 1;
+                }
+                Err(why) => {
+                    complete = false;
+                    result.warnings.push(format!("{uuid}/{shard_key}: {why}"));
+                }
+            }
+        }
+
+        let had: Vec<String> = conn
+            .prepare("SELECT shard_key FROM sync_cursors WHERE remote_device_uuid = ?")?
+            .query_map([uuid], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for shard_key in &had {
+            if manifest.shards.contains_key(shard_key) || manifest.removed.contains_key(shard_key) {
+                continue;
+            }
+            let Some((family, month)) = shard_key.split_once('.') else {
+                continue;
+            };
+            let tx = conn.unchecked_transaction()?;
+            clear_landed(&tx, uuid, family, month)?;
+            tx.execute(
+                "DELETE FROM sync_cursors WHERE remote_device_uuid = ? AND shard_key = ?",
+                [uuid, shard_key],
+            )?;
+            tx.commit()?;
+            result.dropped += 1;
+        }
+        let missed = manifest
+            .removed
+            .keys()
+            .filter(|shard_key| !had.contains(shard_key))
+            .count();
+        if missed > 0 {
+            result.warnings.push(format!(
+                "{uuid}: {missed} shard(s) with old months left the bucket before this machine \
+                 read them"
+            ));
+        }
+
+        if complete {
+            conn.execute(
+                "UPDATE sync_remote_devices SET merged_generation = MAX(merged_generation, ?) \
+                 WHERE remote_device_uuid = ?",
+                rusqlite::params![manifest.generation, uuid],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Fetch, decrypt and check one shard; or why not.
+    fn fetch(
+        &self,
+        store: &mut dyn ObjectStore,
+        shard_key: &str,
+        entry: &Value,
+        downloaded: &mut usize,
+    ) -> Result<Shard, String> {
+        // L14: an entry may only name its own device's object.
+        let key = object_key(self.uuid, shard_key);
+        if entry.get("object_key").and_then(Value::as_str) != Some(key.as_str()) {
+            return Err("object outside the device's folder — skipped".to_owned());
+        }
+        let sealed = store
+            .get(&key)
+            .map_err(|err| format!("object unreadable ({err})"))?;
+        *downloaded += 1;
+        let shard = (self.decryptor)(&sealed)
+            .and_then(|plain| serialize::shard_from_bytes(&plain))
+            .map_err(|err| format!("decrypt/parse failed ({err})"))?;
+        if Some(shard.content_hash().as_str()) != entry.get("content_hash").and_then(Value::as_str)
+        {
+            return Err("content-hash mismatch — skipped".to_owned());
+        }
+        if shard.shard_key() != shard_key {
+            return Err(format!("it is {} — skipped", shard.shard_key()));
+        }
+        let Some(columns) = serialize::shard_columns(&shard.family) else {
+            return Err(format!(
+                "unknown family {} — skipped",
+                stax_core::queries::paths::py_repr(&shard.family)
+            ));
+        };
+        if shard.columns != columns {
+            return Err("shard columns differ from local schema — skipped".to_owned());
+        }
+        Ok(shard)
+    }
 }
 
 // ── the deps-wiring wrappers ─────────────────────────────────────────────────
 
-/// The transport `run_push` / `run_pull` resolved a `bucket_url` to.
-///
-/// The reference's `bucket.store_from_url` *builds* an object store here. This
-/// port can build the ssh one; the s3 one needs an S3 client the crate does not
-/// carry (DIV-213), and the reference's own `_sync_missing_deps` gate makes that
-/// the same user-visible outcome on a host without `boto3` — which the parity
-/// host is.
-pub enum Transport {
-    /// `ssh://…`.
-    Ssh(Box<crate::ssh_store::SSHObjectStore<crate::ssh_store::SshTransport>>),
+/// A sync that can begin: who this machine is, its key and its bucket. No other
+/// one runs on this machine while it exists, as two would write over each other's
+/// manifest.
+struct Ready {
+    identity: Identity,
+    secret: String,
+    store: Box<dyn ObjectStore>,
+    _only: File,
 }
 
-/// Resolve the key, check the fingerprint, and build the transport.
-///
-/// Shared by [`run_push`] and [`run_pull`], which differ only in the direction
-/// — exactly as `runner.py`'s two near-identical prologues do.
-///
-/// # Errors
-/// [`SyncError::NotConfigured`], [`SyncError::KeyMissing`],
-/// [`SyncError::KeyMismatch`], or a transport that cannot be built.
-pub fn resolve(
+/// Find the key, see that it is the right one, and open the bucket.
+fn ready(
     conn: &Connection,
-    state_dir: &std::path::Path,
+    state_dir: &Path,
     sources: &crate::keys::SecretSources<'_>,
-) -> Result<(Identity, String, Transport), SyncError> {
+) -> Result<Ready, SyncError> {
     let Some(identity) = load_identity(conn)? else {
         return Err(SyncError::NotConfigured(
             "sync is not configured — run `stax sync init` first".to_owned(),
@@ -908,82 +1120,119 @@ pub fn resolve(
             identity.key_fingerprint
         )));
     }
-    let transport =
-        match crate::bucket::store_from_url(&identity.bucket_url, identity.endpoint_url.as_deref())
-            .map_err(SyncError::Other)?
-        {
-            crate::bucket::Destination::Ssh(target) => {
-                Transport::Ssh(Box::new(crate::ssh_store::SSHObjectStore::with_transport(
-                    target,
-                    crate::ssh_store::DEFAULT_TIMEOUT,
-                    crate::ssh_store::SshTransport,
-                )))
-            }
-            crate::bucket::Destination::S3 { .. } => {
-                return Err(SyncError::Other(
-                    "s3:// destinations are not supported; use ssh://[user@]host[:port]/abs/path"
-                        .to_owned(),
-                ));
-            }
-        };
-    Ok((identity, secret, transport))
+    let store = crate::bucket::open(&identity.bucket_url, identity.endpoint_url.as_deref())
+        .map_err(SyncError::Other)?;
+    let only = only_one(state_dir)?;
+    if known_device(state_dir).as_ref() != Some(&identity.device_uuid) {
+        std::fs::write(state_dir.join(DEVICE_FILE), &identity.device_uuid)
+            .map_err(|err| SyncError::Other(format!("cannot write {DEVICE_FILE}: {err}")))?;
+    }
+    Ok(Ready {
+        _only: only,
+        identity,
+        secret,
+        store,
+    })
 }
 
-/// `run_push(conn, state_dir=…)` — resolve the key + bucket, then [`push`].
+/// Held for as long as a sync runs.
+fn only_one(state_dir: &Path) -> Result<File, SyncError> {
+    let path = state_dir.join("sync.lock");
+    let failed =
+        |err: std::io::Error| SyncError::Other(format!("cannot lock {}: {err}", path.display()));
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(failed)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(SyncError::Busy(
+            "another sync is running on this machine; try again in a moment".to_owned(),
+        )),
+        Err(TryLockError::Error(err)) => Err(failed(err)),
+    }
+}
+
+impl Ready {
+    fn push(
+        &mut self,
+        conn: &Connection,
+        now: &str,
+        keep: Option<Keep<'_>>,
+    ) -> Result<PushResult, SyncError> {
+        let recipient = crate::keys::recipient_for(&self.secret).map_err(SyncError::Other)?;
+        push(
+            conn,
+            self.store.as_mut(),
+            &self.identity.device_uuid,
+            &self.identity.key_fingerprint,
+            &|plain| crate::cipher::encrypt(plain, &recipient).map_err(|err| err.to_string()),
+            now,
+            keep,
+        )
+    }
+
+    /// In the shared-key model every machine has the *same* key, so this one's
+    /// reads what the others sent.
+    fn pull(&mut self, conn: &Connection, now: &str) -> Result<PullResult, SyncError> {
+        let secret = &self.secret;
+        pull(
+            conn,
+            self.store.as_mut(),
+            &self.identity.device_uuid,
+            &|sealed| crate::cipher::decrypt(sealed, secret).map_err(|err| err.to_string()),
+            now,
+        )
+    }
+}
+
+/// `stax sync push`.
 ///
 /// # Errors
-/// [`resolve`]'s, plus whatever the transport or the cipher raises.
+/// When sync isn't set up, the key is missing or another one, another sync runs,
+/// or the bucket can't be written.
 pub fn run_push(
     conn: &Connection,
-    state_dir: &std::path::Path,
+    state_dir: &Path,
     sources: &crate::keys::SecretSources<'_>,
-    now: Option<&str>,
 ) -> Result<PushResult, SyncError> {
-    let (identity, secret, transport) = resolve(conn, state_dir, sources)?;
-    let recipient = crate::keys::recipient_for(&secret).map_err(SyncError::Other)?;
-    let encryptor = move |plaintext: &[u8]| {
-        crate::cipher::encrypt(plaintext, &recipient).map_err(|err| err.to_string())
-    };
-    let stamp = now.map_or_else(utcnow_iso, str::to_owned);
-    let Transport::Ssh(mut store) = transport;
-    push(
-        conn,
-        store.as_mut(),
-        &identity.device_uuid,
-        &identity.key_fingerprint,
-        &encryptor,
-        &stamp,
-        DEFAULT_PREFIX,
-    )
+    ready(conn, state_dir, sources)?.push(conn, &utcnow_iso(), None)
 }
 
-/// `run_pull(conn, state_dir=…)` — resolve the key + bucket, then [`pull`].
-///
-/// In the v1 shared-key model every device holds the *same* age identity, so the
-/// local secret decrypts peers' manifests and shards.
+/// `stax sync pull`.
 ///
 /// # Errors
-/// [`resolve`]'s, plus a transport failure on the initial `list`.
+/// As [`run_push`], and when the bucket can't be listed.
 pub fn run_pull(
     conn: &Connection,
-    state_dir: &std::path::Path,
+    state_dir: &Path,
     sources: &crate::keys::SecretSources<'_>,
-    now: Option<&str>,
 ) -> Result<PullResult, SyncError> {
-    let (identity, secret, transport) = resolve(conn, state_dir, sources)?;
-    let decryptor = move |ciphertext: &[u8]| {
-        crate::cipher::decrypt(ciphertext, &secret).map_err(|err| err.to_string())
-    };
-    let stamp = now.map_or_else(utcnow_iso, str::to_owned);
-    let Transport::Ssh(mut store) = transport;
-    pull(
-        conn,
-        store.as_mut(),
-        &identity.device_uuid,
-        &decryptor,
-        &stamp,
-        DEFAULT_PREFIX,
-    )
+    ready(conn, state_dir, sources)?.pull(conn, &utcnow_iso())
+}
+
+/// Both, for `stax sync auto`: what the others sent is read first, so that what is
+/// then sent says so.
+///
+/// # Errors
+/// As [`run_push`].
+pub fn run_both(
+    conn: &Connection,
+    state_dir: &Path,
+    sources: &crate::keys::SecretSources<'_>,
+    keep_months: Option<u32>,
+) -> Result<(PullResult, PushResult), SyncError> {
+    let mut sync = ready(conn, state_dir, sources)?;
+    let now = utcnow_iso();
+    let pulled = sync.pull(conn, &now)?;
+    let keep = keep_months.map(|months| Keep {
+        months,
+        read_by: &pulled.read_by,
+    });
+    let pushed = sync.push(conn, &now, keep)?;
+    Ok((pulled, pushed))
 }
 
 /// `cli.py::_open_store` — `db.connect` **plus** `schema.apply(conn)`.
@@ -1037,6 +1286,8 @@ pub struct SyncStatus {
     pub pending: Vec<String>,
     /// The newest `last_pushed_ts` in the outbox.
     pub last_push_ts: Option<String>,
+    /// `stax sync auto`, if it is on.
+    pub auto: Option<crate::auto::Settings>,
 }
 
 impl SyncStatus {
@@ -1062,6 +1313,11 @@ impl SyncStatus {
         );
         map.insert("pending_count".into(), Value::from(self.pending.len()));
         map.insert("last_push_ts".into(), opt(self.last_push_ts.as_deref()));
+        let auto = self.auto.as_ref();
+        map.insert(
+            "auto".into(),
+            auto.map_or(Value::Null, crate::auto::Settings::to_json),
+        );
         Value::Object(map)
     }
 }
@@ -1113,6 +1369,7 @@ pub fn status(conn: &Connection) -> rusqlite::Result<SyncStatus> {
         shard_count: shards.len(),
         pending,
         last_push_ts: last_push,
+        auto: crate::auto::settings(conn)?,
     })
 }
 
@@ -1188,8 +1445,7 @@ mod tests {
     /// A store with the sync schema and two tiny marts, and nothing else.
     fn fixture(with_identity: bool) -> Connection {
         let conn = Connection::open_in_memory().expect("open");
-        conn.execute_batch(include_str!("../tests/fixture-schema.sql"))
-            .expect("schema");
+        stax_core::schema::apply(&conn).expect("schema");
         if with_identity {
             write_identity(
                 &conn,
@@ -1210,13 +1466,10 @@ mod tests {
     #[test]
     fn the_object_key_layout_is_readable_and_per_device() {
         assert_eq!(
-            object_key("abc", "daily_mart.2026-07", DEFAULT_PREFIX),
-            "stackunderflow/v1/abc/shards/daily_mart.2026-07.age"
+            object_key("abc", "daily_mart.2026-07"),
+            "staxtrace/v1/abc/shards/daily_mart.2026-07.age"
         );
-        assert_eq!(
-            manifest_key("abc", DEFAULT_PREFIX),
-            "stackunderflow/v1/abc/manifest.age"
-        );
+        assert_eq!(manifest_key("abc"), "staxtrace/v1/abc/manifest.age");
     }
 
     #[test]
@@ -1257,7 +1510,7 @@ mod tests {
             "fp0000000000fp00",
             &identity_encryptor,
             "2026-07-31T00:00:00+00:00",
-            DEFAULT_PREFIX,
+            None,
         )
         .expect("push");
         assert_eq!(
@@ -1269,6 +1522,8 @@ mod tests {
                 generation: 0,
                 manifest_written: false,
                 shard_keys: vec![],
+                removed: 0,
+                warnings: vec![],
             }
         );
         assert_eq!(store.put_calls, 0);
@@ -1286,12 +1541,12 @@ mod tests {
             "fp0000000000fp00",
             &identity_encryptor,
             "2026-07-31T00:00:00+00:00",
-            DEFAULT_PREFIX,
+            None,
         )
         .expect("push");
         assert!(first.uploaded > 0);
         assert!(first.manifest_written);
-        assert_eq!(first.generation, 1);
+        assert!(first.generation > 1_700_000_000, "it is a time");
         let puts_after_first = store.put_calls;
         // Shards + the manifest.
         assert_eq!(puts_after_first, first.uploaded as u64 + 1);
@@ -1303,13 +1558,13 @@ mod tests {
             "fp0000000000fp00",
             &identity_encryptor,
             "2026-07-31T00:00:01+00:00",
-            DEFAULT_PREFIX,
+            None,
         )
         .expect("push again");
         assert_eq!(second.uploaded, 0);
         assert!(!second.manifest_written);
         assert_eq!(second.skipped, first.uploaded);
-        assert_eq!(second.generation, 1, "the generation does NOT advance");
+        assert_eq!(second.generation, first.generation, "it does NOT advance");
         assert_eq!(store.put_calls, puts_after_first, "zero puts");
     }
 
@@ -1325,7 +1580,7 @@ mod tests {
             "fp0000000000fp00",
             &identity_encryptor,
             "2026-07-31T00:00:00+00:00",
-            DEFAULT_PREFIX,
+            None,
         )
         .expect("push");
 
@@ -1336,7 +1591,6 @@ mod tests {
             "dev-local",
             &identity_encryptor,
             "2026-07-31T01:00:00+00:00",
-            DEFAULT_PREFIX,
         )
         .expect("pull");
         assert_eq!(first.devices_seen, 1);
@@ -1357,7 +1611,6 @@ mod tests {
             "dev-local",
             &identity_encryptor,
             "2026-07-31T02:00:00+00:00",
-            DEFAULT_PREFIX,
         )
         .expect("pull again");
         assert_eq!(second.shards_ingested, 0);
@@ -1390,7 +1643,7 @@ mod tests {
         });
         store
             .put(
-                &manifest_key("dev-peer", DEFAULT_PREFIX),
+                &manifest_key("dev-peer"),
                 stax_memory::pyjson::dumps_compact(&manifest).as_bytes(),
             )
             .expect("seed manifest");
@@ -1401,7 +1654,6 @@ mod tests {
             "dev-local",
             &identity_encryptor,
             "2026-07-31T01:00:00+00:00",
-            DEFAULT_PREFIX,
         )
         .expect("pull");
         assert_eq!(result.devices_seen, 0);
@@ -1429,7 +1681,7 @@ mod tests {
         });
         store
             .put(
-                &manifest_key("dev-ghost", DEFAULT_PREFIX),
+                &manifest_key("dev-ghost"),
                 stax_memory::pyjson::dumps_compact(&copied).as_bytes(),
             )
             .expect("seed copied manifest");
@@ -1443,13 +1695,13 @@ mod tests {
             "shards": {
                 "daily_mart.2026-07": {
                     "content_hash": "h",
-                    "object_key": object_key("dev-other", "daily_mart.2026-07", DEFAULT_PREFIX),
+                    "object_key": object_key("dev-other", "daily_mart.2026-07"),
                 },
             },
         });
         store
             .put(
-                &manifest_key("dev-peer", DEFAULT_PREFIX),
+                &manifest_key("dev-peer"),
                 stax_memory::pyjson::dumps_compact(&foreign_entry).as_bytes(),
             )
             .expect("seed peer manifest");
@@ -1460,7 +1712,6 @@ mod tests {
             "dev-local",
             &identity_encryptor,
             "2026-07-31T01:00:00+00:00",
-            DEFAULT_PREFIX,
         )
         .expect("pull");
         assert!(
@@ -1488,10 +1739,7 @@ mod tests {
         // A shard object with no manifest beside it — the listing finds the
         // device, the manifest GET misses.
         store
-            .put(
-                "stackunderflow/v1/dev-peer/shards/daily_mart.2026-07.age",
-                b"x",
-            )
+            .put("staxtrace/v1/dev-peer/shards/daily_mart.2026-07.age", b"x")
             .expect("seed");
         let result = pull(
             &target,
@@ -1499,17 +1747,13 @@ mod tests {
             "dev-local",
             &identity_encryptor,
             "2026-07-31T01:00:00+00:00",
-            DEFAULT_PREFIX,
         )
         .expect("pull");
         assert_eq!(result.devices_seen, 0);
         assert_eq!(result.device_uuids, vec!["dev-peer".to_owned()]);
         assert_eq!(
             result.warnings,
-            vec![
-                "dev-peer: manifest unreadable ('stackunderflow/v1/dev-peer/manifest.age')"
-                    .to_owned()
-            ]
+            vec!["dev-peer: manifest unreadable ('staxtrace/v1/dev-peer/manifest.age')".to_owned()]
         );
     }
 
@@ -1518,7 +1762,7 @@ mod tests {
         let target = fixture(true);
         let mut store = InMemoryObjectStore::new();
         store
-            .put("stackunderflow/v1/dev-local/manifest.age", b"x")
+            .put("staxtrace/v1/dev-local/manifest.age", b"x")
             .expect("seed");
         let result = pull(
             &target,
@@ -1526,7 +1770,6 @@ mod tests {
             "dev-local",
             &identity_encryptor,
             "2026-07-31T01:00:00+00:00",
-            DEFAULT_PREFIX,
         )
         .expect("pull");
         assert!(result.device_uuids.is_empty());
@@ -1540,7 +1783,7 @@ mod tests {
         assert_eq!(state, SyncStatus::default());
         assert_eq!(
             stax_memory::pyjson::dumps_compact(&state.to_json()),
-            r#"{"enabled":false,"device_uuid":null,"fingerprint":null,"bucket_url":null,"endpoint_url":null,"shard_count":0,"pending":[],"pending_count":0,"last_push_ts":null}"#
+            r#"{"enabled":false,"device_uuid":null,"fingerprint":null,"bucket_url":null,"endpoint_url":null,"shard_count":0,"pending":[],"pending_count":0,"last_push_ts":null,"auto":null}"#
         );
     }
 
@@ -1561,7 +1804,7 @@ mod tests {
             "fp0000000000fp00",
             &identity_encryptor,
             "2026-07-31T00:00:00+00:00",
-            DEFAULT_PREFIX,
+            None,
         )
         .expect("push");
         let after = status(&conn).expect("status");
@@ -1570,6 +1813,345 @@ mod tests {
             after.last_push_ts.as_deref(),
             Some("2026-07-31T00:00:00+00:00")
         );
+    }
+
+    /// A machine with a store of its own, and a cipher that does nothing.
+    struct Machine {
+        conn: Connection,
+        id: &'static str,
+    }
+
+    impl Machine {
+        fn new(id: &'static str) -> Self {
+            Self {
+                conn: fixture(true),
+                id,
+            }
+        }
+
+        fn spent(&self, day: &str, tokens: i64) {
+            self.conn
+                .execute_batch(&format!(
+                    "INSERT OR IGNORE INTO projects
+                       (id, provider, slug, display_name, first_seen, last_modified)
+                     VALUES (1, 'claude', 'shop', 'shop', 0.0, 0.0);
+                     INSERT OR REPLACE INTO daily_mart (project_id, day, provider, model, input_tokens)
+                     VALUES (1, '{day}', 'claude', 'opus', {tokens});"
+                ))
+                .expect("a day");
+        }
+
+        fn push(&self, store: &mut dyn ObjectStore, keep: Option<Keep<'_>>) -> PushResult {
+            self.try_push(store, keep).expect("push")
+        }
+
+        fn try_push(
+            &self,
+            store: &mut dyn ObjectStore,
+            keep: Option<Keep<'_>>,
+        ) -> Result<PushResult, SyncError> {
+            let now = "2026-12-24T12:00:00+00:00";
+            push(
+                &self.conn,
+                store,
+                self.id,
+                "fp",
+                &identity_encryptor,
+                now,
+                keep,
+            )
+        }
+
+        fn pull(&self, store: &mut dyn ObjectStore) -> PullResult {
+            let now = "2026-12-24T12:00:00+00:00";
+            pull(&self.conn, store, self.id, &identity_encryptor, now).expect("pull")
+        }
+
+        /// What `stax sync auto` does.
+        fn round(
+            &self,
+            store: &mut dyn ObjectStore,
+            keep_months: Option<u32>,
+        ) -> (PullResult, PushResult) {
+            let pulled = self.pull(store);
+            let keep = keep_months.map(|months| Keep {
+                months,
+                read_by: &pulled.read_by,
+            });
+            let pushed = self.push(store, keep);
+            (pulled, pushed)
+        }
+
+        /// The days it knows of the other machines, with their tokens.
+        fn knows(&self) -> Vec<(String, i64)> {
+            self.conn
+                .prepare("SELECT day, input_tokens FROM daily_mart_remote ORDER BY day")
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                        .collect()
+                })
+                .expect("days")
+        }
+    }
+
+    /// A bucket that loses the connection when `at` is written or listed.
+    struct Refusing<'a> {
+        there: &'a mut InMemoryObjectStore,
+        at: String,
+    }
+
+    impl Refusing<'_> {
+        fn check(&self, key: &str) -> Result<(), StoreError> {
+            if key == self.at {
+                return Err(StoreError::Transport("connection lost".to_owned()));
+            }
+            Ok(())
+        }
+    }
+
+    impl ObjectStore for Refusing<'_> {
+        fn put(&mut self, key: &str, data: &[u8]) -> Result<(), StoreError> {
+            self.check(key)?;
+            self.there.put(key, data)
+        }
+        fn get(&mut self, key: &str) -> Result<Vec<u8>, StoreError> {
+            self.there.get(key)
+        }
+        fn list(&mut self, prefix: &str) -> Result<Vec<String>, StoreError> {
+            self.check(prefix)?;
+            self.there.list(prefix)
+        }
+        fn delete(&mut self, key: &str) -> Result<(), StoreError> {
+            self.there.delete(key)
+        }
+    }
+
+    fn day(day: &str, tokens: i64) -> (String, i64) {
+        (day.to_owned(), tokens)
+    }
+
+    #[test]
+    fn machines_that_sync_by_themselves_come_to_rest() {
+        let mut bucket = InMemoryObjectStore::new();
+        let (laptop, desk) = (Machine::new("laptop"), Machine::new("desk"));
+        laptop.spent("2026-12-01", 5);
+        desk.spent("2026-12-02", 7);
+        for _ in 0..3 {
+            laptop.round(&mut bucket, None);
+            desk.round(&mut bucket, None);
+        }
+        assert_eq!(laptop.knows(), [day("2026-12-02", 7)]);
+        assert_eq!(desk.knows(), [day("2026-12-01", 5)]);
+        let puts = bucket.put_calls;
+        laptop.round(&mut bucket, None);
+        desk.round(&mut bucket, None);
+        assert_eq!(bucket.put_calls, puts, "they have told each other all");
+    }
+
+    #[test]
+    fn a_month_leaves_the_bucket_when_every_other_machine_has_it() {
+        let old = "staxtrace/v1/laptop/shards/daily_mart.2026-03.age";
+        let mut bucket = InMemoryObjectStore::new();
+        let (laptop, desk, server) = (
+            Machine::new("laptop"),
+            Machine::new("desk"),
+            Machine::new("server"),
+        );
+        laptop.spent("2026-03-09", 5);
+        laptop.spent("2026-12-01", 6);
+        laptop.round(&mut bucket, Some(3));
+        laptop.round(&mut bucket, Some(3));
+        assert!(bucket.contains(old), "nobody else has it");
+        desk.round(&mut bucket, None);
+        server.spent("2026-12-02", 1);
+        server.push(&mut bucket, None);
+        laptop.round(&mut bucket, Some(3));
+        assert!(bucket.contains(old), "the server hasn't read it");
+        server.round(&mut bucket, None);
+        let (_, pushed) = laptop.round(&mut bucket, Some(3));
+        assert_eq!((pushed.uploaded, pushed.removed), (0, 1));
+        assert!(!bucket.contains(old));
+
+        // Nobody loses it, and it is not sent again.
+        let (pulled, _) = desk.round(&mut bucket, None);
+        assert_eq!(
+            desk.knows()[..2],
+            [day("2026-03-09", 5), day("2026-12-01", 6)]
+        );
+        assert!(pulled.warnings.is_empty(), "{:?}", pulled.warnings);
+        assert_eq!(laptop.push(&mut bucket, None).uploaded, 0);
+
+        // Until it changes: the others get it again, and then it goes again.
+        laptop.spent("2026-03-09", 50);
+        assert_eq!(laptop.round(&mut bucket, Some(3)).1.uploaded, 1);
+        assert!(bucket.contains(old));
+        desk.round(&mut bucket, None);
+        server.round(&mut bucket, None);
+        assert_eq!(laptop.round(&mut bucket, Some(3)).1.removed, 1);
+        assert_eq!(desk.knows()[0], day("2026-03-09", 50));
+
+        // One that comes later is told what it can't read any more.
+        let late = Machine::new("late");
+        let pulled = late.pull(&mut bucket);
+        assert_eq!(
+            late.knows().len(),
+            2,
+            "December of the laptop and the server"
+        );
+        assert!(
+            pulled.warnings[0].contains("1 shard(s) with old months left the bucket"),
+            "{:?}",
+            pulled.warnings
+        );
+    }
+
+    #[test]
+    fn a_machine_that_cannot_be_read_keeps_everything_in_the_bucket() {
+        let mut bucket = InMemoryObjectStore::new();
+        let (laptop, desk) = (Machine::new("laptop"), Machine::new("desk"));
+        laptop.spent("2026-03-09", 5);
+        let sent = laptop.push(&mut bucket, None).generation;
+        desk.round(&mut bucket, None);
+        bucket.poke(&manifest_key("broken"), b"no manifest");
+        let (pulled, pushed) = laptop.round(&mut bucket, Some(3));
+        assert_eq!(pulled.read_by["desk"], sent);
+        assert_eq!(pulled.read_by["broken"], 0);
+        assert_eq!(pushed.removed, 0);
+    }
+
+    #[test]
+    fn what_a_machine_no_longer_has_goes_everywhere() {
+        let mut bucket = InMemoryObjectStore::new();
+        let (laptop, desk) = (Machine::new("laptop"), Machine::new("desk"));
+        laptop.spent("2026-11-30", 5);
+        laptop.spent("2026-12-01", 6);
+        let first = laptop.push(&mut bucket, None).generation;
+        desk.pull(&mut bucket);
+        laptop
+            .conn
+            .execute("DELETE FROM daily_mart WHERE day = '2026-11-30'", [])
+            .unwrap();
+        let pushed = laptop.push(&mut bucket, None);
+        assert_eq!((pushed.uploaded, pushed.removed), (0, 1));
+        assert_eq!(pushed.generation, first + 1);
+        assert_eq!(desk.pull(&mut bucket).dropped, 1);
+        assert_eq!(desk.knows(), [day("2026-12-01", 6)]);
+        // It comes back with a generation of its own.
+        laptop.spent("2026-11-30", 5);
+        assert_eq!(laptop.push(&mut bucket, None).generation, first + 2);
+        desk.pull(&mut bucket);
+        assert_eq!(desk.knows().len(), 2);
+    }
+
+    #[test]
+    fn a_push_that_broke_off_is_finished_by_the_next() {
+        let mut bucket = InMemoryObjectStore::new();
+        let (laptop, desk) = (Machine::new("laptop"), Machine::new("desk"));
+        laptop.spent("2026-12-01", 6);
+        let mut offline = Refusing {
+            there: &mut bucket,
+            at: manifest_key("laptop"),
+        };
+        assert_eq!(
+            laptop.try_push(&mut offline, None).unwrap_err().to_string(),
+            "connection lost"
+        );
+        assert!(
+            desk.pull(&mut bucket).devices_seen == 0,
+            "nothing to see yet"
+        );
+        let pushed = laptop.push(&mut bucket, None);
+        assert!(
+            pushed.manifest_written,
+            "the shard was sent, its name wasn't"
+        );
+        assert_eq!(pushed.uploaded, 0);
+        desk.pull(&mut bucket);
+        assert_eq!(desk.knows(), [day("2026-12-01", 6)]);
+    }
+
+    #[test]
+    fn not_getting_to_tidy_up_is_only_a_warning() {
+        let mut bucket = InMemoryObjectStore::new();
+        let laptop = Machine::new("laptop");
+        laptop.spent("2026-12-01", 6);
+        let stray = object_key("laptop", "daily_mart.2020-01");
+        bucket.poke(&stray, b"from a push that broke off");
+        let mut no_listing = Refusing {
+            there: &mut bucket,
+            at: shards_of("laptop"),
+        };
+        let pushed = laptop.push(&mut no_listing, None);
+        assert!(pushed.manifest_written);
+        assert_eq!(
+            pushed.warnings,
+            ["could not look for old shards: connection lost"]
+        );
+        laptop.spent("2026-12-02", 7);
+        assert_eq!(laptop.push(&mut bucket, None).removed, 1);
+        assert!(!bucket.contains(&stray));
+    }
+
+    #[test]
+    fn another_key_or_bucket_gets_everything() {
+        let mut bucket = InMemoryObjectStore::new();
+        let laptop = Machine::new("laptop");
+        laptop.spent("2026-12-01", 6);
+        let before = laptop.push(&mut bucket, None);
+        let identity = load_identity(&laptop.conn).unwrap().unwrap();
+        write_identity(&laptop.conn, &identity).unwrap();
+        let again = laptop.push(&mut bucket, None);
+        assert_eq!(
+            (again.uploaded, again.generation),
+            (1, before.generation + 1)
+        );
+    }
+
+    #[test]
+    fn a_machine_whose_store_was_made_anew_goes_on_as_itself() {
+        let mut bucket = InMemoryObjectStore::new();
+        let (laptop, desk) = (Machine::new("laptop"), Machine::new("desk"));
+        laptop.spent("2026-03-09", 5);
+        laptop.spent("2026-12-01", 6);
+        laptop.push(&mut bucket, None);
+        desk.pull(&mut bucket);
+        let anew = Machine::new("laptop");
+        anew.spent("2026-12-01", 60);
+        let later = "2026-12-24T12:00:01+00:00";
+        push(
+            &anew.conn,
+            &mut bucket,
+            "laptop",
+            "fp",
+            &identity_encryptor,
+            later,
+            None,
+        )
+        .unwrap();
+        let pulled = desk.pull(&mut bucket);
+        assert_eq!((pulled.warnings, pulled.dropped), (vec![], 1));
+        assert_eq!(desk.knows(), [day("2026-12-01", 60)]);
+    }
+
+    #[test]
+    fn months_are_counted_back_over_the_year() {
+        let now = "2026-02-03T00:00:00+00:00";
+        assert_eq!(oldest_kept(now, 0), "2026-02");
+        assert_eq!(oldest_kept(now, 3), "2025-11");
+        assert_eq!(oldest_kept(now, 14), "2024-12");
+        assert_eq!(oldest_kept("", 3), "", "no month is before that");
+        assert!(is_month("2026-02") && !is_month("unknown") && !is_month("all"));
+    }
+
+    #[test]
+    fn two_syncs_do_not_run_at_once() {
+        let dir = std::env::temp_dir().join(format!("stax-sync-one-{}", new_device_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = only_one(&dir).expect("nobody else");
+        assert!(matches!(only_one(&dir), Err(SyncError::Busy(_))));
+        drop(first);
+        assert!(only_one(&dir).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn seed_marts(conn: &Connection) {

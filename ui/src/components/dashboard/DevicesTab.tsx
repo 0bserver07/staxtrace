@@ -336,6 +336,37 @@ function MergedView({ merged, status }: { merged: SyncOverviewMerged; status: Sy
   )
 }
 
+/** Whether this machine syncs by itself, and why the last round failed if it did. */
+function AutomaticSync({ status }: { status: SyncStatus }) {
+  if (!status.auto) {
+    return (
+      <p className="text-xs text-gray-500 dark:text-gray-400">
+        This machine syncs when you run <code className="font-mono">stax sync push</code> and{' '}
+        <code className="font-mono">stax sync pull</code>. To have it do that by itself:{' '}
+        <code className="font-mono">stax sync auto --enable</code>
+      </p>
+    )
+  }
+  const { every_minutes, error, succeeded_at, tried_at } = status.auto
+  if (error) {
+    return (
+      <p className="flex items-start gap-1.5 text-xs text-amber-700 dark:text-amber-400">
+        <IconAlertTriangle size={13} className="mt-0.5 shrink-0" />
+        <span className="break-words min-w-0">
+          The last sync failed, {formatTs(tried_at)}: {error}
+          {succeeded_at && ` The last one that worked: ${formatTs(succeeded_at)}.`}
+        </span>
+      </p>
+    )
+  }
+  return (
+    <p className="text-xs text-gray-500 dark:text-gray-400">
+      Syncs every {every_minutes} minutes while the dashboard runs.{' '}
+      {succeeded_at && `Last: ${formatTs(succeeded_at)}.`}
+    </p>
+  )
+}
+
 export default function DevicesTab({ projectName }: DevicesTabProps) {
   // Local sync config + peers + availability. Pure local read; safe with sync
   // off (returns enabled: false).
@@ -390,12 +421,12 @@ export default function DevicesTab({ projectName }: DevicesTabProps) {
       <div className="space-y-3">
         <EmptyState
           icon={<IconArrowsLeftRight size={28} />}
-          title="Multi-device sync isn't set up"
-          description="Sync merges your coding analytics across machines — end-to-end encrypted, opt-in, and read-only on pull. Set it up on this device to unlock the all-devices view."
+          title="Only this machine so far"
+          description="Sync adds up the totals of several machines. They are encrypted here and go to a folder you reach over ssh, or to a bucket of yours. To set it up:"
         />
         <div className="flex justify-center">
           <code className="font-mono text-xs bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300 rounded px-2.5 py-1.5 border border-gray-200 dark:border-gray-700">
-            stax sync init
+            stax sync init --bucket ssh://you@host/abs/path
           </code>
         </div>
       </div>
@@ -445,6 +476,8 @@ export default function DevicesTab({ projectName }: DevicesTabProps) {
           <ScopeToggle scope={scope} onChange={pickScope} />
         </div>
       </div>
+
+      <AutomaticSync status={status} />
 
       {scope === 'this-device' ? (
         <div className="rounded-lg border border-gray-200 dark:border-gray-800 bg-gray-50/60 dark:bg-gray-800/20 p-4 text-sm text-gray-600 dark:text-gray-300 space-y-1">

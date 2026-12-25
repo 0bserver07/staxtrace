@@ -1,5 +1,25 @@
 # Multi-Device Sync — opt-in, client-side-encrypted, bring-your-own bucket
 
+> **How it ended up.** Phases 1 to 3 are in `rust/crates/stax-sync`, and
+> [`docs/cli-reference.md`](../cli-reference.md#stax-sync-init) says how to use them. What is
+> different from this design:
+>
+> - *Joining.* `sync init` made a new key on every machine, so a second one could never read
+>   the first. It takes the key of the first now (`--key`), or one that is there already.
+> - *Storage.* `ssh://`, which this design doesn't have, and `s3://` through the user's `aws`
+>   program, which has their credentials. There is no storage library and no `gs://`.
+> - *The name.* Everything is under `staxtrace/v1/` instead of `stackunderflow/v1/`.
+> - *The manifest* also names what each other machine has been read up to (`merged`), and the
+>   months that have left (`removed`). A month leaves only when every other machine in the
+>   bucket has confirmed the generation it was sent in, and never while there is only one.
+>   The generation changes only with a machine's own data. If confirmations changed it,
+>   two machines would answer each other for ever. It is the time in seconds, not a count,
+>   so that it goes on when a store is made anew, and the device id has a file of its own
+>   for the same reason.
+> - *`sync auto`* runs in the dashboard's process by the clock, not after each change of a file:
+>   the current month changes with every message, and would be sent each time.
+> - The opaque manifest (§4.4) and team mode (phase 4) are not built.
+
 **Status:** Phases 1–2 shipped (issue #100, Spec 28 — `size-xl`, wave-6). Phase 1 (one-way encrypted backup, schema v028) and Phase 2 (two-way multi-device read, schema v029) are implemented under `stackunderflow/sync/` + `routes/sync.py`; Phases 3–4 remain design.
 **Audience:** maintainer; anyone implementing cross-device sync.
 **Scope:** aggregate one person's several machines (laptop + work box + dev container) into one analytics view, by pushing **client-side-encrypted aggregates** to the user's **own** S3-compatible bucket. Zero-knowledge: the bucket stores ciphertext only, no StackUnderflow-hosted service exists, and **raw transcripts never leave the machine**.

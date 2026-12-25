@@ -313,7 +313,7 @@ programs, the reports take `--format json`; `memory`, `resume`, `audit`, `doctor
 | `reindex` | read new sessions now |
 | `import` | external agent history via a user-supplied export command |
 | `ingest` | PR / CI data (REST backfill + webhook receiver) |
-| `backup` · `sync` | copies of your agents' logs and the store · encrypted totals to a machine you reach over ssh |
+| `backup` · `sync` | copies of your agents' logs and the store · the totals of your machines added up, encrypted, over ssh or a bucket of yours |
 | `cfg` · `docs` · `anchor` · `discovery` | settings · offline docs · durable campaign state · citation telemetry |
 
 ## What it does
@@ -491,7 +491,7 @@ rust/crates/
   stax-server/      # axum routes (one per concern) + the embedded React bundle
   stax-cli/         # every `stax` verb
   stax-hooks/       # the standalone hook binary Claude Code spawns
-  stax-sync/        # ssh transport (backup, msg, --at)
+  stax-sync/        # stax sync, and what else goes over ssh (backup, msg, --at)
   stax-wasm/        # wasm surface
 
 ui/                 # React + TypeScript + Tailwind + Recharts (builds into stax-server)
@@ -596,7 +596,7 @@ Everything runs locally. Nothing about your sessions, prompts, or code leaves th
 **What leaves your machine** — nothing, until you run one of these:
 - `stax memory ask` and `embed`, the chat, and session grading send your question or message text to Ollama. That is `localhost:11434` unless you point `STAXTRACE_OLLAMA_URL` elsewhere.
 - `stax ingest github` asks GitHub about your pull requests.
-- `stax sync`, `msg`, `observe` and `--at` connect to machines you registered, over ssh.
+- `stax sync` sends encrypted totals to the machine or bucket you name, and `msg`, `observe` and `--at` connect to machines you registered, over ssh.
 
 Prices ship with each release; nothing is downloaded. No account, no telemetry, no crash reports.
 

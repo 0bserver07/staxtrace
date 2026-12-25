@@ -462,8 +462,7 @@ mod tests {
 
     fn fixture() -> Connection {
         let conn = Connection::open_in_memory().expect("open");
-        conn.execute_batch(include_str!("../tests/fixture-schema.sql"))
-            .expect("schema");
+        stax_core::schema::apply(&conn).expect("schema");
         conn
     }
 

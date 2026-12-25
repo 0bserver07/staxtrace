@@ -2743,11 +2743,24 @@ Whether this machine shares its totals, and with whom.
   "pending": [],
   "pending_count": 0,
   "last_push_ts": null,
+  "auto": null,
   "peers": [],
   "peer_count": 0,
   "remote_rows": 0,
   "all_devices_available": false,
   "scanned_at": "2026-12-23T20:14:34+00:00"
+}
+```
+
+If [`stax sync auto`](cli-reference.md#stax-sync-auto) is on, `auto` says how the last time went:
+
+```json
+{
+  "every_minutes": 30,
+  "keep_months": null,
+  "tried_at": "2026-12-24T12:00:00+00:00",
+  "succeeded_at": "2026-12-24T11:30:00+00:00",
+  "error": "ssh: connect to host box.example port 22: Operation timed out"
 }
 ```
 

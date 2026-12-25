@@ -58,6 +58,13 @@ const configuredStatus: SyncStatus = {
   pending: ['daily/2026-07'],
   pending_count: 1,
   last_push_ts: '2026-07-02T10:00:00+00:00',
+  auto: {
+    every_minutes: 30,
+    keep_months: null,
+    tried_at: '2026-07-02T11:30:00+00:00',
+    succeeded_at: '2026-07-02T11:30:00+00:00',
+    error: null,
+  },
   peers: [
     {
       remote_device_uuid: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
@@ -84,6 +91,7 @@ const disabledStatus: SyncStatus = {
   pending: [],
   pending_count: 0,
   last_push_ts: null,
+  auto: null,
   peers: [],
   peer_count: 0,
   remote_rows: 0,

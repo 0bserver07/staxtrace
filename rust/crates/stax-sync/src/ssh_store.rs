@@ -362,6 +362,7 @@ impl Transport for SshTransport {
     ) -> Result<(i32, Vec<u8>, Vec<u8>), TransportFailure> {
         spawn(
             &invocation.argv,
+            &[],
             stdin,
             invocation.timeout_secs,
             MAX_TRANSPORT_OUTPUT,
@@ -386,6 +387,7 @@ impl Transport for LocalShellTransport {
         let remote = invocation.argv.last().cloned().unwrap_or_default();
         spawn(
             &["sh".to_owned(), "-c".to_owned(), remote],
+            &[],
             stdin,
             invocation.timeout_secs,
             MAX_TRANSPORT_OUTPUT,
@@ -419,15 +421,16 @@ fn capped_drain<R: std::io::Read + Send + 'static>(
     })
 }
 
-/// Spawn `argv`, feed `stdin`, and wait at most `timeout_secs` (0 = no
-/// deadline), keeping at most `max_stdout` bytes of output.
+/// Spawn `argv` with `env` added, feed `stdin`, and wait at most `timeout_secs`
+/// (0 = no deadline), keeping at most `max_stdout` bytes of output.
 ///
 /// stdin is written and both pipes are drained on their own threads, so a
 /// remote that neither reads its input nor stops writing cannot wedge this
 /// process; on the deadline, or when stdout passes the cap, the child is
 /// killed.
-fn spawn(
+pub(crate) fn spawn(
     argv: &[String],
+    env: &[(&str, &str)],
     stdin: Option<&[u8]>,
     timeout_secs: u64,
     max_stdout: usize,
@@ -440,6 +443,7 @@ fn spawn(
         .ok_or_else(|| TransportFailure::Spawn("empty argv".to_owned()))?;
     let mut child = Command::new(program)
         .args(args)
+        .envs(env.iter().copied())
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -818,6 +822,7 @@ mod tests {
         let started = std::time::Instant::now();
         let stall = spawn(
             &["sh".to_owned(), "-c".to_owned(), "sleep 30".to_owned()],
+            &[],
             None,
             1,
             MAX_TRANSPORT_OUTPUT,
@@ -830,6 +835,7 @@ mod tests {
 
         match spawn(
             &["sh".to_owned(), "-c".to_owned(), "yes".to_owned()],
+            &[],
             None,
             30,
             4096,
@@ -846,6 +852,7 @@ mod tests {
                 "-c".to_owned(),
                 "cat; printf hi".to_owned(),
             ],
+            &[],
             Some(b"in-"),
             30,
             4096,
@@ -943,15 +950,15 @@ mod tests {
     #[test]
     fn put_writes_a_part_file_and_renames_it() {
         let invocation = store()
-            .put_invocation("stackunderflow/v1/dev/shards/daily_mart.2026-07.age")
+            .put_invocation("staxtrace/v1/dev/shards/daily_mart.2026-07.age")
             .expect("build");
         assert!(invocation.stdin, "the body is piped");
         assert_eq!(
             invocation.argv.last().expect("remote command"),
-            "mkdir -p /srv/sync/stackunderflow/v1/dev/shards \
-             && cat > /srv/sync/stackunderflow/v1/dev/shards/daily_mart.2026-07.age.part \
-             && mv -f /srv/sync/stackunderflow/v1/dev/shards/daily_mart.2026-07.age.part \
-             /srv/sync/stackunderflow/v1/dev/shards/daily_mart.2026-07.age"
+            "mkdir -p /srv/sync/staxtrace/v1/dev/shards \
+             && cat > /srv/sync/staxtrace/v1/dev/shards/daily_mart.2026-07.age.part \
+             && mv -f /srv/sync/staxtrace/v1/dev/shards/daily_mart.2026-07.age.part \
+             /srv/sync/staxtrace/v1/dev/shards/daily_mart.2026-07.age"
         );
     }
 
@@ -1009,16 +1016,16 @@ mod tests {
     #[test]
     fn find_output_drops_part_files_foreign_lines_and_applies_the_prefix() {
         let store = store();
-        let stdout = b"/srv/sync/stackunderflow/v1/dev/manifest.age\n\
-                       /srv/sync/stackunderflow/v1/dev/shards/x.age.part\n\
-                       /srv/sync/stackunderflow/v1/dev/shards/x.age\n\
+        let stdout = b"/srv/sync/staxtrace/v1/dev/manifest.age\n\
+                       /srv/sync/staxtrace/v1/dev/shards/x.age.part\n\
+                       /srv/sync/staxtrace/v1/dev/shards/x.age\n\
                        /elsewhere/nope\n\
                        \n";
         assert_eq!(
-            store.parse_find_output(stdout, "stackunderflow/v1/"),
+            store.parse_find_output(stdout, "staxtrace/v1/"),
             vec![
-                "stackunderflow/v1/dev/manifest.age".to_owned(),
-                "stackunderflow/v1/dev/shards/x.age".to_owned(),
+                "staxtrace/v1/dev/manifest.age".to_owned(),
+                "staxtrace/v1/dev/shards/x.age".to_owned(),
             ]
         );
         assert_eq!(
@@ -1039,32 +1046,30 @@ mod tests {
 
         // A missing root is an empty store, and this one exists but is bare.
         assert_eq!(
-            store.list("stackunderflow/").expect("list"),
+            store.list("staxtrace/").expect("list"),
             Vec::<String>::new()
         );
         store
-            .put("stackunderflow/v1/dev/shards/a.age", b"ciphertext")
+            .put("staxtrace/v1/dev/shards/a.age", b"ciphertext")
             .expect("put");
         assert_eq!(
-            store
-                .get("stackunderflow/v1/dev/shards/a.age")
-                .expect("get"),
+            store.get("staxtrace/v1/dev/shards/a.age").expect("get"),
             b"ciphertext"
         );
         assert_eq!(
-            store.list("stackunderflow/").expect("list"),
-            vec!["stackunderflow/v1/dev/shards/a.age".to_owned()]
+            store.list("staxtrace/").expect("list"),
+            vec!["staxtrace/v1/dev/shards/a.age".to_owned()]
         );
         assert!(matches!(
-            store.get("stackunderflow/v1/dev/shards/missing.age"),
+            store.get("staxtrace/v1/dev/shards/missing.age"),
             Err(StoreError::NotFound(_))
         ));
         store
-            .delete("stackunderflow/v1/dev/shards/a.age")
+            .delete("staxtrace/v1/dev/shards/a.age")
             .expect("delete");
         // Deleting again is a no-op, matching S3 and the in-memory fake.
         store
-            .delete("stackunderflow/v1/dev/shards/a.age")
+            .delete("staxtrace/v1/dev/shards/a.age")
             .expect("delete twice");
         assert_eq!(store.list("").expect("list"), Vec::<String>::new());
 

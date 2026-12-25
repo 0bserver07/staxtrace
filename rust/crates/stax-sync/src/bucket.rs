@@ -30,7 +30,7 @@ impl std::fmt::Display for ObjectNotFound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // `KeyError`'s `str()` is `repr(args[0])` — a *quoted* key. It reaches
         // the user through `pull`'s warning strings (`object unreadable
-        // ('stackunderflow/v1/…')`), so the quotes are part of the diff.
+        // ('staxtrace/v1/…')`), so the quotes are part of the diff.
         write!(f, "{}", stax_core::queries::paths::py_repr(&self.0))
     }
 }
@@ -220,11 +220,7 @@ pub fn parse_bucket_url(url: &str) -> Result<(String, String), String> {
     Ok((bucket.to_owned(), prefix))
 }
 
-/// The key layout [`S3ObjectStore`] would use — `_full(key)`.
-///
-/// Ported and pinned even though the transport is deferred (DIV-213), because
-/// this is the function that decides what an object is *called*, and a name
-/// scheme that drifts makes two implementations invisible to each other.
+/// What [`crate::s3_store::S3ObjectStore`] calls the object `key`.
 #[must_use]
 pub fn s3_full_key(key_prefix: &str, key: &str) -> String {
     let prefix = key_prefix.trim_matches('/');
@@ -235,11 +231,8 @@ pub fn s3_full_key(key_prefix: &str, key: &str) -> String {
     }
 }
 
-/// The inverse `S3ObjectStore.list` applies — `obj["Key"][strip:]`.
-///
-/// `strip = len(self._prefix) + 1 if self._prefix else 0`, i.e. the prefix and
-/// its slash. Note it is a blind slice, not a `removeprefix`: a paginator that
-/// returned a key outside the prefix would be silently truncated. Bug-for-bug.
+/// The key of an object, without the prefix and its slash. For keys that are
+/// known to begin with it.
 #[must_use]
 pub fn s3_strip_prefix(key_prefix: &str, full_key: &str) -> String {
     let prefix = key_prefix.trim_matches('/');
@@ -265,17 +258,6 @@ pub fn scheme_of(url: &str) -> String {
         .unwrap_or_default()
 }
 
-/// `requires_boto3(url)` — whether `url` needs the optional bucket dependency.
-///
-/// `ssh://` goes through the system `ssh` binary. An *unknown* scheme answers
-/// `True` so the caller gets the install hint rather than a bare import error —
-/// which means `stax sync push` against a typo'd URL reports a missing package
-/// before it reports a bad URL, on both sides.
-#[must_use]
-pub fn requires_boto3(url: &str) -> bool {
-    scheme_of(url) != "ssh"
-}
-
 /// What [`store_from_url`] resolved a destination to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Destination {
@@ -293,11 +275,6 @@ pub enum Destination {
 }
 
 /// `store_from_url(url, endpoint_url)` — dispatch on the scheme.
-///
-/// The reference *builds* a store here; this returns the resolved destination
-/// so the caller decides whether it can construct a transport for it. The
-/// dispatch, the order of the two branches and the `ValueError` message are the
-/// reference's.
 ///
 /// # Errors
 /// The reference's "unsupported sync destination" message, with the scheme list
@@ -324,6 +301,34 @@ pub fn store_from_url(url: &str, endpoint_url: Option<&str>) -> Result<Destinati
             .collect::<Vec<_>>()
             .join(", ")
     ))
+}
+
+/// The object store at `url`.
+///
+/// # Errors
+/// [`store_from_url`]'s, and [`crate::s3_store::check`]'s.
+pub fn open(url: &str, endpoint_url: Option<&str>) -> Result<Box<dyn ObjectStore>, String> {
+    use crate::{s3_store, ssh_store};
+
+    let timeout = ssh_store::DEFAULT_TIMEOUT;
+    Ok(match store_from_url(url, endpoint_url)? {
+        Destination::Ssh(target) => Box::new(ssh_store::SSHObjectStore::with_transport(
+            target,
+            timeout,
+            ssh_store::SshTransport,
+        )),
+        Destination::S3 {
+            bucket,
+            key_prefix,
+            endpoint_url,
+        } => Box::new(s3_store::S3ObjectStore::new(
+            &bucket,
+            &key_prefix,
+            endpoint_url.as_deref(),
+            timeout,
+            s3_store::AwsProgram,
+        )?),
+    })
 }
 
 #[cfg(test)]
@@ -371,15 +376,6 @@ mod tests {
         assert_eq!(scheme_of("weird://x"), "weird");
         // `split("://", 1)[0]` — a second `://` is left in the remainder.
         assert_eq!(scheme_of("s3://a://b"), "s3");
-    }
-
-    #[test]
-    fn only_ssh_escapes_the_boto3_requirement() {
-        assert!(!requires_boto3("ssh://host/srv"));
-        assert!(requires_boto3("s3://bucket"));
-        // An unknown scheme reports the missing package first — deliberately.
-        assert!(requires_boto3("gs://bucket"));
-        assert!(requires_boto3("nocolon"));
     }
 
     #[test]
@@ -444,14 +440,11 @@ mod tests {
     }
 
     #[test]
-    fn the_s3_key_layout_is_pinned_even_though_the_transport_is_not() {
+    fn an_object_in_the_bucket_has_the_folder_before_its_key() {
         assert_eq!(s3_full_key("", "a/b"), "a/b");
         assert_eq!(s3_full_key("pre", "a/b"), "pre/a/b");
         assert_eq!(s3_full_key("/pre/", "a/b"), "pre/a/b");
         assert_eq!(s3_strip_prefix("pre", "pre/a/b"), "a/b");
         assert_eq!(s3_strip_prefix("", "a/b"), "a/b");
-        // The blind slice, reproduced: a key outside the prefix loses
-        // `len(prefix)+1` characters instead of being skipped.
-        assert_eq!(s3_strip_prefix("pre", "xxxxyz"), "yz");
     }
 }

@@ -15,9 +15,10 @@
 //! | `sync/keys.py` | [`keys`] | identity resolution (env → keychain → `0600` file), fingerprints |
 //! | `sync/cipher.py` | [`cipher`] | `age` encrypt/decrypt |
 //! | `sync/serialize.py` | [`serialize`] | canonical shard bytes, the content hash, the `(provider, slug)` re-key |
-//! | `sync/bucket.py` | [`bucket`] | the four-method `ObjectStore`, URL parsing, scheme dispatch |
+//! | `sync/bucket.py` | [`bucket`], [`s3_store`] | the four-method `ObjectStore`, URL parsing, scheme dispatch; buckets through the user's `aws` |
 //! | `sync/ssh_store.py` | [`ssh_store`] | the ssh transport — **argv construction separated from execution** |
 //! | `sync/runner.py` | [`runner`] | identity/outbox tables, `push`, `pull`, `status` |
+//! | — | [`auto`] | `stax sync auto`: both by themselves, while the dashboard runs |
 //! | `sync/merge.py` | [`merge`] | the `local UNION ALL <mart>_remote` overlay |
 //! | `infra/egress.py` | [`egress`] | the outbound-body shape guard (RS-7-001) |
 //! | `cli.py::_replicate_backup` | [`replicate`] | the rsync-over-ssh argv for `backup create --to` |
@@ -48,6 +49,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod auto;
 pub mod bucket;
 pub mod cipher;
 pub mod egress;
@@ -57,5 +59,6 @@ pub mod pyerr;
 pub mod pyvalue;
 pub mod replicate;
 pub mod runner;
+pub mod s3_store;
 pub mod serialize;
 pub mod ssh_store;

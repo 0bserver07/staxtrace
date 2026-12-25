@@ -13,7 +13,7 @@ read a second time, and the summaries are worked out from the rest.
 
 - Times are UTC, as in `2026-12-01T10:00:00.000Z`. A `day` is a day in UTC.
 - Costs are US dollars at the vendor's list prices ([how](multi-provider.md)).
-- `PRAGMA user_version` is the version of the schema, 34 now. `stax` brings an older store up to
+- `PRAGMA user_version` is the version of the schema, 35 now. `stax` brings an older store up to
   date when it opens it. Columns of `projects`, `sessions`, `messages` and `usage_events` are
   added, not renamed or removed. The summaries can change.
 
@@ -151,5 +151,6 @@ In these tables `message_count` is the number of requests to the model. `user_me
 | `session_forks` | what another model answered at a point of a session (`stax fork`), and the tools it asked for |
 | `mode_recommendations` | answers of `stax recommend mode`, kept for a day |
 | `sync_identity`, `sync_outbox`, `sync_cursors`, `sync_remote_devices` | `stax sync`: this device, and what was sent to and read from others |
+| `sync_auto` | `stax sync auto`: how often, and how the last time went. It has a row while that is on |
 | `daily_mart_remote`, `provider_day_mart_remote`, `model_day_mart_remote`, `session_mart_remote`, `project_mart_remote` | the summaries of your other devices |
 | `price_book`, `discovery_embeddings`, `discovery_telemetry` | written by versions before 1.0 |
